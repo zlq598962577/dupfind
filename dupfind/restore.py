@@ -15,7 +15,6 @@ import json
 import ntpath
 import os
 import re
-import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -24,9 +23,25 @@ from .console import say
 from .jsonio import read_json, write_json_atomic
 from .models import FILE_ATTRIBUTE_REPARSE_POINT
 from .safety import CanonicalCache, canonical, protected_reason
-from .trash import TrashError, relative_to_drive, validate_source_path
+from .trash import (
+    TRASH_MARKER_NAME,
+    TRASH_MARKER_VERSION,
+    TrashError,
+    read_trash_marker,
+    relative_to_drive,
+    trash_marker_path,
+    validate_source_path,
+)
 from .units import format_size, iso_now
-from .win32 import long_path, move_file, remove_file, strip_long_prefix
+from .win32 import (
+    allocated_size,
+    file_identity,
+    long_path,
+    move_file,
+    move_file_no_replace,
+    remove_file,
+    strip_long_prefix,
+)
 
 MANIFEST_GLOB = "manifest-*.json"
 JOURNAL_SUFFIX = ".journal"
@@ -35,7 +50,12 @@ MANIFEST_VERSION = 1
 # dupfind 自己产出的 manifest 命名：manifest-YYYYMMDD-HHMMSS[-N].json
 # 必须严格匹配，不能只认 "manifest-" 前缀 —— 否则 `assets/manifest-assets.json`
 # 这类无关文件会被当成「这是隔离区」的证据，让 empty 删掉真实目录。
-_MANIFEST_NAME = re.compile(r"^manifest-\d{8}-\d{6}(?:-\d+)?\.json$")
+#: NTFS 文件名大小写不敏感：`MANIFEST-….JSON` 也是同一个文件，不能当成 payload。
+_MANIFEST_NAME = re.compile(r"^manifest-\d{8}-\d{6}(?:-\d+)?\.json$", re.IGNORECASE)
+
+
+def _is_journal_name(name: str) -> bool:
+    return name.lower().endswith(JOURNAL_SUFFIX)
 
 
 class RestoreError(RuntimeError):
@@ -125,8 +145,23 @@ class EmptyOptions:
 
 @dataclass(slots=True)
 class EmptyStats:
+    #: 扫描到的 payload（不含 marker/manifest）与预计可释放量。
+    scanned_files: int = 0
+    scanned_logical_bytes: int = 0
+    scanned_allocated_bytes: int = 0
+    reclaimable_bytes: int = 0
+    #: 成功删除的文件路径数。
     removed_files: int = 0
+    #: 真正释放的物理字节：所有链接都删掉且卷上无外部链接才计入。
     removed_bytes: int = 0
+    #: 已删除物理文件的实际占用合计（含仍有外部硬链接、实际未释放的部分）。
+    removed_allocated_bytes: int = 0
+    removed_logical_bytes: int = 0
+    #: 仍有外部硬链接、未真正释放的物理文件数与占用。
+    shared_files: int = 0
+    shared_bytes: int = 0
+    #: 拿不到实际占用、退回逻辑大小估算的文件数。
+    allocated_unknown_files: int = 0
     kept_manifests: int = 0
     failed: int = 0
 
@@ -263,6 +298,14 @@ def discover_manifests(target: str | Path) -> list[Path]:
 
 def _norm(path: str) -> str:
     return os.path.normcase(os.path.abspath(path))
+
+
+def _trash_key(path: str) -> str:
+    """隔离区物理路径键：解析 8.3 短名/junction，统一大小写。"""
+    try:
+        return canonical(path)
+    except (OSError, ValueError):
+        return _norm(path)
 
 
 def _is_inside(child: str, parent: str, cache: CanonicalCache | None = None) -> bool:
@@ -412,13 +455,15 @@ def _move_back(src: str, dst: str, *, replace: bool = False) -> bool:
     except OSError:
         return False
     if not replace:
+        # 不能用 shutil.move：Windows 上目标已存在时它内部会从 os.rename
+        # 回退到 copy2+unlink，仍然覆盖目标（实测）。同卷先用 os.rename
+        # （目标存在必失败），跨卷再用不带 REPLACE_EXISTING 的 MoveFileEx。
         try:
-            shutil.move(long_path(dst), long_path(src))
+            os.rename(long_path(dst), long_path(src))
             return True
         except OSError:
-            return move_file(dst, src)
-    # 覆盖场景直接走 MoveFileExW：它带 REPLACE_EXISTING，且失败时两边都不动，
-    # 不会像「先删后移」那样在移动失败时把原文件弄丢
+            return move_file_no_replace(dst, src)
+    # 覆盖场景是用户显式选择 overwrite（仅 CLI），才允许 REPLACE_EXISTING。
     return move_file(dst, src)
 
 
@@ -609,6 +654,7 @@ def _restore_one(action: Action, trash: str, options: RestoreOptions, stats: Res
 
     target = action.src
     replace = False
+    conflict_rename = False
     if src_exists:
         if options.on_conflict == "skip":
             stats.skipped += 1
@@ -616,6 +662,7 @@ def _restore_one(action: Action, trash: str, options: RestoreOptions, stats: Res
             return "skipped"
         if options.on_conflict == "rename":
             target = _conflict_target(action.src)
+            conflict_rename = True
         else:  # overwrite
             replace = True
 
@@ -627,7 +674,16 @@ def _restore_one(action: Action, trash: str, options: RestoreOptions, stats: Res
         stats.restored_bytes += action.size
         return "restored"
 
-    if not _move_back(target, action.dst, replace=replace):
+    moved = _move_back(target, action.dst, replace=replace)
+    if not moved and conflict_rename:
+        # 探测与 rename 之间目标可能被抢建；no-replace 失败后改名重试。
+        # 只对「本来就在改名避让」的路径重试，普通失败换名字也不会成功。
+        for _ in range(5):
+            target = _conflict_target(action.src)
+            if _move_back(target, action.dst, replace=False):
+                moved = True
+                break
+    if not moved:
         stats.failed += 1
         say(f"  [失败] {action.dst} -> {target}")
         return "failed"
@@ -722,7 +778,7 @@ def _validate_trash(trash: str) -> str:
     return os.path.abspath(text)
 
 
-def _collect_trash(root: str) -> tuple[list[Path], list[Path], int, int]:
+def _collect_trash(root: str) -> tuple[list[Path], list[Path], int]:
     """枚举隔离区里的 payload 与 manifest。
 
     手工递归而不用 ``os.walk``，原因有两条：
@@ -738,10 +794,9 @@ def _collect_trash(root: str) -> tuple[list[Path], list[Path], int, int]:
     files: list[Path] = []
     manifests: list[Path] = []
     skipped_links = 0
-    total_bytes = 0
 
     def visit(current: str) -> None:
-        nonlocal skipped_links, total_bytes
+        nonlocal skipped_links
         try:
             with os.scandir(long_path(current)) as iterator:
                 entries = list(iterator)
@@ -763,10 +818,14 @@ def _collect_trash(root: str) -> tuple[list[Path], list[Path], int, int]:
             if is_dir:
                 visit(entry.path)
                 continue
+            # NTFS 大小写不敏感：改名后的标记也必须认出来，否则会被当 payload 删掉。
+            if at_root and os.path.normcase(path.name) == os.path.normcase(TRASH_MARKER_NAME):
+                # 标记不是 payload；删掉后目录就不再被识别为隔离区。
+                continue
             if at_root and (
                 _MANIFEST_NAME.match(path.name)
                 or (
-                    path.name.endswith(JOURNAL_SUFFIX)
+                    _is_journal_name(path.name)
                     and _MANIFEST_NAME.match(path.name[: -len(JOURNAL_SUFFIX)])
                 )
             ):
@@ -776,26 +835,132 @@ def _collect_trash(root: str) -> tuple[list[Path], list[Path], int, int]:
                 manifests.append(Path(strip_long_prefix(entry.path)))
                 continue
             files.append(Path(strip_long_prefix(entry.path)))
-            try:
-                total_bytes += entry.stat(follow_symlinks=False).st_size
-            except OSError:
-                pass
 
     visit(root)
-    return files, manifests, skipped_links, total_bytes
+    return files, manifests, skipped_links
 
 
-def run_empty(trash: str, options: EmptyOptions) -> int:
+def _empty_file_metrics(
+    path: Path,
+) -> tuple[int, int, int | None, tuple[object, ...] | None] | None:
+    """返回 (逻辑大小, 硬链接数, 实际占用或 None, 物理文件身份或 None)。"""
+    try:
+        info = os.stat(long_path(str(path)), follow_symlinks=False)
+    except OSError:
+        return None
+    identity: tuple[object, ...] | None = None
+    try:
+        ino = int(getattr(info, "st_ino", 0) or 0)
+        dev = int(getattr(info, "st_dev", 0) or 0)
+        if ino:
+            identity = ("stat", dev, ino)
+    except (TypeError, ValueError):
+        identity = None
+    if identity is None:
+        # os.stat 可能不给 FileId，退回 Win32；来源打标签避免键相撞。
+        fallback = file_identity(str(path))
+        if fallback is not None:
+            identity = ("win32", fallback[0], fallback[1])
+    allocated = allocated_size(str(path))
+    return int(info.st_size), int(info.st_nlink), allocated, identity
+
+
+def _links_closed(record: dict[str, Any]) -> bool:
+    """该物理文件在隔离区内的所有硬链接是否都在本次删除范围内。"""
+    identity = record.get("identity")
+    nlink = int(record.get("nlink") or 0)
+    paths = record.get("paths") or []
+    if identity is not None:
+        return nlink == len(paths)
+    # 拿不到 FileId 时只能按单链接判断；nlink>1 一律视为可能仍有外部链接。
+    return nlink == 1
+
+
+def _check_trash_identity(root: str, manifests: list[Path]) -> None:
+    """确认 ``root`` 真的是 dupfind 隔离区，而不是「根下恰好有个同名文件」。
+
+    优先级：marker > 有效旧 manifest（版本 + trash 字段与目录一致）> journal
+    里的合法动作。全部不满足时拒绝，绝不按文件名猜测。
+    """
+    marker_path = trash_marker_path(root)
+    if os.path.exists(long_path(marker_path)):
+        try:
+            marker = read_trash_marker(root)
+        except TrashError as exc:
+            raise RestoreError(str(exc)) from exc
+        if marker is None or marker.get("version") != TRASH_MARKER_VERSION:
+            raise RestoreError(f"隔离区标记无效，拒绝清空: {marker_path}")
+        declared = marker.get("trash")
+        if not isinstance(declared, str) or _trash_key(declared) != _trash_key(root):
+            raise RestoreError(f"隔离区标记指向另一个目录，拒绝清空: {marker_path}")
+        return
+
+    for path in manifests:
+        if _is_journal_name(path.name):
+            continue
+        try:
+            data = read_json(path)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict) or data.get("version") != MANIFEST_VERSION:
+            continue
+        declared = data.get("trash")
+        if not isinstance(declared, str) or not declared.strip():
+            continue
+        # 相对路径会按 CWD 解析，必须要求本地绝对路径。
+        try:
+            validate_source_path(declared)
+        except TrashError:
+            continue
+        if _trash_key(declared) == _trash_key(root):
+            return
+
+    # 崩溃时可能只有 journal、没有快照；至少要求一条动作的 dst 落在本目录内，
+    # 且 src 是本地绝对路径。
+    for path in manifests:
+        if not _is_journal_name(path.name):
+            continue
+        try:
+            # 流式逐行读：崩溃留下的 journal 可能有几十万行，不能整份读进内存。
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        action = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(action, dict):
+                        continue
+                    dst, src = action.get("dst"), action.get("src")
+                    if not isinstance(dst, str) or not isinstance(src, str):
+                        continue
+                    try:
+                        validate_source_path(src)
+                        validate_source_path(dst)
+                    except TrashError:
+                        continue
+                    if _is_inside(dst, root):
+                        return
+        except OSError:
+            continue
+
+    raise RestoreError(
+        f"目录根下有 manifest-*.json，但没有一份是有效的 dupfind 隔离区记录，拒绝清空: {root}"
+    )
+
+
+def run_empty(trash: str, options: EmptyOptions, stats: EmptyStats | None = None) -> int:
     root = _validate_trash(trash)
     if not os.path.isdir(long_path(root)):
         say(f"trash 目录不存在：{root}")
         return 1
 
-    stats = EmptyStats()
-    files, manifests, skipped_links, total_bytes = _collect_trash(root)
-    stats.removed_bytes = total_bytes
+    stats = stats if stats is not None else EmptyStats()
+    files, manifests, skipped_links = _collect_trash(root)
     # manifests 里还混着 .json.journal（与快照同生共死），计数时只算快照
-    snapshot_count = sum(1 for path in manifests if not path.name.endswith(JOURNAL_SUFFIX))
+    snapshot_count = sum(1 for path in manifests if not _is_journal_name(path.name))
     if options.keep_manifests:
         stats.kept_manifests = snapshot_count
     if skipped_links:
@@ -804,14 +969,59 @@ def run_empty(trash: str, options: EmptyOptions) -> int:
     # 真正的隔离区一定有 manifest。没有 manifest 的目录不是隔离区 —— 多半是
     # 用户把路径写错成了资料目录（dupfind empty D:\照片），这是不可逆操作，
     # 必须拒绝而不是照删。
-    if not manifests:
+    if not manifests and not os.path.exists(long_path(trash_marker_path(root))):
         raise RestoreError(
             f"目录根下没有 dupfind 的 manifest-<时间戳>.json，看起来不是隔离区，拒绝清空: {root}"
         )
+    _check_trash_identity(root, manifests)
+
+    # 按物理文件（FileId）聚合，才能在清空时区分「真正释放」与「仍有外部硬链接」。
+    groups: dict[object, dict[str, Any]] = {}
+    unmeasured = 0
+    for path in files:
+        meta = _empty_file_metrics(path)
+        if meta is None:
+            # 仍会被删除，但计不进任何字节口径；不计数会静默漏掉它。
+            unmeasured += 1
+            continue
+        size, nlink, allocated, identity = meta
+        key: object = identity if identity is not None else ("path", _norm(str(path)))
+        record = groups.get(key)
+        if record is None:
+            groups[key] = {
+                "paths": [path],
+                "size": size,
+                "nlink": nlink,
+                "allocated": allocated if allocated is not None else size,
+                "unknown": allocated is None,
+                "identity": identity,
+            }
+            continue
+        paths = record["paths"]
+        assert isinstance(paths, list)
+        paths.append(path)
+        if allocated is not None and record["unknown"]:
+            record["allocated"] = allocated
+            record["unknown"] = False
+
+    stats.scanned_files = len(files)
+    stats.scanned_logical_bytes = sum(int(record["size"]) for record in groups.values())
+    stats.scanned_allocated_bytes = sum(int(record["allocated"]) for record in groups.values())
+    stats.reclaimable_bytes = sum(
+        int(record["allocated"])
+        for record in groups.values()
+        if _links_closed(record) and not record["unknown"]
+    )
+    stats.allocated_unknown_files = unmeasured + sum(
+        1 for record in groups.values() if record["unknown"]
+    )
 
     say(f"trash: {root}")
     say(f"模式: {'dry-run（不删除）' if options.dry_run else '实际删除'}")
-    say(f"待删除 {len(files)} 个文件，{format_size(stats.removed_bytes)}")
+    say(
+        f"待删除 {len(files)} 个文件，实际占用 {format_size(stats.scanned_allocated_bytes)}"
+        f"（预计可释放 {format_size(stats.reclaimable_bytes)}）"
+    )
     if manifests:
         if options.keep_manifests:
             say(f"保留 {snapshot_count} 个 manifest（还原记录；用 --purge-manifests 一并删除）")
@@ -837,6 +1047,7 @@ def run_empty(trash: str, options: EmptyOptions) -> int:
         say("\n（dry-run：未删除任何文件，加 --no-dry-run 执行）")
         return 0
 
+    deleted: set[Path] = set()
     for path in files:
         try:
             # 不能直接用 os.unlink：隔离区里的文件常带只读位（微信/QQ 收的文件、
@@ -844,9 +1055,26 @@ def run_empty(trash: str, options: EmptyOptions) -> int:
             # 「清空隔离区」就会永远失败。remove_file 会先清掉只读属性。
             remove_file(str(path))
             stats.removed_files += 1
+            deleted.add(path)
         except OSError as exc:
             stats.failed += 1
             say(f"  [失败] {path} —— {exc}")
+
+    # 所有链接都删掉才算移出隔离区；全卷链接归零才算真正释放。
+    # 逻辑大小单列，不拿 st_size 之和冒充「实际释放」。
+    for record in groups.values():
+        paths = record["paths"]
+        assert isinstance(paths, list)
+        if not all(path in deleted for path in paths):
+            continue
+        stats.removed_logical_bytes += int(record["size"])
+        stats.removed_allocated_bytes += int(record["allocated"])
+        if _links_closed(record):
+            if not record["unknown"]:
+                stats.removed_bytes += int(record["allocated"])
+        else:
+            stats.shared_files += 1
+            stats.shared_bytes += int(record["allocated"])
 
     # 顺序要紧：先删 payload 再删 manifest。否则 journal 的目录先被清空，
     # 后面删除 manifest 失败时，还原记录就丢了。
@@ -865,9 +1093,21 @@ def run_empty(trash: str, options: EmptyOptions) -> int:
     _prune_empty_dirs(root)
 
     say(
-        f"\n完成：删除 {stats.removed_files} 个文件，释放 {format_size(stats.removed_bytes)}；"
+        f"\n完成：删除 {stats.removed_files} 个文件，实际释放 {format_size(stats.removed_bytes)}；"
         f"失败 {stats.failed}"
     )
+    if stats.removed_allocated_bytes != stats.removed_bytes:
+        say(
+            f"  删除文件占用合计 {format_size(stats.removed_allocated_bytes)}，"
+            f"原始大小 {format_size(stats.removed_logical_bytes)}"
+        )
+    if stats.shared_files:
+        say(
+            f"  其中 {stats.shared_files} 个文件的硬链接仍留在隔离区外，"
+            f"未真正释放 {format_size(stats.shared_bytes)}"
+        )
+    if stats.allocated_unknown_files:
+        say(f"  {stats.allocated_unknown_files} 个文件无法确认实际占用，未计入实际释放")
     return 2 if stats.failed else 0
 
 

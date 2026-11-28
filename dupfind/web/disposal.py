@@ -28,6 +28,7 @@ from ..report_state import EffectiveState, record_apply_result
 from ..restore import (
     JOURNAL_SUFFIX,
     EmptyOptions,
+    EmptyStats,
     RestoreError,
     RestoreOptions,
     RestoreStats,
@@ -243,6 +244,13 @@ class DisposalTask:
     restored_bytes: int = 0
     already_restored: int = 0
     missing_files: int = 0
+    #: 清空隔离区任务的统计。``emptied_bytes`` 只算真正释放的物理占用。
+    emptied_files: int = 0
+    emptied_bytes: int = 0
+    emptied_logical_bytes: int = 0
+    emptied_allocated_bytes: int = 0
+    shared_files: int = 0
+    shared_bytes: int = 0
     state_synced: bool = True
     skipped_files: int = 0
     failed_files: int = 0
@@ -276,6 +284,13 @@ class DisposalTask:
             "restoredText": format_size(self.restored_bytes),
             "alreadyRestored": self.already_restored,
             "missingFiles": self.missing_files,
+            "emptiedFiles": self.emptied_files,
+            "emptiedBytes": self.emptied_bytes,
+            "emptiedText": format_size(self.emptied_bytes),
+            "emptiedLogicalBytes": self.emptied_logical_bytes,
+            "emptiedAllocatedBytes": self.emptied_allocated_bytes,
+            "sharedFiles": self.shared_files,
+            "sharedBytes": self.shared_bytes,
             "stateSynced": self.state_synced,
             "skippedFiles": self.skipped_files,
             "failedFiles": self.failed_files,
@@ -526,26 +541,52 @@ class DisposalTaskManager:
     def _run_empty(
         self, task: DisposalTask, trash: str, options: EmptyOptions, lock: TrashLock
     ) -> None:
+        stats = EmptyStats()
+        # BaseException 穿透时 finally 也不能把任务发布成 succeeded。
+        outcome = "failed"
         try:
             task.phase = "emptying"
             with capture() as output:
-                code = run_empty(trash, options)
-            task.message = "隔离区已清空" if code == 0 else "部分文件删除失败"
-            task.state = "failed" if code == 2 else "succeeded"
+                code = run_empty(trash, options, stats=stats)
+            if code == 0:
+                outcome = "succeeded"
+                task.message = f"隔离区已清空，实际释放 {format_size(stats.removed_bytes)}"
+                if stats.shared_files:
+                    # 外部硬链接会让「实际释放」为 0，必须解释原因。
+                    task.message += (
+                        f"（{stats.shared_files} 个文件的硬链接仍在隔离区外，"
+                        f"{format_size(stats.shared_bytes)} 未真正释放）"
+                    )
+            elif code == 1:
+                # run_empty 只在「隔离区目录不存在」时返回 1；空目录返回 0。
+                outcome = "failed"
+                task.error = "隔离区目录不存在，可能已被删除"
+            else:
+                outcome = "failed"
+                task.message = "部分文件删除失败"
             if code == 2:
                 # 把逐文件的失败原因带给前端。只说「部分文件删除失败」，用户
                 # 不知道是哪个文件、为什么删不掉，也就无从处理。
                 task.error = _failure_detail(output.getvalue())
         except (RestoreError, OSError) as exc:
-            task.state = "failed"
+            outcome = "failed"
             task.error = str(exc)
         except Exception as exc:
-            task.state = "failed"
+            outcome = "failed"
             task.error = f"{type(exc).__name__}: {exc}"
         finally:
-            lock.release()
+            # 统计先于终态发布：轮询看到 succeeded 时数字已就绪，state 最后写。
+            task.emptied_files = stats.removed_files
+            task.emptied_bytes = stats.removed_bytes
+            task.emptied_logical_bytes = stats.removed_logical_bytes
+            task.emptied_allocated_bytes = stats.removed_allocated_bytes
+            task.shared_files = stats.shared_files
+            task.shared_bytes = stats.shared_bytes
+            task.failed_files = stats.failed
             task.phase = "done"
             task.finished_at = time.time()
+            task.state = outcome
+            lock.release()
 
 
 def _failure_detail(output: str, limit: int = 5) -> str:

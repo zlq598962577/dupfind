@@ -8,12 +8,19 @@ import os
 import re
 from datetime import datetime
 
-from .jsonio import write_json_atomic
+from .jsonio import read_json, write_json_atomic
 from .units import iso_now
 from .win32 import close_handle, long_path, open_exclusive
 
 _DRIVE_RE = re.compile(r"^[A-Za-z]:$")
+_TRASH_MANIFEST_RE = re.compile(
+    r"^manifest-\d{8}-\d{6}(?:-\d+)?\.json(?:\.journal)?$", re.IGNORECASE
+)
+_TRASH_DRIVE_DIR_RE = re.compile(r"^[A-Za-z]$")
 MANIFEST_VERSION = 1
+#: 隔离区身份标记：只有 dupfind 新建隔离区时写，empty 用它区分真假隔离区。
+TRASH_MARKER_NAME = ".dupfind-trash.json"
+TRASH_MARKER_VERSION = 1
 
 
 class TrashError(RuntimeError):
@@ -60,6 +67,23 @@ def _is_inside(child: str, parent: str) -> bool:
         return False
 
 
+def _looks_like_trash(entries: list[os.DirEntry]) -> bool:
+    """根下只允许 manifest/journal 与盘符镜像目录；其它条目视为用户资料。"""
+    for entry in entries:
+        try:
+            is_dir = entry.is_dir(follow_symlinks=False)
+        except OSError:
+            return False
+        if is_dir and _TRASH_DRIVE_DIR_RE.match(entry.name):
+            continue
+        if not is_dir and _TRASH_MANIFEST_RE.match(entry.name):
+            continue
+        if not is_dir and entry.name.startswith(".dupfind-") and entry.name.endswith(".tmp"):
+            continue
+        return False
+    return True
+
+
 class TrashManager:
     """把源文件映射到 ``<trash>/<盘符>/<相对路径>``，同名冲突追加后缀。"""
 
@@ -76,8 +100,40 @@ class TrashManager:
     def path(self) -> str:
         return self._trash
 
+    def _write_marker(self) -> None:
+        try:
+            write_trash_marker(self._trash)
+        except OSError as exc:
+            raise TrashError(f"无法写入隔离区标记 {self._trash}: {exc}") from exc
+
     def ensure(self) -> None:
-        os.makedirs(self._trash, exist_ok=True)
+        existed = os.path.isdir(long_path(self._trash))
+        try:
+            os.makedirs(long_path(self._trash), exist_ok=True)
+        except OSError as exc:
+            raise TrashError(f"无法创建隔离区目录 {self._trash}: {exc}") from exc
+        if not existed:
+            # 只给新建目录写标记；给已有目录补标记会把它「祝福」成可被 empty 删光的区域。
+            self._write_marker()
+            return
+        marker = read_trash_marker(self._trash)
+        if marker is not None:
+            if _trash_key(marker.get("trash", "")) != _trash_key(self._trash):
+                raise TrashError(f"隔离区标记指向另一个目录，拒绝使用: {self._trash}")
+            return
+        # 只接受空目录（收养）或旧隔离区布局；否则 apply 写进的自指 manifest
+        # 会让 empty 把资料目录里的原有文件当 payload 删光。
+        try:
+            entries = list(os.scandir(long_path(self._trash)))
+        except OSError:
+            return
+        if not entries:
+            self._write_marker()
+            return
+        if not _looks_like_trash(entries):
+            raise TrashError(
+                f"目录已存在且包含非隔离区内容，拒绝作为隔离区使用: {self._trash}"
+            )
 
     def target_for(self, source: str) -> str:
         letter, relative = relative_to_drive(source)
@@ -305,6 +361,55 @@ def _trash_key(trash: str) -> str:
         return os.path.normcase(os.path.realpath(os.path.abspath(trash)))
     except (OSError, ValueError):
         return os.path.normcase(os.path.abspath(trash))
+
+
+def trash_marker_path(trash_dir: str) -> str:
+    return ntpath.join(os.path.abspath(trash_dir), TRASH_MARKER_NAME)
+
+
+def read_trash_marker(trash_dir: str) -> dict[str, object] | None:
+    """读取并校验隔离区身份标记；没有标记返回 None。
+
+    标记存在但读不出来 / 版本不对 / 没有合法的 trash 字段时**抛错**，不能
+    回退成「没有标记」——否则一个损坏的标记会让 empty 重新走旧版猜测逻辑。
+    """
+    path = trash_marker_path(trash_dir)
+    try:
+        data = read_json(long_path(path))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise TrashError(f"隔离区标记无法读取: {path}") from exc
+    if not isinstance(data, dict):
+        raise TrashError(f"隔离区标记格式不正确: {path}")
+    if data.get("version") != TRASH_MARKER_VERSION:
+        raise TrashError(f"隔离区标记版本不支持: {path}")
+    declared = data.get("trash")
+    if not isinstance(declared, str) or not declared.strip():
+        raise TrashError(f"隔离区标记缺少 trash 字段: {path}")
+    # 必须是本地绝对路径：相对值（如 "."）会按进程 CWD 解析，身份校验
+    # 就变成「取决于从哪个目录启动 empty」，等于给伪造 marker 留了后门。
+    try:
+        validate_source_path(declared)
+    except TrashError as exc:
+        raise TrashError(f"隔离区标记的 trash 字段不是本地绝对路径: {path}") from exc
+    return data
+
+
+def write_trash_marker(trash_dir: str) -> None:
+    """只在 dupfind 自己新建隔离区时调用；已存在则绝不覆盖。"""
+    path = trash_marker_path(trash_dir)
+    if os.path.exists(long_path(path)):
+        return
+    write_json_atomic(
+        long_path(path),
+        {
+            "version": TRASH_MARKER_VERSION,
+            "trash": os.path.abspath(trash_dir),
+            "createdAt": iso_now(),
+            "tool": "dupfind",
+        },
+    )
 
 
 def _lock_path(trash: str) -> str:

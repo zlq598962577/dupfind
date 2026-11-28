@@ -136,6 +136,20 @@ def move_file(src: str, dst: str) -> bool:
     )
 
 
+def move_file_no_replace(src: str, dst: str) -> bool:
+    """MoveFileExW，目标已存在时失败，绝不覆盖（跨卷复制同样不覆盖）。
+
+    不能退回带 ``REPLACE_EXISTING`` 的 :func:`move_file`：「保留两者」会变成覆盖目标。
+    """
+    return bool(
+        _MoveFileExW(
+            long_path(src),
+            long_path(dst),
+            MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH,
+        )
+    )
+
+
 def is_reparse_point(attributes: int) -> bool:
     return bool(attributes & FILE_ATTRIBUTE_REPARSE_POINT)
 

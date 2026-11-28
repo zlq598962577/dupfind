@@ -28,7 +28,7 @@ from .restore import (
     run_empty,
     run_restore,
 )
-from .trash import TrashBusy, TrashLock
+from .trash import TrashBusy, TrashError, TrashLock
 from .units import format_size, parse_size
 from .verify import hash_algorithm
 
@@ -290,6 +290,9 @@ def apply(
             with TrashLock(_lock_target(resolved_trash)):
                 code = run_apply(document, options)
     except TrashBusy as exc:
+        _fail(str(exc), EXIT_USAGE)
+    except TrashError as exc:
+        # ensure() 在移动阶段才抛 TrashError，不接住会变成裸 traceback。
         _fail(str(exc), EXIT_USAGE)
     except ExecutionError as exc:
         _fail(str(exc), EXIT_REPORT)

@@ -433,6 +433,14 @@ def test_empty_endpoint_requires_confirm(client, report_path, tmp_path):
     task = _wait(client, accepted.json()["id"])
     assert task["state"] == "succeeded", task
     assert not any(path.is_file() for path in trash.rglob("*") if path.suffix != ".json")
+    # 清空后的统计必须在终态发布前就绪，前端据此显示「实际释放」
+    assert task["emptiedFiles"] > 0
+    assert task["emptiedBytes"] > 0
+    assert task["emptiedText"]
+    assert task["emptiedAllocatedBytes"] == task["emptiedBytes"]
+    assert task["emptiedLogicalBytes"] > 0
+    assert "实际释放" in task["message"]
+    assert (trash / ".dupfind-trash.json").is_file(), "清空后隔离区身份标记必须保留"
 
 
 def test_empty_endpoint_reports_which_file_failed(client, report_path, tmp_path):

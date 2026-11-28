@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import ntpath
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -52,6 +53,14 @@ def _trash_target(source: Path, trash: Path) -> Path:
     """apply 的镜像布局：<trash>/<盘符>/<src 相对盘符的路径>。"""
     drive, rest = ntpath.splitdrive(str(source))
     return trash / drive[0].upper() / rest.lstrip("\\")
+
+
+def _hardlink_or_skip(source: Path, target: Path) -> None:
+    """创建硬链接；临时目录在 exFAT/网络盘上时跳过用例，而不是 ERROR。"""
+    try:
+        os.link(source, target)
+    except (OSError, NotImplementedError):
+        pytest.skip("当前文件系统不支持硬链接")
 
 
 def _move_to_trash(source: Path, trash: Path) -> Path:
@@ -1405,3 +1414,500 @@ def test_restore_manifest_without_report_requires_whole_trash(tmp_path):
 
     assert run_restore(manifest, RestoreOptions(dry_run=False)) == 0
     assert source.is_file()
+
+
+def test_empty_refuses_fake_manifest_in_user_directory(tmp_path):
+    """根下恰好有 manifest-<时间戳>.json 不等于它是隔离区。
+
+    这份假记录没有 trash 字段；旧实现只认文件名，会把整个资料目录当 payload
+    永久删除。现在必须拒绝，且文件原样保留。
+    """
+    from dupfind.restore import EmptyOptions, RestoreError, run_empty
+
+    innocent = tmp_path / "照片"
+    innocent.mkdir()
+    photo = innocent / "旅行.jpg"
+    photo.write_bytes(b"JPEGDATA")
+    fake = innocent / "manifest-20260101-000000.json"
+    fake.write_text(json.dumps({"version": 1, "actions": []}), encoding="utf-8")
+
+    with pytest.raises(RestoreError, match="没有一份是有效的 dupfind 隔离区记录"):
+        run_empty(str(innocent), EmptyOptions(dry_run=False))
+    assert photo.is_file(), "假 manifest 目录里的文件被删了"
+    assert fake.is_file()
+
+
+def test_empty_accepts_legacy_manifest_with_matching_trash(tmp_path):
+    """旧隔离区没有 marker，但 manifest 的 trash 与所在目录一致时仍可清空。"""
+    from dupfind.restore import EmptyOptions, run_empty
+
+    trash = tmp_path / "trash"
+    payload = trash / "C" / "a.bin"
+    payload.parent.mkdir(parents=True)
+    payload.write_bytes(b"x" * 100)
+    _write_manifest(trash, [])
+
+    assert run_empty(str(trash), EmptyOptions(dry_run=False)) == 0
+    assert not payload.exists()
+
+
+def test_empty_keeps_new_trash_marker(tmp_path):
+    """新建隔离区会写身份标记；empty 必须保留它，否则下次不再被识别。"""
+    from dupfind.restore import EmptyOptions, run_empty
+    from dupfind.trash import TrashManager, trash_marker_path
+
+    trash = tmp_path / "trash"
+    TrashManager(str(trash)).ensure()
+    marker = Path(trash_marker_path(str(trash)))
+    assert marker.is_file(), "新建隔离区没有写身份标记"
+
+    payload = trash / "C" / "a.bin"
+    payload.parent.mkdir(parents=True)
+    payload.write_bytes(b"x" * 100)
+    _write_manifest(trash, [])
+
+    assert run_empty(str(trash), EmptyOptions(dry_run=False, keep_manifests=False)) == 0
+    assert not payload.exists()
+    assert marker.is_file(), "empty 把隔离区身份标记删掉了"
+
+
+def test_empty_refuses_marker_pointing_to_another_directory(tmp_path):
+    """标记必须指向当前目录；把隔离区整体搬走后不能继续清空。"""
+    from dupfind.restore import EmptyOptions, RestoreError, run_empty
+
+    trash = tmp_path / "trash"
+    trash.mkdir()
+    payload = trash / "C" / "a.bin"
+    payload.parent.mkdir(parents=True)
+    payload.write_bytes(b"x" * 100)
+    (trash / ".dupfind-trash.json").write_text(
+        json.dumps({"version": 1, "trash": str(tmp_path / "elsewhere")}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(RestoreError, match="标记指向另一个目录"):
+        run_empty(str(trash), EmptyOptions(dry_run=False))
+    assert payload.is_file()
+
+
+def test_move_back_does_not_overwrite_existing_target(tmp_path):
+    """rename 冲突分支必须保留两者；目标已存在时返回 False，内容不变。"""
+    from dupfind.restore import _move_back
+
+    target = tmp_path / "report.pdf"
+    target.write_bytes(b"ORIGINAL")
+    incoming = tmp_path / "trash" / "report.pdf"
+    incoming.parent.mkdir()
+    incoming.write_bytes(b"FROM-TRASH")
+
+    assert _move_back(str(target), str(incoming), replace=False) is False
+    assert target.read_bytes() == b"ORIGINAL"
+    assert incoming.read_bytes() == b"FROM-TRASH"
+
+    assert _move_back(str(target), str(incoming), replace=True) is True
+    assert target.read_bytes() == b"FROM-TRASH"
+
+
+def test_empty_actual_freed_excludes_external_hardlinks(tmp_path):
+    """隔离区里的副本还有外部硬链接时，删除它并不会释放空间。"""
+    from dupfind.restore import EmptyOptions, EmptyStats, run_empty
+
+    source = tmp_path / "source.bin"
+    source.write_bytes(b"x" * 4096)
+    external = tmp_path / "external.bin"
+    _hardlink_or_skip(source, external)
+
+    trash = tmp_path / "trash"
+    payload = trash / "C" / "data" / "source.bin"
+    payload.parent.mkdir(parents=True)
+    _hardlink_or_skip(source, payload)
+    _write_manifest(trash, [])
+
+    stats = EmptyStats()
+    assert run_empty(str(trash), EmptyOptions(dry_run=False, keep_manifests=True), stats=stats) == 0
+    assert not payload.exists()
+    assert source.is_file() and external.is_file(), "外部硬链接不应被删除"
+    assert stats.removed_files == 1
+    assert stats.removed_bytes == 0, "仍有外部硬链接，实际释放必须是 0"
+    assert stats.shared_files == 1
+    assert stats.shared_bytes > 0
+    assert stats.removed_allocated_bytes > 0
+    assert stats.scanned_files == 1
+    assert stats.reclaimable_bytes == 0, "有外部硬链接的物理文件不计入预计可释放"
+
+
+def test_trash_manager_does_not_bless_existing_directory(tmp_path):
+    """ensure 只能给「新建」的目录写标记；已存在的资料目录绝不能补标记。"""
+    from dupfind.restore import EmptyOptions, RestoreError, run_empty
+    from dupfind.trash import TRASH_MARKER_NAME, TrashManager
+
+    from dupfind.trash import TrashError
+
+    trash = tmp_path / "photos"
+    trash.mkdir()
+    keep = trash / "IMG_0001.jpg"
+    keep.write_bytes(b"x" * 10)
+
+    with pytest.raises(TrashError, match="非隔离区内容"):
+        TrashManager(str(trash)).ensure()
+    assert not (trash / TRASH_MARKER_NAME).exists(), "ensure 给已存在的目录补了标记"
+    with pytest.raises(RestoreError, match="不是隔离区"):
+        run_empty(str(trash), EmptyOptions(dry_run=False))
+    assert keep.is_file()
+
+
+def test_trash_marker_supports_long_trash_root(tmp_path):
+    """隔离区根路径超过 MAX_PATH 时，marker 仍要能写能读。"""
+    from dupfind.trash import TrashManager, read_trash_marker, trash_marker_path
+    from dupfind.win32 import long_path
+
+    deep = tmp_path
+    for _ in range(5):
+        deep = deep / ("d" * 40)
+    assert len(str(deep)) > 260, "测试前提不成立：路径不够长"
+
+    try:
+        TrashManager(str(deep)).ensure()
+        assert os.path.isfile(long_path(trash_marker_path(str(deep))))
+        assert read_trash_marker(str(deep)) is not None
+        TrashManager(str(deep)).ensure()
+    finally:
+        # pytest 的临时目录清理走普通路径，先自行用长路径前缀删掉
+        shutil.rmtree(long_path(str(deep)), ignore_errors=True)
+
+
+def test_trash_manager_wraps_marker_write_failure(tmp_path, monkeypatch):
+    """marker 写失败（磁盘满/杀软锁）要变成可读的业务错误，而不是裸 OSError。"""
+    from dupfind import trash as trash_module
+
+    def boom(path):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(trash_module, "write_trash_marker", boom)
+    with pytest.raises(trash_module.TrashError, match="无法写入隔离区标记"):
+        trash_module.TrashManager(str(tmp_path / "trash")).ensure()
+
+
+def test_trash_manager_adopts_existing_empty_directory(tmp_path):
+    """用户预先 mkdir 的空隔离区也应补上标记；否则 purge 后再也无法识别。"""
+    from dupfind.trash import TRASH_MARKER_NAME, TrashManager
+
+    trash = tmp_path / "trash"
+    trash.mkdir()
+    TrashManager(str(trash)).ensure()
+    assert (trash / TRASH_MARKER_NAME).is_file()
+
+
+def test_trash_manager_accepts_legacy_trash_layout(tmp_path):
+    """旧隔离区没有 marker，但根下是 manifest + 盘符镜像目录，应当放行。"""
+    from dupfind.trash import TrashManager
+
+    trash = tmp_path / "trash"
+    (trash / "C" / "Users").mkdir(parents=True)
+    (trash / "manifest-20260101-000000.json").write_text("{}", encoding="utf-8")
+    (trash / "manifest-20260101-000000.json.journal").write_text("", encoding="utf-8")
+
+    TrashManager(str(trash)).ensure()
+
+
+def test_trash_manager_accepts_own_marker_and_rejects_foreign_one(tmp_path):
+    """已存在的隔离区：标记指向自己时放行，指向别处时报错。"""
+    from dupfind.trash import TRASH_MARKER_NAME, TrashError, TrashManager
+
+    trash = tmp_path / "trash"
+    TrashManager(str(trash)).ensure()
+    TrashManager(str(trash)).ensure()
+    assert (trash / TRASH_MARKER_NAME).is_file()
+
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / TRASH_MARKER_NAME).write_text(
+        json.dumps({"version": 1, "trash": str(trash)}), encoding="utf-8"
+    )
+    with pytest.raises(TrashError, match="另一个目录"):
+        TrashManager(str(other)).ensure()
+
+
+@pytest.mark.parametrize(
+    ("payload", "match"),
+    [
+        ("{not json", "无法读取"),
+        ("[]", "格式不正确"),
+        ('{"version": 1}', "缺少 trash"),
+        ('{"version": 99, "trash": "C:\\\\x"}', "版本不支持"),
+    ],
+)
+def test_empty_refuses_corrupt_marker(tmp_path, payload, match):
+    """标记损坏时必须拒绝清空，不能回退成「没有标记」去猜。"""
+    from dupfind.restore import EmptyOptions, RestoreError, run_empty
+
+    trash = tmp_path / "trash"
+    payload_file = trash / "C" / "a.bin"
+    payload_file.parent.mkdir(parents=True)
+    payload_file.write_bytes(b"x" * 100)
+    (trash / ".dupfind-trash.json").write_text(payload, encoding="utf-8")
+
+    with pytest.raises(RestoreError, match=match):
+        run_empty(str(trash), EmptyOptions(dry_run=False))
+    assert payload_file.is_file()
+
+    from dupfind.trash import TrashError, TrashManager
+
+    with pytest.raises(TrashError, match=match):
+        TrashManager(str(trash)).ensure()
+
+
+def test_empty_rejects_relative_marker_trash_even_from_that_directory(tmp_path, monkeypatch):
+    """相对 trash 会按 CWD 解析，不能因为「恰好在该目录里启动」就通过校验。"""
+    from dupfind.restore import EmptyOptions, RestoreError, run_empty
+
+    trash = tmp_path / "资料"
+    payload = trash / "旅行.jpg"
+    payload.parent.mkdir(parents=True)
+    payload.write_bytes(b"JPEG")
+    (trash / ".dupfind-trash.json").write_text(
+        json.dumps({"version": 1, "trash": "."}), encoding="utf-8"
+    )
+
+    monkeypatch.chdir(trash)
+    with pytest.raises(RestoreError, match="不是本地绝对路径"):
+        run_empty(str(trash), EmptyOptions(dry_run=False))
+    assert payload.is_file()
+
+
+def test_empty_rejects_relative_manifest_trash_even_from_that_directory(tmp_path, monkeypatch):
+    """旧 manifest 的 trash 是 "." 时同样不能按 CWD 认定为隔离区。"""
+    from dupfind.restore import EmptyOptions, RestoreError, run_empty
+
+    innocent = tmp_path / "照片"
+    photo = innocent / "旅行.jpg"
+    innocent.mkdir()
+    photo.write_bytes(b"JPEG")
+    (innocent / "manifest-20260101-000000.json").write_text(
+        json.dumps({"version": 1, "trash": ".", "actions": []}), encoding="utf-8"
+    )
+
+    monkeypatch.chdir(innocent)
+    with pytest.raises(RestoreError, match="没有一份是有效的 dupfind 隔离区记录"):
+        run_empty(str(innocent), EmptyOptions(dry_run=False))
+    assert photo.is_file()
+
+
+def test_empty_rejects_journal_with_relative_paths(tmp_path, monkeypatch):
+    """journal 兜底不能接受相对 src/dst —— 它们会按 CWD 解析成任意位置。"""
+    from dupfind.restore import EmptyOptions, RestoreError, run_empty
+
+    innocent = tmp_path / "资料"
+    keep = innocent / "旅行.jpg"
+    innocent.mkdir()
+    keep.write_bytes(b"JPEG")
+    (innocent / "manifest-20260101-000000.json.journal").write_text(
+        json.dumps({"src": "旅行.jpg", "dst": "旅行.jpg", "size": 4}) + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(innocent)
+    with pytest.raises(RestoreError, match="没有一份是有效的 dupfind 隔离区记录"):
+        run_empty(str(innocent), EmptyOptions(dry_run=False))
+    assert keep.is_file()
+
+
+def test_empty_keeps_marker_with_changed_case(tmp_path):
+    """NTFS 大小写不敏感：改名后的 marker 仍必须被认出来并保留。"""
+    from dupfind.restore import EmptyOptions, run_empty
+    from dupfind.trash import TrashManager
+
+    trash = tmp_path / "trash"
+    TrashManager(str(trash)).ensure()
+    marker = trash / ".DUPFIND-TRASH.JSON"
+    (trash / ".dupfind-trash.json").rename(marker)
+    payload = trash / "C" / "a.bin"
+    payload.parent.mkdir(parents=True)
+    payload.write_bytes(b"x" * 100)
+    _write_manifest(trash, [])
+
+    assert run_empty(str(trash), EmptyOptions(dry_run=False, keep_manifests=False)) == 0
+    assert not payload.exists()
+    assert marker.is_file(), "empty 把大小写不同的身份标记当 payload 删了"
+
+
+def test_empty_allows_marker_only_trash_without_manifest(tmp_path):
+    """apply 建好隔离区、还没落 manifest 就崩溃时，marker 足以证明身份。"""
+    from dupfind.restore import EmptyOptions, run_empty
+    from dupfind.trash import TrashManager, trash_marker_path
+
+    trash = tmp_path / "trash"
+    TrashManager(str(trash)).ensure()
+    payload = trash / "C" / "a.bin"
+    payload.parent.mkdir(parents=True)
+    payload.write_bytes(b"x" * 100)
+
+    assert run_empty(str(trash), EmptyOptions(dry_run=False)) == 0
+    assert not payload.exists()
+    assert Path(trash_marker_path(str(trash))).is_file()
+
+
+def test_restore_rename_retries_after_target_appears(tmp_path, monkeypatch):
+    """探测与 rename 之间目标被抢建时，必须换名字重试而不是报失败。"""
+    from dupfind import restore as restore_module
+
+    source = tmp_path / "a.bin"
+    source.write_bytes(b"ORIGINAL")
+    trash = tmp_path / "trash"
+    dst = _move_to_trash(source, trash)
+    dst.write_bytes(b"FROM-TRASH")
+    source.write_bytes(b"ORIGINAL")  # 原位置后来又出现了同名文件
+    _write_manifest(
+        trash,
+        [
+            {
+                "groupId": 1,
+                "src": str(source),
+                "dst": str(dst),
+                "size": 10,
+                "status": "completed",
+                "error": None,
+            }
+        ],
+    )
+
+    real = restore_module._conflict_target
+    calls: list[str] = []
+
+    def racing(src: str) -> str:
+        candidate = real(src)
+        if not calls:
+            # 模拟另一个进程在探测之后、rename 之前抢建了目标
+            Path(candidate).write_bytes(b"COMPETITOR")
+        calls.append(candidate)
+        return candidate
+
+    monkeypatch.setattr(restore_module, "_conflict_target", racing)
+    stats = restore_module.RestoreStats()
+    code = restore_module.run_restore(
+        str(trash), restore_module.RestoreOptions(dry_run=False, on_conflict="rename"), stats=stats
+    )
+
+    assert code == 0 and stats.restored == 1
+    assert len(calls) >= 2, "目标被抢建后没有重新生成名字重试"
+    assert source.read_bytes() == b"ORIGINAL"
+    assert Path(calls[0]).read_bytes() == b"COMPETITOR"
+    assert Path(calls[-1]).read_bytes() == b"FROM-TRASH"
+
+
+def test_empty_accepts_journal_only_trash(tmp_path):
+    """崩溃后只剩 journal、没有快照时，合法动作行仍可证明这是隔离区。"""
+    from dupfind.restore import EmptyOptions, run_empty
+
+    trash = tmp_path / "trash"
+    payload = trash / "C" / "data" / "a.bin"
+    payload.parent.mkdir(parents=True)
+    payload.write_bytes(b"x" * 100)
+    journal = trash / "manifest-20260101-000000.json.journal"
+    journal.write_text(
+        json.dumps(
+            {
+                "groupId": 1,
+                "src": r"C:\data\a.bin",
+                "dst": str(payload),
+                "size": 100,
+                "status": "completed",
+                "error": None,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    assert run_empty(str(trash), EmptyOptions(dry_run=False, keep_manifests=True)) == 0
+    assert not payload.exists()
+    assert journal.is_file()
+
+
+def test_empty_hardlink_group_not_counted_when_one_link_fails(tmp_path):
+    """同一物理文件只要有一条链接没删掉，就不能算「已移除」，更不能算释放。"""
+    from dupfind.restore import EmptyOptions, EmptyStats, run_empty
+    from dupfind.win32 import close_handle, open_exclusive
+
+    source = tmp_path / "source.bin"
+    source.write_bytes(b"x" * 4096)
+    trash = tmp_path / "trash"
+    first = trash / "C" / "a.bin"
+    second = trash / "C" / "b.bin"
+    first.parent.mkdir(parents=True)
+    _hardlink_or_skip(source, first)
+    _hardlink_or_skip(source, second)
+    source.unlink()
+    _write_manifest(trash, [])
+
+    handle = open_exclusive(str(first))
+    try:
+        stats = EmptyStats()
+        code = run_empty(
+            str(trash), EmptyOptions(dry_run=False, keep_manifests=True), stats=stats
+        )
+    finally:
+        close_handle(handle)
+
+    assert code == 2
+    assert stats.removed_files == 1
+    assert stats.failed == 1
+    # 组内还有一条链接没删掉：不计入「已移除物理文件」的任何字节
+    assert stats.removed_bytes == 0
+    assert stats.removed_logical_bytes == 0
+    assert stats.removed_allocated_bytes == 0
+    assert stats.shared_files == 0, "链接还在隔离区内，不是「外部硬链接」"
+
+
+def test_empty_unknown_allocated_falls_back_to_logical_size(tmp_path, monkeypatch):
+    """读不到实际占用时，占用合计按逻辑大小估算，但不计入「实际释放」。"""
+    from dupfind import restore as restore_module
+
+    payload = tmp_path / "trash" / "C" / "a.bin"
+    payload.parent.mkdir(parents=True)
+    payload.write_bytes(b"x" * 1234)
+    _write_manifest(tmp_path / "trash", [])
+    monkeypatch.setattr(restore_module, "allocated_size", lambda path: None)
+
+    stats = restore_module.EmptyStats()
+    code = restore_module.run_empty(
+        str(tmp_path / "trash"),
+        restore_module.EmptyOptions(dry_run=False, keep_manifests=True),
+        stats=stats,
+    )
+
+    assert code == 0
+    assert stats.removed_files == 1
+    assert stats.allocated_unknown_files == 1
+    assert stats.removed_allocated_bytes == 1234
+    assert stats.removed_bytes == 0
+    assert stats.reclaimable_bytes == 0
+
+
+def test_empty_actual_freed_counts_closed_hardlink_group(tmp_path):
+    """隔离区内同一物理文件的全部链接都删除时，只计一次释放量。"""
+    from dupfind.restore import EmptyOptions, EmptyStats, run_empty
+
+    source = tmp_path / "source.bin"
+    source.write_bytes(b"x" * 4096)
+
+    trash = tmp_path / "trash"
+    first = trash / "C" / "a.bin"
+    second = trash / "C" / "b.bin"
+    first.parent.mkdir(parents=True)
+    _hardlink_or_skip(source, first)
+    _hardlink_or_skip(source, second)
+    source.unlink()  # 只剩隔离区内的两条链接
+    _write_manifest(trash, [])
+
+    stats = EmptyStats()
+    assert run_empty(str(trash), EmptyOptions(dry_run=False, keep_manifests=True), stats=stats) == 0
+    assert stats.removed_files == 2
+    assert stats.shared_files == 0
+    assert stats.removed_bytes > 0
+    assert stats.removed_allocated_bytes == stats.removed_bytes
+    assert stats.removed_logical_bytes > 0
+    assert stats.scanned_files == 2, "扫描计数的是链接数"
+    assert stats.scanned_logical_bytes == 4096, "同一物理文件只按一份计入逻辑大小"
+    assert stats.reclaimable_bytes == stats.removed_bytes
+    assert stats.allocated_unknown_files == 0

@@ -38,6 +38,24 @@ def _options(trash: Path, **overrides) -> ApplyOptions:
     return options
 
 
+def test_apply_refuses_existing_data_directory_as_trash(scan, tmp_path):
+    """--trash 指向已有资料目录时必须在移动任何文件之前拒绝，而不是写 manifest。"""
+    from dupfind.trash import TrashError
+
+    photos = tmp_path / "photos"
+    photos.mkdir()
+    precious = photos / "IMG_0001.jpg"
+    precious.write_bytes(b"KEEP")
+
+    document = load_report(scan["report"])
+    with pytest.raises(TrashError, match="非隔离区内容"):
+        run_apply(document, _options(photos))
+
+    assert precious.is_file(), "资料目录里的文件被动了"
+    assert all(path.is_file() for path in scan["files"]), "拒绝后不应移动任何文件"
+    assert not list(photos.glob("manifest-*.json")), "拒绝时仍写入了 manifest"
+
+
 def test_build_plan_skips_already_handled_groups(scan):
     document = load_report(scan["report"])
     options = _options(scan["trash"], skip_group_ids=frozenset({1}))
@@ -164,10 +182,11 @@ def test_partial_group_upgrades_when_remaining_copies_already_gone(tmp_path):
     report = write_report(tmp_path, [[keep, gone, move]], name="partial.json")
     document = load_report(report)
 
-    # 模拟上一次部分处置：gone 已经被移进隔离区
+    # 模拟上一次部分处置：gone 已经被移进隔离区（按镜像布局）
     trash = tmp_path / "trash"
-    trash.mkdir()
-    gone.rename(trash / "gone.jpg")
+    target = trash / "C" / "gone.jpg"
+    target.parent.mkdir(parents=True)
+    gone.rename(target)
 
     options = _options(trash)
     stats = execute_plan(document, build_plan(document, options), options)
