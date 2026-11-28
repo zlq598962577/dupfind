@@ -103,7 +103,11 @@ def snapshot_report(
 
 
 def capabilities_for(snapshot: ReportSnapshot | None, *, partial: bool) -> dict[str, object]:
-    """把指纹时效翻译成前端按钮状态；``reason`` 是机器码，不是文案。"""
+    """把指纹时效翻译成前端按钮状态。
+
+    ``reason`` 是机器码（契约错误码），前端据此决定提示文案；不能用中文
+    文本，否则改文案就等于改协议。
+    """
     if snapshot is None:
         return {
             "canView": True,
@@ -112,6 +116,7 @@ def capabilities_for(snapshot: ReportSnapshot | None, *, partial: bool) -> dict[
             "canRestore": False,
             "canIgnore": True,
             "reason": ErrorCode.REPORT_MISSING.value,
+            "freshness": None,
         }
     if partial:
         return {
@@ -121,18 +126,19 @@ def capabilities_for(snapshot: ReportSnapshot | None, *, partial: bool) -> dict[
             "canRestore": True,
             "canIgnore": True,
             "reason": ErrorCode.REPORT_PARTIAL.value,
+            "freshness": snapshot.freshness,
         }
     if snapshot.freshness != FRESHNESS_FRESH:
-        # 过期与时间戳不可解析都关闭清理入口，但原因要分开：前者提示重扫，
-        # 后者提示「这份结果的时间无法确认」。
+        # 过期与时间戳不可解析都关闭清理入口：前者提示重扫，后者提示
+        # 「这份结果的时间无法确认」。查看与还原不受影响。
         return {
             "canView": True,
             "canPreview": False,
             "canApply": False,
             "canRestore": True,
             "canIgnore": True,
-            "reason": snapshot.freshness,
-            "errorCode": ErrorCode.REPORT_EXPIRED.value,
+            "reason": ErrorCode.REPORT_EXPIRED.value,
+            "freshness": snapshot.freshness,
         }
     return {
         "canView": True,
@@ -141,4 +147,5 @@ def capabilities_for(snapshot: ReportSnapshot | None, *, partial: bool) -> dict[
         "canRestore": True,
         "canIgnore": True,
         "reason": None,
+        "freshness": FRESHNESS_FRESH,
     }

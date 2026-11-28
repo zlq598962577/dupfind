@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from .. import __version__
 from ..apply import ApplyOptions, ExecutionError
 from ..config import ConfigError, load_config
-from ..contracts import ContractError
+from ..contracts import ContractError, ErrorCode
 from ..ignore import IgnoreError, IgnoreList, default_ignore_path, update_ignore
 from ..report import ReportError, load_report
 from ..report_state import load_effective_state, set_manual_group_state
@@ -36,6 +36,7 @@ from .disposal import (
     validate_trash_path,
 )
 from .gate import GateRejected, check_request, gate_error_response
+from .report_snapshot import capabilities_for, snapshot_report
 from .report_view import build_view
 from .tasks import ScanTaskManager
 
@@ -146,6 +147,42 @@ def _resolve_trash(payload: PreviewPayload, document) -> str:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def _snapshot_payload(report_path: Path, document) -> dict[str, object]:
+    """报告指纹 + 时效 + 按钮可用性；指纹读不出来时只关闭清理入口。
+
+    报告能加载就说明内容可用，指纹失败（正在被改写、无权限 stat）不该把
+    整个结果页变成错误页 —— 用户仍然要能看到自己扫描出了什么。
+    """
+    started_at = document.raw_scan.get("startedAt")
+    try:
+        snapshot = snapshot_report(
+            report_path,
+            scan_started_at=started_at if isinstance(started_at, str) else None,
+        )
+    except ContractError as exc:
+        reason = exc.code.value
+    except OSError:
+        reason = ErrorCode.REPORT_INVALID.value
+    else:
+        payload = snapshot.to_dict()
+        payload["capabilities"] = capabilities_for(snapshot, partial=document.partial)
+        return payload
+    return {
+        "fingerprint": None,
+        "freshness": None,
+        "ageSeconds": None,
+        "capabilities": {
+            "canView": True,
+            "canPreview": False,
+            "canApply": False,
+            "canRestore": True,
+            "canIgnore": True,
+            "reason": reason,
+            "freshness": None,
+        },
+    }
+
+
 def create_app(
     manager: ScanTaskManager | None = None,
     disposal: DisposalTaskManager | None = None,
@@ -248,7 +285,9 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         ignore = _load_ignore()
         state = load_effective_state(document)
-        return build_view(document, ignore=ignore, state=state)
+        view = build_view(document, ignore=ignore, state=state)
+        view["snapshot"] = _snapshot_payload(report_path, document)
+        return view
 
     # --- 处置闭环 ---------------------------------------------------
 
