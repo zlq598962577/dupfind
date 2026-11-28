@@ -100,8 +100,9 @@
 
   async function api(path, options) {
     const opts = Object.assign({}, options);
+    opts.headers = Object.assign({ "X-Dupfind-Client": "web" }, opts.headers || {});
     if (opts.body !== undefined) {
-      opts.headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
+      opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(opts.body);
     }
     const response = await fetch(path, opts);

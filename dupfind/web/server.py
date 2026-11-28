@@ -6,14 +6,15 @@ import ntpath
 import os
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .. import __version__
 from ..apply import ApplyOptions, ExecutionError
 from ..config import ConfigError, load_config
+from ..contracts import ContractError
 from ..ignore import IgnoreError, IgnoreList, default_ignore_path, update_ignore
 from ..report import ReportError, load_report
 from ..report_state import load_effective_state, set_manual_group_state
@@ -34,6 +35,7 @@ from .disposal import (
     validate_restore_scope,
     validate_trash_path,
 )
+from .gate import GateRejected, check_request, gate_error_response
 from .report_view import build_view
 from .tasks import ScanTaskManager
 
@@ -156,6 +158,22 @@ def create_app(
     app.state.disposal = disposal
     app.state.ignore_path = Path(ignore_path) if ignore_path is not None else default_ignore_path()
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.middleware("http")
+    async def _gate(request: Request, call_next):
+        try:
+            check_request(request.method, request.headers)
+        except GateRejected as exc:
+            return gate_error_response(exc)
+        return await call_next(request)
+
+    @app.exception_handler(GateRejected)
+    def _gate_rejected(_: Request, exc: GateRejected) -> JSONResponse:
+        return gate_error_response(exc)
+
+    @app.exception_handler(ContractError)
+    def _contract_error(_: Request, exc: ContractError) -> JSONResponse:
+        return JSONResponse(status_code=exc.http_status, content=exc.body)
 
     def _load_ignore() -> IgnoreList:
         try:

@@ -1,0 +1,147 @@
+"""门禁与预置计划存储。"""
+
+from __future__ import annotations
+
+import sys
+
+import pytest
+
+from dupfind.contracts import PLAN_TOKEN_TTL_SECONDS
+from dupfind.web.gate import (
+    CLIENT_HEADER,
+    CLIENT_VALUE,
+    GATE_MAX_PLANS,
+    GateRejected,
+    PreparedPlan,
+    PreparedPlanStore,
+    check_client_header,
+    check_host,
+    check_origin,
+    check_request,
+)
+
+pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="dupfind 仅支持 Windows")
+
+HOST = "127.0.0.1:8123"
+WEB_HEADERS = {"host": HOST, CLIENT_HEADER: CLIENT_VALUE}
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1:8123", "localhost:8123", "[::1]:8123", "LOCALHOST"])
+def test_host_allows_loopback(host):
+    check_host(host)
+
+
+@pytest.mark.parametrize(
+    "host",
+    ["evil.example:8123", "127.0.0.1.evil.example:8123", "", "192.168.1.5:8123"],
+)
+def test_host_rejects_non_loopback(host):
+    with pytest.raises(GateRejected):
+        check_host(host)
+
+
+def test_dns_rebinding_host_is_rejected_even_with_loopback_ip():
+    # 解析到 127.0.0.1 不等于 Host 是 loopback：这正是 rebinding 的形态。
+    with pytest.raises(GateRejected):
+        check_request("GET", {"host": "attacker.test:8123"})
+
+
+@pytest.mark.parametrize("origin", [None, "", "http://127.0.0.1:8123", "http://localhost:8123"])
+def test_origin_allows_same_site_and_absent(origin):
+    check_origin(origin)
+
+
+@pytest.mark.parametrize("origin", ["http://evil.example", "https://127.0.0.1.evil.example"])
+def test_origin_rejects_cross_site(origin):
+    with pytest.raises(GateRejected):
+        check_origin(origin)
+
+
+def test_mutation_requires_client_header():
+    with pytest.raises(GateRejected):
+        check_request("POST", {"host": HOST})
+    with pytest.raises(GateRejected):
+        check_client_header({CLIENT_HEADER: "cli"})
+    check_request("POST", WEB_HEADERS)
+
+
+def test_get_only_checks_host():
+    check_request("GET", {"host": HOST})
+
+
+def test_mutation_with_cross_site_origin_is_rejected():
+    headers = dict(WEB_HEADERS)
+    headers["origin"] = "http://evil.example"
+    with pytest.raises(GateRejected):
+        check_request("POST", headers)
+
+
+def test_gate_endpoints_reject_foreign_host_and_origin(tmp_path):
+    from dupfind.web.disposal import DisposalTaskManager
+    from dupfind.web.server import create_app
+    from dupfind.web.tasks import ScanTaskManager
+    from web_fixtures import make_web_client
+
+    app = create_app(
+        manager=ScanTaskManager(tmp_path / "reports"),
+        disposal=DisposalTaskManager(),
+        ignore_path=tmp_path / "dupfind-ignore.json",
+    )
+    with make_web_client(app) as client:
+        assert client.get("/api/meta").status_code == 200
+        blocked = client.get("/api/meta", headers={"host": "attacker.test"})
+        assert blocked.status_code == 403
+        blocked_origin = client.post(
+            "/api/ignore",
+            json={"path": str(tmp_path)},
+            headers={"origin": "http://evil.example"},
+        )
+        assert blocked_origin.status_code == 403
+        no_header = client.post("/api/ignore", json={"path": str(tmp_path)}, headers={CLIENT_HEADER: ""})
+        assert no_header.status_code == 403
+
+
+def _plan(**overrides) -> PreparedPlan:
+    base = dict(
+        token=None,
+        report_path=r"D:\data\report.json",
+        trash_dir=r"D:\_dupfind_trash",
+        keep_mode="shortest",
+        min_savings=0,
+        verify_content=True,
+        group_ids=(1,),
+    )
+    base.update(overrides)
+    return PreparedPlan(**base)
+
+
+def test_prepared_plan_store_expires_after_ttl():
+    clock = {"now": 100.0}
+    store = PreparedPlanStore(ttl_seconds=10, clock=lambda: clock["now"])
+    plan = store.put(_plan())
+    assert store.get(plan.plan_id) is plan
+    clock["now"] += 9.9
+    assert store.get(plan.plan_id) is plan
+    clock["now"] += 0.1
+    assert store.get(plan.plan_id) is None
+
+
+def test_prepared_plan_store_evicts_oldest_when_full():
+    clock = {"now": 0.0}
+    store = PreparedPlanStore(ttl_seconds=600, max_entries=2, clock=lambda: clock["now"])
+    first = store.put(_plan())
+    clock["now"] = 1.0
+    second = store.put(_plan())
+    clock["now"] = 2.0
+    third = store.put(_plan())
+    assert store.get(first.plan_id) is None
+    assert store.get(second.plan_id) is second
+    assert store.get(third.plan_id) is third
+    assert len(store) == 2
+
+
+def test_prepared_plan_store_defaults_match_contract():
+    store = PreparedPlanStore()
+    plan = store.put(_plan())
+    assert plan.expires_at - plan.created_at == PLAN_TOKEN_TTL_SECONDS
+    assert GATE_MAX_PLANS >= 1
