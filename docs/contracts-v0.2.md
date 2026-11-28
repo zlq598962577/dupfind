@@ -1,0 +1,692 @@
+# dupfind v0.2 共享契约（第 0 批冻结）
+
+> 代码：`dupfind/contracts.py` ｜ 测试：`tests/test_contracts.py`
+> 权威来源：工作区计划文档 `IMPLEMENTATION-PLAN.md` §1（仓库外
+> `F:\AIWORKSPACE\work\dupfind_md\`）；与 `PLAN-V0.2.md` 的差异见 §14。
+> 状态：已冻结。错误码字符串、摘要算法、字段名与 JSON 类型不得再改；
+> 新增可选字段或形状变化必须递增 `CONTRACT_VERSION`。
+
+本文件是 M1（扫描覆盖账）、M2（状态与门禁）、M3（隔离区）、M4（结果页与处置）
+四条并行工作线的唯一契约。任何模块不得另建同名类、第二套错误码或第二份指纹
+算法。`contracts.py` 只依赖 stdlib 与 `safety.canonical`，不引入 FastAPI/Pydantic。
+
+---
+
+## 1. 通用序列化规则
+
+| 规则 | 内容 |
+|---|---|
+| 字段命名 | JSON 一律 camelCase；Python 属性 snake_case |
+| 时间戳 | 普通时间用带时区的 ISO 8601 字符串（如 `2026-11-29T10:00:00+08:00`） |
+| 纳秒时间戳 | 字段名以 `Ns` 结尾的值**一律为十进制字符串**，禁止 JSON 数字/浮点/指数。内部为 Python `int`，范围 `[-2^63, 2^63-1]` |
+| 摘要 | SHA-256，64 位小写十六进制，**不带** `sha256:` 前缀 |
+| 摘要输入 | `canonical_json()`：`sort_keys=True`、`separators=(",", ":")`、`ensure_ascii=False`、不允许 NaN/Infinity，UTF-8 |
+| 整数 | 必须是非 `bool` 的 `int`；浮点、字符串数字、`True/False` 一律拒绝。非纳秒整数（计数/大小/组号）范围 `0..2^53-1`（JS 安全整数）；纳秒为有符号 int64 字符串 |
+| 布尔 | 必须是 JSON 布尔，`0/1` 拒绝 |
+| 路径 | 见 §11；入参必须已是规范写法，解析器不替调用方纠正大小写/分隔符 |
+| 未知字段 | 五类契约对象（含两个 Fingerprint）一律拒绝；报告文档（`load_report`）与作为报告内容的 coverage 容忍并忽略 |
+
+`ns_to_json(int) -> str` / `ns_from_json(str) -> int` 是唯一的转换入口。
+`ns_from_json` 只接受 `^(0|-?[1-9][0-9]*)$`：拒绝 `+1`、`007`、`-0`、`1.0`、`1e9`、
+前后空格；超过 20 字符先拒绝，再做整数范围校验。
+
+---
+
+## 2. ReportFingerprint
+
+报告文件身份。由 M2 的 `load_report_snapshot` 用 `stat → read → stat` 生成：
+两次 stat 的 `size/mtimeNs` 必须一致，否则报告正在被改写（`report_changing`）。
+
+### 2.1 字段
+
+| 字段 | 类型 | 必填 | 含义 |
+|---|---|---|---|
+| `kind` | string | 是 | 固定 `"report_fingerprint"` |
+| `path` | string | 是 | 报告 JSON 的绝对盘符路径；身份键为 `normcase(abspath(path))` |
+| `size` | int | 是 | 报告文件字节数，`>= 0` |
+| `mtimeNs` | **string** | 是 | 报告文件的 `st_mtime_ns`，十进制字符串 |
+| `scanStartedAt` | string \| null | 是（键必须存在） | 报告 `scan.startedAt` 原样字符串；可空、可为空串或 ≤1024 字符的非法值；超长视为报告格式错误。非法/空值只影响时效判定（age_unknown），不阻止查看，见 §9 |
+| `sha256` | string | 否 | 报告文件内容的 SHA-256；默认只对 `size <= 64 MiB` 计算 |
+
+### 2.2 不变量
+
+1. `path` 是本地盘符绝对路径（`F:\...`），不是 UNC、不是 `\\?\` 前缀、无 `..`。
+2. `mtimeNs` 在 JSON 中永远是字符串；`int` 只存在于 Python 内存。
+3. `same_as()` 比较身份键、`size`、`mtimeNs`、`scanStartedAt`、`sha256`（全部字段）；
+   路径大小写/相对段不同但指向同一文件时视为同一身份。
+4. `scanStartedAt` 值为 null、空串、≤1024 字符的非法字符串或未来时间都不阻止
+   构造指纹（否则用户连结果都看不到）；但 `report_freshness()` 会返回
+   `age_unknown`，清理入口必须关闭。超过 1024 字符的字段值视为报告格式错误。
+5. `sha256` 只用于额外确认；是否计算由 M2 按 64 MiB 阈值决定，契约不强制。
+   `> 64 MiB` 的报告没有 `sha256`，只能靠 `size + mtimeNs` 识别；同大小、同
+   mtime 的整份替换检测不到。这是已知残余风险，M2 若需要更强保证，可对大报告
+   也计算 sha256（字段已支持）。
+
+### 2.3 JSON 示例
+
+```json
+{
+  "kind": "report_fingerprint",
+  "path": "F:\\reports\\dupfind-report.json",
+  "size": 1048576,
+  "mtimeNs": "1764512345678901234",
+  "scanStartedAt": "2026-11-29T10:00:00+08:00",
+  "sha256": "b1946ac92492d2347c6235b4d2611184b1946ac92492d2347c6235b4d2611184"
+}
+```
+
+---
+
+## 3. TrashFingerprint
+
+隔离区状态指纹。必须对**完整文件系统枚举**计算，不能按 manifest 汇总：
+未登记文件、manifest 已 purge 的文件也会被 `empty` 删除。枚举被上限截断时
+`truncated=true`，此时只允许查看，不允许签发还原令牌或清空。
+
+### 3.1 字段
+
+| 字段 | 类型 | 必填 | 含义 |
+|---|---|---|---|
+| `kind` | string | 是 | 固定 `"trash_fingerprint"` |
+| `path` | string | 是 | 隔离区绝对盘符路径；比较用 `safety.canonical` |
+| `fileCount` | int | 是 | payload 文件数（不含 marker/manifest） |
+| `bytes` | int | 是 | payload **去重后的物理占用**合计（按物理身份去重，allocated 不可知时回退 `st_size`），与 `EmptyStats.scanned_allocated_bytes` 同口径；不是逻辑大小，也不是「可释放量」 |
+| `manifestCount` | int | 是 | **逻辑批次**数：快照或 journal-only 各算一批；同一批的快照 + journal 合并为一行。用户可见的「批次数」就是它 |
+| `latestManifestMtimeNs` | string \| null | 是（键必须存在） | 逻辑批次的最新 `mtimeNs`（快照与 journal 取较新值）；`manifestCount==0` 时必须为 `null`，反之必须有值 |
+| `skippedLinks` | int | 是 | 枚举时跳过的 reparse point/junction 数 |
+| `keepManifests` | bool | 是 | 预览/执行时是否保留 manifest（镜像 `EmptyOptions.keep_manifests`） |
+| `payloadSha256` | string | 是 | §4.2 payload 摘要 |
+| `manifestsSha256` | string | 是 | §4.3 manifest 摘要 |
+| `markerSha256` | string | 是 | `.dupfind-trash.json` 原始字节的 SHA-256；marker 缺失/不可读时**不得**生成指纹 |
+| `truncated` | bool | 是 | 枚举是否被上限截断 |
+
+### 3.2 不变量
+
+1. `manifestCount == 0` 与 `latestManifestMtimeNs is None` 互为充要条件。
+2. `fileCount/bytes/manifestCount/skippedLinks` 均 `>= 0`。
+3. `payloadSha256`、`manifestsSha256`、`markerSha256` 必须是 64 位小写十六进制。
+4. `truncated` **不参与** payload/manifest 摘要（同一份已枚举内容被截断时，
+   两个摘要保持不变，便于判断是否是同一批文件）；但它参与
+   `RestoreToken.digest`（令牌必须绑定该安全标志）。
+5. `same_as()` 比较 `canonical(path)` 与全部字段；**任一侧 `truncated=true`
+   都直接返回 false**：枚举不完整时，即使摘要相同也可能漏掉未枚举的文件，
+   不能据此执行还原/清空。`same_identity()` 只比较 `path` + `markerSha256` +
+   `truncated`，供还原令牌使用（无关批次的 payload 变化不应阻止恢复）。
+6. 空隔离区也必须能生成指纹：`payloadSha256 = manifestsSha256 = SHA-256("[]")`
+   （`4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`）。
+7. `bytes` 用去重后的物理占用：与 `EmptyStats.scanned_allocated_bytes` 同口径，
+   避免「承诺 40GB、实际只释放 2GB」的硬链接虚报。
+8. `stat` 失败的文件不得用 0 伪造一行：枚举不完整时 M3 必须置
+   `truncated=true` 并拒绝签发令牌。marker 缺失/损坏的旧隔离区必须先
+   `--adopt` 写入合法 marker，才有资格生成指纹。
+
+### 3.3 构造入口
+
+```python
+TrashFingerprint.create(
+    path=...,
+    payload=list[PayloadEntry] | tuple[PayloadEntry, ...],
+    manifests=list[ManifestEntry] | tuple[ManifestEntry, ...],   # 每个逻辑批次一行（快照+journal 合并）
+    marker_sha256=...,       # sha256_digest(marker_bytes)
+    allocated_bytes=...,
+    skipped_links=0,
+    keep_manifests=True,
+    truncated=False,
+)
+```
+
+`create` 自动计算 `fileCount/manifestCount/latestManifestMtimeNs` 与两个摘要，
+调用方不得自行拼装这三个摘要。
+
+### 3.4 JSON 示例
+
+```json
+{
+  "kind": "trash_fingerprint",
+  "path": "F:\\_dupfind_trash",
+  "fileCount": 12,
+  "bytes": 12582912,
+  "manifestCount": 2,
+  "latestManifestMtimeNs": "1764512400000000000",
+  "skippedLinks": 0,
+  "keepManifests": true,
+  "payloadSha256": "0f8c0f8c0f8c0f8c0f8c0f8c0f8c0f8c0f8c0f8c0f8c0f8c0f8c0f8c0f8c0f8c",
+  "manifestsSha256": "9a3d9a3d9a3d9a3d9a3d9a3d9a3d9a3d9a3d9a3d9a3d9a3d9a3d9a3d9a3d9a3d",
+  "markerSha256": "4c2e4c2e4c2e4c2e4c2e4c2e4c2e4c2e4c2e4c2e4c2e4c2e4c2e4c2e4c2e4c2e",
+  "truncated": false
+}
+```
+
+---
+
+## 4. 摘要算法（v1 冻结）
+
+### 4.1 令牌 digest
+
+`digest = SHA-256(canonical_json(payload))`，`payload` 是对象 `to_dict()` 去掉
+`digest` 本身后的完整对象，**包含嵌套的 Fingerprint/ProtectionVersion**。
+因此改动报告指纹、保护版本、策略、keeper、路径顺序、时间戳都会让 digest 变化，
+`PlanToken.from_dict` 返回 `plan_changed`，`RestoreToken.from_dict` 返回
+`restore_changed`。
+
+`previewedAt` / `issuedAt` 由 `create` 与 `from_dict` 统一折算为 **UTC 秒级**
+ISO 后再计算 digest：同一个时刻的 `datetime`、其 `isoformat()`、`+08:00` 与
+`Z` 写法必须得到同一个摘要，否则重试/不同入口会被误判为令牌变化。客户端
+必须原样回传令牌，不要自行改写时间戳拼写。
+
+**digest 不是签名/MAC**：算法公开，能访问 loopback API 的攻击者可以重算。
+真正的安全边界是：服务端 `PreparedPlan`/`PreparedRestore` 存储 + `TrashLock`
+内重算指纹与签名 + Host/Origin/JSON/header 门禁。禁止「只校验 digest 就执行」。
+
+### 4.2 payload 摘要
+
+行结构（`PayloadEntry`）：
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `relpath` | string | 相对隔离区根的路径；反斜杠；无盘符、无 `..` |
+| `size` | int | 逻辑大小 |
+| `mtimeNs` | string（内部 int） | 文件 `st_mtime_ns` |
+| `nlink` | int | 硬链接数，`>= 1` |
+| `identity` | string | 稳定物理身份；如 fileId 十六进制或 `dev:ino` 回退值 |
+
+排序键：`(relpath, size, mtimeNs, nlink, identity)`。
+摘要输入是按上述顺序排列的 JSON 数组，每行键为
+`{"relpath","size","mtimeNs","nlink","identity"}`（`mtimeNs` 为字符串）。
+同一 `relpath`（精确字符串）出现两次即拒绝。
+
+**不使用 Unicode casefold**：`casefold()` 会把 `ß→ss`、`İ→i̇` 等不同文件名
+折叠成同一个键，而 NTFS 把它们视为不同文件；误判重复会让整个隔离区无法生成
+指纹。NTFS 枚举每个文件只给出一种写法，精确字符串去重足够。
+
+### 4.3 manifest 摘要
+
+行结构（`ManifestEntry`）是一个**逻辑 manifest**：`path`（快照的绝对盘符路径；
+journal-only 时用去掉 `.journal` 的快照名）、`size`（快照 + journal 字节和）、
+`mtimeNs`（两者较新值）。
+
+排序键：`(normcase(abspath(path)), size, mtimeNs)`。
+摘要输入每行键为 `{"path","size","mtimeNs"}`，其中 `path` 使用规范化后的键
+（大小写/相对段不同但指向同一 manifest 时摘要一致）。journal 是崩溃恢复的
+权威动作来源，必须与快照合并计入，不能只看快照。
+
+作用域：
+
+- `TrashFingerprint.manifestsSha256` 覆盖隔离区的**完整枚举**；
+- `RestoreToken.manifestSignature` 只覆盖**本次还原预览实际选中的 manifest
+  子集**（M3 应把快照与 journal 合并成一个逻辑行：path=快照路径、
+  size=快照+journal 字节、mtimeNs=两者较新值；journal-only 记录也要计入）。
+  两者都复用 `manifests_digest()`，调用方决定传入哪些行。
+
+**已知残余风险**：签名只绑定 `path + size + mtimeNs`，不包含 manifest 内容
+摘要。能改写 manifest 并用 `SetFileTime` 保持 size/mtime 的本地攻击者不在本
+契约的防篡改边界内；边界是服务端 `PreparedRestore` + `TrashLock` 内重算 +
+本地可信文件系统。需要更强保证时，M3 必须先升级契约（加内容摘要字段）。
+
+### 4.4 marker 摘要
+
+`markerSha256 = SHA-256(原始字节)`，不解析、不重排。marker 的 `createdAt` 等
+字段变化也会被检测到。
+
+---
+
+## 5. PlanToken
+
+处置计划令牌。预览时服务端把完整 `PreparedPlan` 存在内存，返回本对象；
+`apply` 只能执行同一个对象。任何 keeper/策略/保护版本/报告身份变化都必须
+`plan_changed`，不允许「拿旧计划执行新选择」。
+
+### 5.1 字段
+
+| 字段 | 类型 | 必填 | 含义 |
+|---|---|---|---|
+| `version` | int | 是 | 固定 `1`（`CONTRACT_VERSION`） |
+| `kind` | string | 是 | 固定 `"plan_token"` |
+| `report` | ReportFingerprint | 是 | 报告身份 |
+| `protection` | ProtectionVersion | 是 | 保护策略版本 |
+| `policy` | string | 是 | 保留策略标识；小写标识符，当前为 `shortest` / `newest` / `user`。影响计划的其它选项（trash、minSavings、verifyContent）由服务端 `PreparedPlan` 绑定；若需要让令牌也覆盖它们，应使用能唯一代表完整策略的标识 |
+| `items` | array | 是 | 逐组用户选择，按 `groupId` 严格升序、唯一 |
+| `groups` | array | 是 | 解析后的完整计划；与 `items` 的 groupId 一一对应、同序 |
+| `previewedAt` | string | 是 | 预览时刻；`create` 与 `from_dict` 都折算为 UTC 秒级 ISO 8601 后计算 digest；客户端必须原样回传令牌 |
+| `digest` | string | 是 | §4.1 |
+
+`items[]`：
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `groupId` | int | 组号，`>= 1` |
+| `keepPath` | string | 用户选择（或推荐）的保留文件绝对路径 |
+
+`groups[]`：
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `groupId` | int | 组号 |
+| `keepPaths` | string[] | 保留物理簇的全部路径；按 `normcase(abspath)` 升序、唯一 |
+| `removals` | string[] | 将移动的文件路径；按 `normcase(abspath)` 升序、唯一 |
+| `skipped` | string \| null | `null` = 可执行；非空 = 该组被跳过的原因（人话/稳定码） |
+
+### 5.2 不变量
+
+1. `items` 与 `groups` 的 groupId 集合、顺序完全一致，数量 `1..1000`。
+2. 可执行组（`skipped == null`）：`keepPaths` 与 `removals` 均非空；
+   `items[].keepPath` 必须属于该组 `keepPaths`（按 `normcase(abspath)` 比较）。
+3. 被跳过组（`skipped != null`）：`keepPaths` 与 `removals` 必须为空；
+   `items[].keepPath` 仍保留用户原始选择，用于审计。
+4. `keepPaths` 与 `removals` 在**整份令牌**内不得出现同一路径（按
+   `normcase(abspath)`）。这只是字符串级去重：junction/8.3/硬链接别名是
+   **物理身份**问题，必须由 `resolve_group_plan`/apply 在执行层用
+   `safety.canonical` + 报告 `fileId` 去重（见 §11/§14）；令牌层不 realpath。
+5. `PlanGroup` 构造会把 `keepPaths`/`removals` 规整为按 `normcase(abspath)`
+   升序（M4 可按报告顺序构造）；`PlanGroup.from_dict`/`PlanToken.from_dict`
+   对 wire 乱序/重复直接拒绝；`PlanToken.create` 负责整体排序与摘要。
+   令牌路径键**不**解析 junction/短名，解析不依赖 live 文件系统。
+6. `digest` 不匹配 → `plan_changed`。`previewedAt` 只做格式校验；
+   30 分钟 TTL 由 gate 层执行（`PLAN_TOKEN_TTL_SECONDS = 1800`）。
+7. `1000/50000`（组/路径）只是防滥用的硬上限；业务上的「一次最多 100 组」
+   由 gate 层返回 `batch_limit_exceeded`。
+
+### 5.3 JSON 示例
+
+```json
+{
+  "version": 1,
+  "kind": "plan_token",
+  "report": {
+    "kind": "report_fingerprint",
+    "path": "F:\\reports\\dupfind-report.json",
+    "size": 1048576,
+    "mtimeNs": "1764512345678901234",
+    "scanStartedAt": "2026-11-29T10:00:00+08:00"
+  },
+  "protection": {
+    "schemaVersion": 1,
+    "enabled": true,
+    "policySha256": "8d898d898d898d898d898d898d898d898d898d898d898d898d898d898d898d89",
+    "builtinVersion": 1
+  },
+  "policy": "shortest",
+  "items": [
+    {"groupId": 1, "keepPath": "F:\\photos\\a.jpg"},
+    {"groupId": 2, "keepPath": "F:\\docs\\b.docx"}
+  ],
+  "groups": [
+    {
+      "groupId": 1,
+      "keepPaths": ["F:\\photos\\a.jpg"],
+      "removals": ["F:\\backup\\a.jpg"],
+      "skipped": null
+    },
+    {
+      "groupId": 2,
+      "keepPaths": [],
+      "removals": [],
+      "skipped": "受保护路径"
+    }
+  ],
+  "previewedAt": "2026-11-29T02:05:00+00:00",
+  "digest": "e3b0e3b0e3b0e3b0e3b0e3b0e3b0e3b0e3b0e3b0e3b0e3b0e3b0e3b0e3b0e3b0"
+}
+```
+
+---
+
+## 6. RestoreToken
+
+还原令牌。预览时服务端保存预览结果，执行时先 claim `TrashLock`，锁内重新
+枚举隔离区、重算指纹与 manifest 签名，再与令牌比对；任何变化 →
+`restore_changed`。
+
+### 6.1 字段
+
+| 字段 | 类型 | 必填 | 含义 |
+|---|---|---|---|
+| `version` | int | 是 | 固定 `1` |
+| `kind` | string | 是 | 固定 `"restore_token"` |
+| `report` | ReportFingerprint | 是 | 报告身份（**不允许 null**，见 §14 第 3 条） |
+| `trash` | TrashFingerprint | 是 | 隔离区状态 |
+| `manifestSignature` | string | 是 | §4.3 的 manifest 摘要 |
+| `onConflict` | string | 是 | `"skip"` 或 `"rename"`；Web 不提供 `overwrite` |
+| `effectiveGroupIds` | int[] | 是 | 预览实际覆盖的组；严格升序、唯一、非空、`1..1000` |
+| `previewDigest` | string | 是 | 预览载荷的 SHA-256（M2 用 `digest_json` 计算） |
+| `issuedAt` | string | 是 | 签发时刻；`create` 与 `from_dict` 都折算为 UTC 秒级 ISO 8601 后计算 digest；客户端必须原样回传令牌 |
+| `digest` | string | 是 | §4.1，覆盖上述全部字段与嵌套对象 |
+
+### 6.2 不变量
+
+1. `trash.truncated` 必须为 `false`；截断的枚举不能签发或执行还原令牌。
+2. 执行请求的 `groupIds` 必须与 `effectiveGroupIds` **完全一致**（集合相等，
+   排序规范化后比较）；不得在服务端重新推导出另一组 id。
+3. 锁内重算：`trash.same_identity(当前指纹)` 且 `manifestSignature` 相等，否则
+   `restore_changed`。还原只比较隔离区身份（`path` + `markerSha256` +
+   `truncated`）与本次选中的 manifest 签名；`payloadSha256`/计数属于清空口径，
+   无关批次新增文件不应阻止恢复。清空/清空预览才使用完整 `same_as`。
+4. `onConflict` 只允许 `skip` / `rename`；`rename` 也必须走
+   `move_file_no_replace`，不得回退到覆盖式移动。
+5. `report` 用于把还原结果回填到正确的报告；相对路径、缺失报告一律拒绝。
+6. `previewDigest` 绑定用户看到的预览数字；M2 计算时应剔除易变字段
+   （任务进度、耗时），只保留决定「会动哪些文件」的字段。
+
+### 6.3 JSON 示例
+
+```json
+{
+  "version": 1,
+  "kind": "restore_token",
+  "report": {
+    "kind": "report_fingerprint",
+    "path": "F:\\reports\\dupfind-report.json",
+    "size": 1048576,
+    "mtimeNs": "1764512345678901234",
+    "scanStartedAt": "2026-11-29T10:00:00+08:00"
+  },
+  "trash": {
+    "kind": "trash_fingerprint",
+    "path": "F:\\_dupfind_trash",
+    "fileCount": 12,
+    "bytes": 12582912,
+    "manifestCount": 2,
+    "latestManifestMtimeNs": "1764512400000000000",
+    "skippedLinks": 0,
+    "keepManifests": true,
+    "payloadSha256": "0f8c0f8c0f8c0f8c0f8c0f8c0f8c0f8c0f8c0f8c0f8c0f8c0f8c0f8c0f8c0f8c",
+    "manifestsSha256": "9a3d9a3d9a3d9a3d9a3d9a3d9a3d9a3d9a3d9a3d9a3d9a3d9a3d9a3d9a3d9a3d",
+    "markerSha256": "4c2e4c2e4c2e4c2e4c2e4c2e4c2e4c2e4c2e4c2e4c2e4c2e4c2e4c2e4c2e4c2e",
+    "truncated": false
+  },
+  "manifestSignature": "7b1a7b1a7b1a7b1a7b1a7b1a7b1a7b1a7b1a7b1a7b1a7b1a7b1a7b1a7b1a7b1a",
+  "onConflict": "skip",
+  "effectiveGroupIds": [1, 2],
+  "previewDigest": "e5f6e5f6e5f6e5f6e5f6e5f6e5f6e5f6e5f6e5f6e5f6e5f6e5f6e5f6e5f6e5f6",
+  "issuedAt": "2026-11-29T02:06:00+00:00",
+  "digest": "3c9d3c9d3c9d3c9d3c9d3c9d3c9d3c9d3c9d3c9d3c9d3c9d3c9d3c9d3c9d3c9d"
+}
+```
+
+---
+
+## 7. ProtectionVersion
+
+保护策略版本。只用于判断「保护策略是否变化」，不承载策略内容本身。
+
+| 字段 | 类型 | 必填 | 含义 |
+|---|---|---|---|
+| `schemaVersion` | int | 是 | 固定 `1`（`PROTECTION_SCHEMA_VERSION`） |
+| `enabled` | bool | 是 | 软保护是否启用 |
+| `policySha256` | string | 是 | 有效策略摘要，见下 |
+| `builtinVersion` | int | 是 | 内置默认策略版本，`>= 1` |
+
+`policySha256` 的输入（经 `canonical_json` 后 SHA-256）：
+
+```json
+{
+  "builtinVersion": 1,
+  "exempt": ["f:\\appdata\\local\\exempt"],
+  "scanSkip": ["f:\\temp"],
+  "soft": ["f:\\appdata\\local", "f:\\windows"]
+}
+```
+
+- 三个路径列表先逐项 `normcase(normpath(abspath(path)))`（纯路径键，**不**
+  解析 junction/8.3 短名），去重、排序；相对路径/UNC 直接 `config_invalid`。
+  摘要只描述「配置写了什么」；真正的保护判定在执行层用 `safety.canonical`
+  做，不能让 junction 布局变化导致同一配置在预览/执行间 409。
+- **不含**时间戳、配置文件名、进程信息。
+- **不含** `enabled`：启用/停用由字段本身比较；`policySha256` 只描述策略内容。
+- 变化 `soft/scanSkip/exempt/builtinVersion` 中任一项都必须改变 `policySha256`；
+  否则重启后旧令牌会被误判为有效。
+- 必须用 `ProtectionVersion.create()` 计算策略摘要；直接构造只能用于解析
+  已有 wire 值，不得自行拼一个与内容不一致的 `policySha256`。
+
+### 7.1 JSON 示例
+
+```json
+{
+  "schemaVersion": 1,
+  "enabled": true,
+  "policySha256": "8d898d898d898d898d898d898d898d898d898d898d898d898d898d898d898d89",
+  "builtinVersion": 1
+}
+```
+
+---
+
+## 8. coverage 七分区
+
+扫描报告的 `scan.coverage` 必须是**文件级互斥分区**：
+
+| 分区 | 含义 |
+|---|---|
+| `nameFilteredOut` | 同大小，但文件名规则未命中，未做内容比对 |
+| `sampleOnly` | 只做了头尾采样，未做全量比对 |
+| `contentCompared` | 完成全量内容比对且确认相同 |
+| `contentCompareFailed` | 内容比对失败/读取出错 |
+| `shared` | 硬链接（同一物理文件） |
+| `hashSkipped` | 用户选择跳过哈希 |
+| `unprocessed` | 扫描未完成/取消而未处理 |
+
+不变量：七项均为 `>= 0` 的整数，且
+
+```text
+sum(七项) == scan.coverage.sameSizeFiles
+```
+
+`validate_coverage(counts, same_size_files=...)` 是唯一校验入口，失败返回
+`report_invalid`。总数从 `counts[COVERAGE_TOTAL_KEY]` 自动读取，也可显式传入；
+两者都有时必须相等；**都没有时拒绝**（不能只校验七项就放过，否则 M1 少写一个
+分区也发现不了）。未知键按可选元数据容忍（报告 v1 只加可选字段）；
+`coverage_total(counts)` 只累加七个已知分区。
+
+```json
+{
+  "sameSizeFiles": 21,
+  "nameFilteredOut": 15,
+  "sampleOnly": 1,
+  "contentCompared": 3,
+  "contentCompareFailed": 0,
+  "shared": 1,
+  "hashSkipped": 0,
+  "unprocessed": 1
+}
+```
+
+---
+
+## 9. 报告时效
+
+- `REPORT_MAX_AGE_SECONDS = 86400`。有效窗口是
+  `[scanStartedAt, scanStartedAt + 86400)`：**恰好 86400 秒即过期**。
+- `report_freshness(started_at, now=...)` 返回三态：
+  - `fresh`：在窗口内；
+  - `expired`：`age >= 86400`；
+  - `age_unknown`：缺失、空串、非法 ISO、无时区（naive）、未来时间。
+    `scanStartedAt` 是报告外部数据，空串/≤1024 字符的非法值仍可构造指纹供查看；
+    超过 1024 字符视为报告格式错误。
+- `age_unknown` 与 `expired` 都必须 fail-closed：结果页仍可查看、覆盖账仍可看，
+  但清理/处置入口关闭；`capabilities.reason` 直接使用 `age_unknown` / `expired`。
+- `report_age_seconds()` 对同一输入返回截断到整数秒的年龄，未知返回 `None`。
+- `now` 必须带时区；传入 naive `datetime` 是编程错误，抛 `ValueError`。
+- 服务器时钟回拨造成 `startedAt` 在未来时，不做容差补偿，直接 `age_unknown`
+  —— 宁可要求重扫，也不拿时间可疑的报告清理文件。
+
+---
+
+## 10. 统一错误码与错误体
+
+错误体固定为：
+
+```json
+{
+  "detail": {
+    "code": "plan_changed",
+    "message": "计划已变化，请重新预览",
+    "current": null
+  }
+}
+```
+
+`current` 键始终存在；不适用时为 `null`，适用时放当前指纹/摘要等可序列化值。
+`error_body()` 与 `ContractError.detail` / `.body` 产出同一形状。
+
+| 错误码 | HTTP | 触发场景 | 前端动作 |
+|---|---|---|---|
+| `report_changed` | 409 | 报告 `path/size/mtimeNs/scanStartedAt` 变化 | 重新加载/重扫 |
+| `report_changing` | 409 | 两次 stat 不一致，报告正在被改写 | 稍后重试 |
+| `report_partial` | 409 | 报告 `scan.partial=true` | 只读，禁止清理 |
+| `report_expired` | 409 | 超过 24h，或 `age_unknown` | 重扫后清理 |
+| `plan_changed` | 409 | 计划令牌字段/摘要变化、keeper/策略/保护版本变化 | 重新预览 |
+| `restore_changed` | 409 | 隔离区指纹/manifest 签名/令牌变化 | 重新预览还原 |
+| `trash_changed` | 409 | 隔离区枚举结果与预览不同 | 重新预览/清空 |
+| `trash_busy` | 409 | 同一隔离区已有任务持有 `TrashLock` | 等待或取消 |
+| `trash_invalid` | 422 | 目录不是合法 dupfind 隔离区（marker/schema 不合法） | 选择正确目录 |
+| `preview_required` | 409 | 未先预览就执行 | 先预览 |
+| `report_invalid` | 422 | 报告/指纹/coverage 格式非法 | 重新扫描/选择报告 |
+| `report_missing` | 404 | 报告文件不存在 | 选择其它结果 |
+| `batch_limit_exceeded` | 422 | 超过一次 100 组等业务上限 | 减少选择 |
+| `items_required` | 400 | 请求没有 `items` | 选择要清理的组 |
+| `group_ids_required` | 400 | 还原缺少显式 `groupIds` | 重新预览 |
+| `invalid_keeper` | 422 | 用户选择的 keeper 受保护/在隔离区/已变化 | 改选保留项 |
+| `config_invalid` | 422 | 配置文件/保护策略非法 | 修复配置 |
+
+`trash_busy` / `trash_invalid` 是计划错误码列表之外的补充：现有代码已经抛出
+`TrashBusy` / `TrashError`，必须有稳定的机器码，不能让前端解析中文文本。
+
+---
+
+## 11. 路径规则
+
+所有契约路径（报告、隔离区、keeper、removals、manifest、策略目录）必须：
+
+1. 是本地盘符绝对路径（`F:\...`），盘符为 `[A-Za-z]:`；
+2. 使用反斜杠，不接受 `/`；
+3. 不以 `\\`（UNC）、`\\?\`、`\\.\` 开头；
+4. 不含 `.` / `..` 段、空段、尾随空格或点的段；
+5. 段内不含 `<>:"|?*` 与 C0/C1/DEL 控制字符；单段 `<= 255` 字符，总长 `<= 32767`；
+6. 段名不是 Windows 保留设备名（`CON/PRN/AUX/NUL/COM1-9/LPT1-9`，带扩展名也算）。
+   这是保守的经典 DOS 设备名清单，不探测 OS 设备语义（`CONIN$`/`CLOCK$` 等
+   未列入；个别 Windows 版本允许把 `CON` 当普通文件）。真正的设备/越界防护
+   在执行层的 `long_path`/`validate_source_path`；此处拒绝只是 fail-closed。
+7. 不能是盘符根（`F:\`）本身（文件/隔离区目录都必须有名字）。
+
+三类路径身份：
+
+- `report_path_key(path) = normcase(abspath(path))`：报告、令牌内路径、保护
+  策略的**声明身份**；纯字符串运算、不访问文件系统。M2/M3/M4 统一用它比较
+  报告路径，不得各自 `normpath`。
+- `safety.canonical(path)`：隔离区**物理身份**（`TrashFingerprint.same_as`）
+  与执行层的保护/越界判定；解析 8.3 短名、junction、大小写。
+- 令牌解析不得调用 `canonical`：否则 junction/短名布局变化会让未篡改的令牌
+  失效；令牌只保证「签发时看到的那组路径」不变，实时安全判定仍在执行层。
+
+令牌里的路径**不**要求文件当前存在（预览后文件可能被删除），存在性检查在
+预览/执行的 live 校验里做，不在 `from_dict` 里做。
+
+---
+
+## 12. 兼容性规则
+
+1. **报告 v1**：`version` 保持 `1`，只允许新增**可选**字段。读取端必须容忍
+   未知字段；旧报告缺 `scan.coverage` 时显示「旧结果没有覆盖记录」，绝不补 0。
+2. **契约对象**：五类对象的 `from_dict` 一律拒绝未知字段（它们会嵌进令牌授权
+   还原/清空或决定计划；未知字段可能是新增的安全标志，静默忽略等于按不完整的
+   理解执行。形状变化必须递增 `version`/`schemaVersion`）。
+3. **报告文档 / coverage**：`load_report` 对未知字段继续容忍并忽略（报告 v1
+   规则）；coverage 对象里的未知键视为可选元数据，不参与七分区求和。
+4. **错误码**：字符串值永久冻结；新增码只能追加，不能改旧值。
+5. **摘要算法**：v1 固定 SHA-256 + canonical JSON；算法变化必须递增
+   `CONTRACT_VERSION`，旧令牌不得被新语义接受。
+6. **`mtimeNs`**：永远是十进制字符串；任何接受 JSON 数字的宽松解析都视为缺陷。
+7. **字段名/类型**：`ContractError` 是唯一校验异常；HTTP 层按
+   `ERROR_HTTP_STATUS` 映射，不得自建第二份映射。
+8. **摘要稳定性边界**：路径键使用 `os.path.normcase`（Windows 语义，底层是
+   Python 的 Unicode 基线）。令牌只在 30 分钟内同进程/同版本使用，不承诺跨
+   Python 大版本复用持久摘要；安装包固定 3.12。报告/隔离区指纹每次预览都
+   重新计算，不做长期持久化比较。
+
+---
+
+## 13. M1–M4 可依赖的接口
+
+### M1（扫描覆盖账）
+
+- `COVERAGE_PARTITIONS`、`COVERAGE_TOTAL_KEY`
+- `coverage_total(counts)`、`validate_coverage(counts, same_size_files=...)`
+- `ErrorCode.REPORT_INVALID`
+
+### M2（报告快照/指纹/门禁/时效）
+
+- `ReportFingerprint`（构造 + `to_dict/from_dict/same_as/path_key`）
+- `report_path_key`、`REPORT_SHA256_MAX_BYTES`
+- `REPORT_MAX_AGE_SECONDS`、`FRESHNESS_*`、`report_age_seconds`、`report_freshness`
+- `ErrorCode`、`ERROR_HTTP_STATUS`、`ERROR_CODES`、`error_body`、`ContractError`
+- `ns_to_json`、`ns_from_json`、`canonical_json`、`digest_json`、`sha256_digest`
+
+### M3（隔离区枚举/还原/清空）
+
+- `TrashFingerprint`（`create` + `to_dict/from_dict/same_as/same_identity`）
+- `PayloadEntry`、`ManifestEntry`、`payload_digest`、`manifests_digest`
+- `sha256_digest`（marker 原始字节）
+- `RestoreToken`（`create` + `to_dict/from_dict`）、`RESTORE_CONFLICT_MODES`
+- `ErrorCode.TRASH_CHANGED / TRASH_BUSY / TRASH_INVALID / RESTORE_CHANGED`
+
+### M4（结果页/预览/处置计划）
+
+- `PlanToken`（`create` + `to_dict/from_dict`）、`PlanItem`、`PlanGroup`
+  （直接构造，构造会规整路径顺序；`from_dict` 校验 wire 顺序）
+- `ProtectionVersion`（`create` + `to_dict/from_dict/same_as`）
+- `PlanToken.create` 负责排序与摘要；M4 只构造 `items/groups`，不得自算 digest。
+- `PlanToken.groups[].skipped` 是**每组**的跳过原因；逐文件 live 校验结果放在
+  服务端 `PreparedPlan`，执行前重新校验，不写进令牌。
+
+### 所有线共同
+
+- `CONTRACT_VERSION`、`MAX_TOKEN_GROUPS`、`MAX_TOKEN_PATHS`
+- `ContractError` 的 `code/http_status/detail/body`
+
+---
+
+## 14. 与计划文档的冲突与保守取舍
+
+| # | 冲突/歧义 | 取舍 | 理由 |
+|---|---|---|---|
+| 1 | PLAN-V0.2 §M2 写「指纹用 `mtime_ns` 整数」 | JSON 一律十进制字符串 | IMPLEMENTATION-PLAN §1.2 与第 0 批任务明确要求；JS Number 53 位会丢纳秒 |
+| 2 | 字段名 `mtime_ns`（PLAN） vs `mtimeNs`（IMPLEMENTATION-PLAN） | `mtimeNs` | 以逐文件实施计划为准，且与现有 Web 驼峰风格一致 |
+| 3 | `RestoreToken.report` 是否可为 null（IMPLEMENTATION-PLAN §5 待拍板的「报告丢失时按批次还原」） | 必填，不允许 null | 该产品决策尚未确认；宁可让安装包用户走 CLI/导出清单，也不先开放无报告还原 |
+| 4 | 「超过 24 小时」的字面含义 | 恰好 86400 秒即过期 | 有效窗口取半开区间，更保守；多拒一次比拿 24h 前的报告误删好 |
+| 5 | `TrashFingerprint.keepManifests` 是 bool 还是计数 | bool | 与 `EmptyOptions.keep_manifests` 同名同义；计数已有 `manifestCount` |
+| 6 | `PlanToken.groups[].skipped` 的形状 | 组级可空原因字符串 | 计划只给出单字段；逐文件跳过明细属于易变预览数据，执行前必须重新校验，不应固化进令牌 |
+| 7 | `latestManifestMtimeNs` 未标 `?` | 允许 null，但仅当 `manifestCount==0` | 空隔离区也必须能生成指纹；有 manifest 时必须给出时间 |
+| 8 | `manifestCount` 是否含 journal | 按逻辑批次计数：快照 + journal 合并为一批，journal-only 也算一批 | journal 是崩溃恢复的权威动作来源；只看快照会漏掉「刚移动、未落快照」的文件 |
+| 9 | 错误码列表以 `...` 结尾 | 追加 `trash_busy`、`trash_invalid` | 现有 `TrashBusy`/`TrashError` 需要稳定机器码；值一旦发布不再改 |
+| 10 | `scanStartedAt` 标为必填但允许缺失的场景 | 键必须存在，值可为 null/空串/≤1024 字符的非法值 | 既保持字段表严格，又满足「查看可用、清理 fail-closed」；超长值视为报告格式错误 |
+| 11 | `truncated` 不参与摘要 | 不参与 payload/manifest 摘要；任一侧为 true 时 `same_as=false`；令牌 digest 覆盖该字段（合法令牌只允许 false） | 摘要用于比较同一批已枚举内容；安全标志必须绑定到令牌，否则截断状态可被忽略 |
+| 12 | `TrashFingerprint.bytes` 的口径 | 物理占用（allocated） | 与清空后的「实际释放」同口径，避免硬链接虚报 |
+| 13 | PLAN 要求「对完整枚举计算」 | 契约不检查完整性，只提供 `truncated` 标志 | 枚举属于 M3 业务；M3 必须在 `truncated=true` 时拒绝签发令牌/清空 |
+| 14 | 报告 `sha256` 的 64 MiB 阈值 | 只给常量，不在契约强制 | 「默认只对 ≤64MiB 计算」是 M2 策略，强制会把大报告的额外校验变成非法 |
+| 15 | `PlanToken.policy` 的取值集合 | 只约束为小写标识符，不枚举 | 避免 v0.3 新增 `oldest/largest` 等启发式时被迫改契约；当前推荐值写进文档 |
+| 16 | `report_path_key` 与 `safety.canonical` 的分工 | 报告/令牌/策略用 normcase(abspath)；隔离区物理身份与执行层安全判定用 canonical | 令牌解析不能依赖 live 文件系统（junction 变化会让未篡改令牌失效）；隔离区必须解析 junction/短名 |
+| 17 | `markerSha256` 是否允许 null（旧隔离区没有 marker） | 必填；无 marker 的旧隔离区先在 CLI 显式 `--adopt`，Web 不替未标记目录「祝福」 | 给已有目录补 marker 等于把它认定为可被 `empty` 清空的隔离区；这正是假 manifest 漏洞的核心，不能由 Web 自动完成 |
+| 18 | 契约对象是否容忍未知字段 | 五类对象全部拒绝；只有报告文档（`load_report`）与 coverage 内容容忍 | 指纹会嵌进令牌参与授权，忽略未知字段等于按不完整语义执行；报告文档是长期用户数据，必须前向可读 |
+| 19 | 非纳秒整数是否允许超过 2^53 | 限制在 `0..2^53-1`；纳秒走字符串 int64 | 这些值会以 JSON 数字进入浏览器，超过 2^53 会丢精度；mtimeNs 已用字符串规避 |
+| 20 | manifest 排序键：计划写 `name+size+mtimeNs` | 用 `normcase(abspath(path))+size+mtimeNs` | 不同子目录可能有同名 manifest；用绝对路径键才不会混淆。M3 必须以 §4.3 为准 |
+| 21 | `PlanToken.policy` 的推荐值只描述 keeper 策略 | 完整执行选项由服务端 `PreparedPlan` 绑定；gate 必须以 PreparedPlan 句柄（或完整策略派生的唯一 `policy` 标识）定位计划，禁止仅凭 digest 认定同一计划 | 两个预览的令牌字段相同但 trash/minSavings/verifyContent 不同时，digest 可以相同；安全依赖 PreparedPlan，不依赖 digest 单独定位 |
+
+---
+
+## 15. 不变量速查（评审用）
+
+1. 任何 `mtimeNs` 出现在 JSON 里都是字符串；任何 JSON 数字都会被拒绝。
+2. 令牌 digest 覆盖嵌套对象；改任何字段都必须 `*_changed`。
+3. `PlanToken.items` 与 `groups` 的 groupId 一一对应、同序；keeper 必须在
+   `keepPaths` 内；同一路径不得出现在两个组或两个角色中。
+4. `RestoreToken.effectiveGroupIds` 非空、升序、唯一；执行时不得重新推导。
+5. `TrashFingerprint.truncated=true` → 不签发还原令牌、不允许清空。
+6. marker 缺失/不可读 → 不生成 `TrashFingerprint`（M3 返回 `trash_invalid`）。
+7. 恰好 86400 秒 → `expired`；未来/缺失/非法 `startedAt` → `age_unknown`。
+8. 错误码字符串、HTTP 映射、摘要算法在 v1 内不再变化。
+9. 报告 v1 只加可选字段（`load_report` 容忍未知字段）；五类契约对象一律拒绝未知字段。
+10. `config.py` 未修改；`REPORT_MAX_AGE_SECONDS` 的唯一来源是 `dupfind/contracts.py`。
+11. `previewedAt` / `issuedAt` 由 `create` 折算 UTC 秒级；同一时刻的
+    `datetime`、`isoformat()`、`+08:00`、`Z` 摘要一致。
+12. `payload` 的 `relpath` 精确去重，不做 Unicode casefold；令牌/策略路径键
+    不 realpath，隔离区物理身份才用 `canonical`。
