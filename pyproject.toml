@@ -12,6 +12,7 @@ dependencies = ["typer>=0.9"]
 [project.optional-dependencies]
 blake3 = ["blake3>=0.4"]
 web = ["fastapi>=0.110", "uvicorn>=0.29"]
+dev = ["pytest>=8", "httpx2>=2.16", "ruff==0.17.6"]
 
 [project.scripts]
 dupfind = "dupfind.cli:main"
