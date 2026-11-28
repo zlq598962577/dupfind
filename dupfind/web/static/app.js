@@ -153,6 +153,22 @@
     $("themeToggle").addEventListener("click", () => {
       applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
     });
+    $("quitButton").addEventListener("click", () => quitApp());
+  }
+
+  async function quitApp() {
+    if (!window.confirm("关闭 dupfind？扫描与处置任务会一并停止。")) return;
+    try {
+      const result = await api("/api/quit", { method: "POST", body: {} });
+      if (result && result.stopping) {
+        document.body.innerHTML =
+          '<main class="panel"><h2>dupfind 已退出</h2><p>可以关闭这个标签页了。</p></main>';
+      } else {
+        toast("当前运行方式不支持自停，请关闭命令行窗口", true);
+      }
+    } catch (error) {
+      toast(`退出失败：${error.message}`, true);
+    }
   }
 
   // ---------- 汇总栏 ----------

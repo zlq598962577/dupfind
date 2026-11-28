@@ -38,7 +38,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--host", default=DEFAULT_HOST, help=f"监听地址，默认 {DEFAULT_HOST}")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"监听端口，默认 {DEFAULT_PORT}")
-    parser.add_argument("--report-dir", default="", help="扫描报告目录，默认工作目录下 dupfind-reports")
+    parser.add_argument(
+        "--report-dir",
+        default="",
+        help="扫描报告目录，默认 %LOCALAPPDATA%\\dupfind\\reports（开发时退回工作目录）",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -55,13 +59,28 @@ def main(argv: list[str] | None = None) -> int:
         print(f"端口 {args.port}-{args.port + PORT_SCAN_RANGE - 1} 均不可用，请用 --port 指定其他端口。", file=sys.stderr)
         return 2
 
-    report_dir = Path(args.report_dir) if args.report_dir else Path.cwd() / "dupfind-reports"
+    report_dir = Path(args.report_dir) if args.report_dir else _default_report_dir()
     app = create_app(ScanTaskManager(report_dir), bind_host=args.host)
     print(f"dupfind web 启动中：http://{args.host}:{port}")
     print(f"报告目录：{report_dir}")
     print("处置的文件先移入 <盘符>:\\_dupfind_trash，清空隔离区后才真正释放空间。")
-    uvicorn.run(app, host=args.host, port=port, log_level="warning")
+    config = uvicorn.Config(app, host=args.host, port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    app.state.shutdown = lambda: setattr(server, "should_exit", True)
+    server.run()
     return 0
+
+
+def _default_report_dir() -> Path:
+    """安装包下写到用户数据目录；源码运行时保持旧行为，避免测试污染用户目录。"""
+    from ..app_paths import reports_dir
+
+    try:
+        directory = reports_dir()
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory
+    except OSError:
+        return Path.cwd() / "dupfind-reports"
 
 
 if __name__ == "__main__":

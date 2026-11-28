@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ntpath
 import os
+import threading
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -553,6 +554,15 @@ def create_app(
                 detail="报告已被重新扫描，旧状态不再适用；请重新加载报告后再操作",
             )
         return {"groupId": payload.groupId, "state": state}
+
+    @app.post("/api/quit")
+    def quit_app() -> dict[str, object]:
+        """关闭本地服务。只有 loopback 客户端能到这里（门禁已挡住外部 Host/Origin）。"""
+        shutdown = getattr(app.state, "shutdown", None)
+        if shutdown is None:
+            return {"stopping": False, "reason": "当前进程不支持自停"}
+        threading.Timer(0.2, shutdown).start()
+        return {"stopping": True}
 
     @app.get("/api/config")
     def read_config() -> dict[str, object]:
