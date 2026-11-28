@@ -136,17 +136,14 @@ def _wait(client, task_id: str, timeout: float = 20.0) -> dict:
 
 
 @pytest.fixture
-def client(tmp_path: Path):
-    from fastapi.testclient import TestClient
-
+def client(tmp_path: Path, web_client):
     from dupfind.web.disposal import DisposalTaskManager
     from dupfind.web.server import create_app
     from dupfind.web.tasks import ScanTaskManager
 
     manager = ScanTaskManager(tmp_path / "reports")
     app = create_app(manager=manager, disposal=DisposalTaskManager())
-    with TestClient(app) as test_client:
-        yield test_client
+    return web_client(app)
 
 
 @pytest.fixture(autouse=True)

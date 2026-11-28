@@ -42,9 +42,7 @@ def report_path(tmp_path: Path, data: Path) -> Path:
 
 
 @pytest.fixture
-def client(tmp_path: Path):
-    from fastapi.testclient import TestClient
-
+def client(tmp_path: Path, web_client):
     from dupfind.web.disposal import DisposalTaskManager
     from dupfind.web.server import create_app
     from dupfind.web.tasks import ScanTaskManager
@@ -55,8 +53,7 @@ def client(tmp_path: Path):
         # 必须指到临时目录：默认清单在工作目录，测试会污染仓库根目录
         ignore_path=tmp_path / "dupfind-ignore.json",
     )
-    with TestClient(app) as test_client:
-        yield test_client
+    return web_client(app)
 
 
 def _wait(client, task_id: str, timeout: float = 20.0) -> dict:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
@@ -38,3 +39,12 @@ def data_root(tmp_path: Path) -> Path:
     root = tmp_path / "data"
     root.mkdir()
     return root
+
+
+@pytest.fixture
+def web_client():
+    """返回 TestClient 工厂；Host 与客户端标识必须和浏览器一致，门禁才放行。"""
+    from web_fixtures import make_web_client
+
+    with ExitStack() as stack:
+        yield lambda app: stack.enter_context(make_web_client(app))
