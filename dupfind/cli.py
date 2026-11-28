@@ -306,10 +306,12 @@ def _lock_target(path: str) -> str:
 
 
 def _default_trash(root: str) -> str:
-    drive, _ = ntpath.splitdrive(os.path.abspath(root))
-    if not drive or not drive.endswith(":"):
-        _fail(f"无法从报告根路径推断盘符: {root}", EXIT_USAGE)
-    return ntpath.join(drive + "\\", "_dupfind_trash")
+    from .app_paths import resolve_default_trash
+
+    try:
+        return resolve_default_trash(root)
+    except ValueError as exc:
+        _fail(f"无法确定默认隔离区: {exc}", EXIT_USAGE)
 
 
 @app.command()

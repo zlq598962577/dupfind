@@ -9,6 +9,10 @@ from pathlib import Path
 SIZE = 4096
 
 
+def _now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
 def write_file(path: Path, size: int = SIZE, fill: bytes = b"x") -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes((fill * size)[:size])
@@ -38,7 +42,7 @@ def write_report(
     size: int = SIZE,
     partial: bool = False,
     status: str = "confirmed",
-    started_at: str = "2026-01-01T00:00:00+08:00",
+    started_at: str | None = None,
     name: str = "report.json",
 ) -> Path:
     """按给定文件列表写出一份合法报告；``groups`` 的每一项是一组重复文件。"""
@@ -46,7 +50,7 @@ def write_report(
         "version": 1,
         "scan": {
             "root": str(tmp_path),
-            "startedAt": started_at,
+            "startedAt": started_at if started_at is not None else _now_iso(),
             "durationMs": 1,
             "filesScanned": sum(len(group) for group in groups),
             "excludedDirs": 0,

@@ -180,6 +180,31 @@ def close_handle(handle: int) -> None:
     _CloseHandle(handle)
 
 
+FILE_ADD_FILE = 0x00000002
+
+
+def can_create_in_dir(path: str) -> bool:
+    """目录能否新建文件，不产生任何写入。
+
+    不能用「建临时文件再删」探测：对 ``C:\\`` 这类需要提权的目录，创建
+    动作会弹出 UAC 并让进程挂住（实测超时）。用 ``FILE_ADD_FILE`` 打开
+    目录句柄只做访问检查，标准用户会被直接拒绝，代价是微秒级。
+    """
+    handle = _CreateFileW(
+        long_path(path),
+        FILE_ADD_FILE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        None,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        None,
+    )
+    if handle == INVALID_HANDLE_VALUE or handle is None:
+        return False
+    _CloseHandle(handle)
+    return True
+
+
 _SetFileAttributesW = _kernel32.SetFileAttributesW
 _SetFileAttributesW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
 _SetFileAttributesW.restype = wintypes.BOOL

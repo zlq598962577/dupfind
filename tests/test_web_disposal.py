@@ -12,6 +12,7 @@ import os
 import shutil
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -62,7 +63,7 @@ def _write_report(
         "version": 1,
         "scan": {
             "root": str(tmp_path),
-            "startedAt": "2026-01-01T00:00:00+08:00",
+            "startedAt": datetime.now().astimezone().isoformat(timespec="seconds"),
             "durationMs": 1,
             "filesScanned": sum(len(group) for group in groups),
             "excludedDirs": 0,

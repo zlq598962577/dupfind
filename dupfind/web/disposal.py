@@ -985,11 +985,17 @@ def validate_trash_path(trash: str) -> str:
 
 
 def default_trash_for(root: str) -> str:
-    """与 CLI 一致：``<盘符>:\\_dupfind_trash``。"""
-    drive, _ = ntpath.splitdrive(os.path.abspath(root))
-    if not drive or not drive.endswith(":"):
-        raise RestoreError(f"无法从根路径推断盘符: {root}")
-    return ntpath.join(drive + "\\", "_dupfind_trash")
+    """默认隔离区：``<盘符>:\\_dupfind_trash``；盘符根不可写时退回同盘可写位置。
+
+    标准用户扫 C 盘时写不进 ``C:\\``，直接在 apply 阶段报错太晚 —— 预览里
+    显示的可释放空间会全部作废。回退规则见 ``app_paths.resolve_default_trash``。
+    """
+    from ..app_paths import resolve_default_trash
+
+    try:
+        return resolve_default_trash(root)
+    except ValueError as exc:
+        raise RestoreError(str(exc)) from exc
 
 
 __all__ = [
