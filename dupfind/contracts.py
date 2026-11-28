@@ -398,7 +398,7 @@ def ns_from_json(value: object, *, field: str = "mtimeNs") -> int:
 
 
 def canonical_json(value: Any) -> str:
-    """摘要输入的唯一序列化：键排序、紧凑分隔、拒绝 NaN/Infinity。
+    """摘要输入的唯一序列化：键排序、紧凑分隔、拒绝 NaN/Infinity 与浮点。
 
     JSON 会把 ``{1: "x"}`` 与 ``{"1": "x"}`` 序列化成同一个字符串，等于让
     非字符串键可以替换掉同名键而不改变摘要；所以这里只接受字符串键。
