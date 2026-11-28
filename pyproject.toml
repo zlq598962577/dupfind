@@ -17,6 +17,7 @@ dev = ["pytest>=8", "httpx2>=2.16", "ruff==0.17.6"]
 [project.scripts]
 dupfind = "dupfind.cli:main"
 dupfind-web = "dupfind.web.__main__:main"
+dupfind-app = "dupfind.launcher:main"
 
 [tool.setuptools.packages.find]
 include = ["dupfind*"]
