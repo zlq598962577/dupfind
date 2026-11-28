@@ -640,6 +640,10 @@ sum(七项) == scan.coverage.sameSizeFiles
 - `PlanToken.create` 负责排序与摘要；M4 只构造 `items/groups`，不得自算 digest。
 - `PlanToken.groups[].skipped` 是**每组**的跳过原因；逐文件 live 校验结果放在
   服务端 `PreparedPlan`，执行前重新校验，不写进令牌。
+- 契约层只校验路径**语法**与令牌内一致性；keeper 是否受保护、是否在隔离区、
+  物理簇是否完整，必须由 `resolve_group_plan`/apply 在执行层用
+  `protected_reason`、`safety.canonical` 与报告 `fileId` 判定（失败返回
+  `invalid_keeper` 并跳过该组），不得只看令牌就移动文件。
 
 ### 所有线共同
 
