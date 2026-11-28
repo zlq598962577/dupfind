@@ -15,7 +15,11 @@ from pydantic import BaseModel, Field
 from .. import __version__
 from ..apply import ApplyOptions, ExecutionError
 from ..config import ConfigError, load_config
-from ..contracts import ContractError, ErrorCode
+from ..contracts import (
+    FRESHNESS_FRESH,
+    ContractError,
+    ErrorCode,
+)
 from ..ignore import IgnoreError, IgnoreList, default_ignore_path, update_ignore
 from ..report import ReportError, load_report
 from ..report_state import load_effective_state, set_manual_group_state
@@ -146,6 +150,26 @@ def _resolve_trash(payload: PreviewPayload, document) -> str:
         return validate_trash_path(trash)
     except RestoreError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _require_fresh_report(report_path: Path, document) -> None:
+    """清理前校验报告时效。
+
+    过期报告里的路径可能已经被用户改动过，照着它移动文件等于按旧地图开车。
+    查看与还原不受影响（还原用的是隔离区里的真实记录），所以只挡清理。
+    """
+    started_at = document.raw_scan.get("startedAt")
+    snapshot = snapshot_report(
+        report_path,
+        scan_started_at=started_at if isinstance(started_at, str) else None,
+        with_sha256=False,
+    )
+    if snapshot.freshness != FRESHNESS_FRESH:
+        raise ContractError(
+            ErrorCode.REPORT_EXPIRED,
+            "这份扫描结果已超过 24 小时或时间无法确认，请重新扫描后再清理",
+            current={"freshness": snapshot.freshness},
+        )
 
 
 def _snapshot_payload(report_path: Path, document) -> dict[str, object]:
@@ -320,6 +344,7 @@ def create_app(
     def apply_preview(payload: PreviewPayload) -> dict[str, object]:
         """执行前预览：不写任何文件。"""
         document = _load_document(payload.reportPath)
+        _require_fresh_report(Path(os.path.abspath(payload.reportPath)), document)
         options = _prepare_options(payload, document)
         try:
             preview = build_preview(document, options, payload.groupIds)
@@ -330,6 +355,7 @@ def create_app(
     @app.post("/api/apply")
     def apply_start(payload: ApplyPayload) -> dict[str, object]:
         document = _load_document(payload.reportPath)
+        _require_fresh_report(Path(os.path.abspath(payload.reportPath)), document)
         options = _prepare_options(payload, document)
         options.verify_content = payload.verifyContent
         options.dry_run = False

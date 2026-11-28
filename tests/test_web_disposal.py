@@ -1166,3 +1166,58 @@ def test_volumes_lists_only_local_drives_quickly(tmp_path):
     assert elapsed < 2.0, f"列盘符耗时 {elapsed:.1f}s，疑似在探测网络盘"
     assert all(volume[1:] == ":\\" for volume in volumes)
     assert "C:\\" in volumes
+
+
+# ---------------------------------------------------------------------------
+# 报告时效门禁
+# ---------------------------------------------------------------------------
+
+
+def _age_report(report: Path, seconds: int) -> None:
+    from datetime import timedelta
+
+    payload = json.loads(report.read_text(encoding="utf-8"))
+    payload["scan"]["startedAt"] = (
+        datetime.now().astimezone() - timedelta(seconds=seconds)
+    ).isoformat(timespec="seconds")
+    report.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
+def test_apply_preview_rejects_expired_report(client, report_path, tmp_path):
+    _age_report(report_path, 86400)
+    response = client.post(
+        "/api/apply/preview",
+        json={"reportPath": str(report_path), "trash": str(tmp_path / "trash")},
+    )
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "report_expired"
+
+
+def test_apply_rejects_expired_report_before_moving(client, report_path, data, tmp_path):
+    _age_report(report_path, 90000)
+    trash = tmp_path / "trash"
+    response = client.post(
+        "/api/apply",
+        json={"reportPath": str(report_path), "trash": str(trash), "confirm": True},
+    )
+    assert response.status_code == 409, response.text
+    assert not trash.exists(), "过期报告不得开始移动文件"
+    assert (data / "docs" / "报告 - 副本.pdf").exists()
+
+
+def test_apply_preview_allows_report_just_under_24h(client, report_path, tmp_path):
+    _age_report(report_path, 86300)
+    response = client.post(
+        "/api/apply/preview",
+        json={"reportPath": str(report_path), "trash": str(tmp_path / "trash")},
+    )
+    assert response.status_code == 200, response.text
+
+
+def test_report_view_marks_expired_report_read_only(client, report_path):
+    _age_report(report_path, 86400)
+    view = client.get("/api/report", params={"path": str(report_path)}).json()
+    capabilities = view["snapshot"]["capabilities"]
+    assert capabilities["canApply"] is False
+    assert capabilities["canRestore"] is True
+    assert capabilities["reason"] == "report_expired"
