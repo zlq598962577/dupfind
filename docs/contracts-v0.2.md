@@ -115,8 +115,9 @@
    `truncated`，供还原令牌使用（无关批次的 payload 变化不应阻止恢复）。
 6. 空隔离区也必须能生成指纹：`payloadSha256 = manifestsSha256 = SHA-256("[]")`
    （`4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945`）。
-7. `bytes` 用去重后的物理占用：与 `EmptyStats.scanned_allocated_bytes` 同口径，
-   避免「承诺 40GB、实际只释放 2GB」的硬链接虚报。
+7. `bytes` 是调用方按物理身份去重后的物理占用，与
+   `EmptyStats.scanned_allocated_bytes` 同口径，避免「承诺 40GB、实际只释放
+   2GB」的硬链接虚报；`create` 只接收 `allocated_bytes`，不自行去重。
 8. `stat` 失败的文件不得用 0 伪造一行：枚举不完整时 M3 必须置
    `truncated=true` 并拒绝签发令牌。marker 缺失/损坏的旧隔离区必须先
    `--adopt` 写入合法 marker，才有资格生成指纹。
