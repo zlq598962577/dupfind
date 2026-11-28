@@ -398,8 +398,33 @@ def ns_from_json(value: object, *, field: str = "mtimeNs") -> int:
 
 
 def canonical_json(value: Any) -> str:
-    """摘要输入的唯一序列化：键排序、紧凑分隔、拒绝 NaN/Infinity。"""
+    """摘要输入的唯一序列化：键排序、紧凑分隔、拒绝 NaN/Infinity。
+
+    JSON 会把 ``{1: "x"}`` 与 ``{"1": "x"}`` 序列化成同一个字符串，等于让
+    非字符串键可以替换掉同名键而不改变摘要；所以这里只接受字符串键。
+    """
+    _require_json_tree(value)
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _require_json_tree(value: Any) -> None:
+    """摘要树只允许 JSON 原生类型；float 会带来 -0.0/精度/跨版本表示差异。"""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            for key, child in item.items():
+                if not isinstance(key, str):
+                    raise ValueError(f"摘要输入的键必须是字符串: {key!r}")
+                stack.append(child)
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+        elif item is None or isinstance(item, (str, bool, int)):
+            continue
+        elif isinstance(item, float):
+            raise ValueError(f"摘要输入不允许浮点数: {item!r}")
+        else:
+            raise ValueError(f"摘要输入含不支持的类型: {type(item).__name__}")
 
 
 def sha256_digest(data: str | bytes | bytearray | memoryview) -> str:

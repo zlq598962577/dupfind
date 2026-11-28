@@ -20,7 +20,7 @@
 | 时间戳 | 普通时间用带时区的 ISO 8601 字符串（如 `2026-11-29T10:00:00+08:00`） |
 | 纳秒时间戳 | 字段名以 `Ns` 结尾的值**一律为十进制字符串**，禁止 JSON 数字/浮点/指数。内部为 Python `int`，范围 `[-2^63, 2^63-1]` |
 | 摘要 | SHA-256，64 位小写十六进制，**不带** `sha256:` 前缀 |
-| 摘要输入 | `canonical_json()`：`sort_keys=True`、`separators=(",", ":")`、`ensure_ascii=False`、不允许 NaN/Infinity，UTF-8 |
+| 摘要输入 | `canonical_json()`：`sort_keys=True`、`separators=(",", ":")`、`ensure_ascii=False`，UTF-8；只允许 dict/list/str/int/bool/null，键必须是字符串，**拒绝 float**（`-0.0`、精度与跨版本表示都会让摘要不稳定；JSON 还会把 `{1:"x"}` 与 `{"1":"x"}` 序列化成同一串） |
 | 整数 | 必须是非 `bool` 的 `int`；浮点、字符串数字、`True/False` 一律拒绝。非纳秒整数（计数/大小/组号）范围 `0..2^53-1`（JS 安全整数）；纳秒为有符号 int64 字符串 |
 | 布尔 | 必须是 JSON 布尔，`0/1` 拒绝 |
 | 路径 | 见 §11；入参必须已是规范写法，解析器不替调用方纠正大小写/分隔符 |

@@ -1211,6 +1211,20 @@ def test_canonical_json_keeps_unicode_deterministic() -> None:
     assert digest_json(payload) == sha256_digest(text)
 
 
+@pytest.mark.parametrize("bad", [{1: "x"}, {True: "x"}, {None: "x"}, {"a": {1: "x"}}, {"a": [{1: "x"}]}])
+def test_canonical_json_rejects_non_string_keys(bad: object) -> None:
+    with pytest.raises(ValueError):
+        canonical_json(bad)
+    with pytest.raises(ValueError):
+        digest_json(bad)
+
+
+@pytest.mark.parametrize("bad", [{"x": 1.5}, {"x": float("nan")}, {"x": [0.1]}, {"x": {}} | {"y": 2.0}])
+def test_canonical_json_rejects_floats(bad: object) -> None:
+    with pytest.raises(ValueError):
+        canonical_json(bad)
+
+
 def test_documentation_examples_parse() -> None:
     """文档里的 JSON 示例必须能被真实解析器接受，防止示例漂移成不可用值。"""
     import re
