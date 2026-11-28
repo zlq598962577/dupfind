@@ -678,6 +678,7 @@ sum(七项) == scan.coverage.sameSizeFiles
 | 19 | 非纳秒整数是否允许超过 2^53 | 限制在 `0..2^53-1`；纳秒走字符串 int64 | 这些值会以 JSON 数字进入浏览器，超过 2^53 会丢精度；mtimeNs 已用字符串规避 |
 | 20 | manifest 排序键：计划写 `name+size+mtimeNs` | 用 `normcase(abspath(path))+size+mtimeNs` | 不同子目录可能有同名 manifest；用绝对路径键才不会混淆。M3 必须以 §4.3 为准 |
 | 21 | `PlanToken.policy` 的推荐值只描述 keeper 策略 | 完整执行选项由服务端 `PreparedPlan` 绑定；gate 必须以 PreparedPlan 句柄（或完整策略派生的唯一 `policy` 标识）定位计划，禁止仅凭 digest 认定同一计划 | 两个预览的令牌字段相同但 trash/minSavings/verifyContent 不同时，digest 可以相同；安全依赖 PreparedPlan，不依赖 digest 单独定位 |
+| 22 | 单卷约束（隔离区与扫描同盘）是否写进契约 | 不写进契约对象；由 M2/M3 在执行层校验（`drive_of(report.root) == drive_of(trash)`），跨盘返回 `trash_invalid`/`report_invalid` | 契约只校验路径语法；同盘是业务不变量，涉及 `report.root`（报告内容）而不是指纹字段，放在执行层才能看到真实盘符 |
 
 ---
 
