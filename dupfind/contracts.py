@@ -447,8 +447,12 @@ def _path_key(path: str) -> str:
 
 
 def report_path_key(path: str) -> str:
-    """报告身份：同一文件的不同写法（大小写/相对段）必须得到同一个键。"""
-    return _path_key(path)
+    """报告身份：同一文件的不同写法（大小写/相对段）必须得到同一个键。
+
+    先做语法校验：``os.path.abspath`` 会把 UNC/盘符相对路径静默拼成看似合法的
+    键（``C:foo`` -> ``<cwd>\\foo``），两个不同来源就可能被认成同一份报告。
+    """
+    return _path_key(_validate_abs_path(path, "path", ErrorCode.REPORT_INVALID))
 
 
 def coverage_total(counts: Mapping[str, object]) -> int:

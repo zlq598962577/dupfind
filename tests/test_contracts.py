@@ -361,8 +361,21 @@ def test_report_fingerprint_rejects_wrong_kind() -> None:
         _fingerprint(kind="trash_fingerprint")
 
 
-def test_report_path_key_normalizes_case_and_dotdot() -> None:
-    assert report_path_key(r"f:\REPORTS\..\reports\dupfind-report.json") == report_path_key(REPORT_PATH)
+def test_report_path_key_normalizes_case() -> None:
+    assert report_path_key(r"F:\REPORTS\dupfind-report.json") == report_path_key(REPORT_PATH)
+    # '..' 段在语法层就拒绝，不靠 abspath 折叠；否则两个不同来源会被拼成同一键。
+    with pytest.raises(ContractError):
+        report_path_key(r"F:\REPORTS\..\reports\dupfind-report.json")
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [r"\\server\share\a.json", r"C:relative.json", r"F:/reports/a.json", r"F:\reports\..\..\a.json", r"\\?\F:\a.json"],
+)
+def test_report_path_key_rejects_non_absolute(bad: str) -> None:
+    with pytest.raises(ContractError) as excinfo:
+        report_path_key(bad)
+    assert excinfo.value.code is ErrorCode.REPORT_INVALID
 
 
 def test_report_fingerprint_same_as_compares_identity_fields() -> None:
