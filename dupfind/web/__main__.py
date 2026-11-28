@@ -56,7 +56,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     report_dir = Path(args.report_dir) if args.report_dir else Path.cwd() / "dupfind-reports"
-    app = create_app(ScanTaskManager(report_dir))
+    app = create_app(ScanTaskManager(report_dir), bind_host=args.host)
     print(f"dupfind web 启动中：http://{args.host}:{port}")
     print(f"报告目录：{report_dir}")
     print("处置的文件先移入 <盘符>:\\_dupfind_trash，清空隔离区后才真正释放空间。")

@@ -145,3 +145,34 @@ def test_prepared_plan_store_defaults_match_contract():
     plan = store.put(_plan())
     assert plan.expires_at - plan.created_at == PLAN_TOKEN_TTL_SECONDS
     assert GATE_MAX_PLANS >= 1
+
+
+@pytest.mark.parametrize(
+    ("bind_host", "expected"),
+    [
+        ("127.0.0.1", {"127.0.0.1", "localhost", "::1", "[::1]"}),
+        ("0.0.0.0", {"127.0.0.1", "localhost", "::1", "[::1]"}),
+        ("192.168.1.5", {"127.0.0.1", "localhost", "::1", "[::1]", "192.168.1.5"}),
+    ],
+)
+def test_allowed_hosts_follow_bind_host(bind_host, expected):
+    from dupfind.web.gate import allowed_hosts_for
+
+    assert allowed_hosts_for(bind_host) == expected
+
+
+def test_lan_bind_accepts_its_own_host(tmp_path):
+    from dupfind.web.disposal import DisposalTaskManager
+    from dupfind.web.server import create_app
+    from dupfind.web.tasks import ScanTaskManager
+    from web_fixtures import make_web_client
+
+    app = create_app(
+        manager=ScanTaskManager(tmp_path / "reports"),
+        disposal=DisposalTaskManager(),
+        ignore_path=tmp_path / "dupfind-ignore.json",
+        bind_host="192.168.1.5",
+    )
+    with make_web_client(app) as client:
+        assert client.get("/api/meta", headers={"host": "192.168.1.5:8123"}).status_code == 200
+        assert client.get("/api/meta", headers={"host": "192.168.1.6:8123"}).status_code == 403

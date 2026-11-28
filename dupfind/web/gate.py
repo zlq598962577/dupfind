@@ -97,6 +97,19 @@ def gate_error_response(exc: GateRejected) -> JSONResponse:
     return JSONResponse(status_code=exc.status, content=exc.body)
 
 
+def allowed_hosts_for(bind_host: str) -> frozenset[str]:
+    """按实际监听地址放行 Host。
+
+    只写死 loopback 会让 ``--host 192.168.1.5`` 启动后所有请求都 403：
+    用户显式指定了监听地址，就该接受指向该地址的 Host。
+    """
+    text = (bind_host or "").strip().lower()
+    if text in ("", "0.0.0.0", "::", "*"):
+        # 监听全部网卡时仍只放行本机名：局域网访问请显式写 IP
+        return LOOPBACK_HOSTS
+    return LOOPBACK_HOSTS | {text}
+
+
 @dataclass(slots=True)
 class PreparedPlan:
     """预览时冻结的执行上下文；执行只认这里的内容，不再回读请求体。"""

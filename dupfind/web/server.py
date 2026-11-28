@@ -35,7 +35,7 @@ from .disposal import (
     validate_restore_scope,
     validate_trash_path,
 )
-from .gate import GateRejected, check_request, gate_error_response
+from .gate import GateRejected, allowed_hosts_for, check_request, gate_error_response
 from .report_snapshot import capabilities_for, snapshot_report
 from .report_view import build_view
 from .tasks import ScanTaskManager
@@ -187,6 +187,7 @@ def create_app(
     manager: ScanTaskManager | None = None,
     disposal: DisposalTaskManager | None = None,
     ignore_path: Path | str | None = None,
+    bind_host: str = "127.0.0.1",
 ) -> FastAPI:
     manager = manager or ScanTaskManager(Path.cwd() / "dupfind-reports")
     disposal = disposal or DisposalTaskManager()
@@ -194,12 +195,13 @@ def create_app(
     app.state.manager = manager
     app.state.disposal = disposal
     app.state.ignore_path = Path(ignore_path) if ignore_path is not None else default_ignore_path()
+    allowed_hosts = allowed_hosts_for(bind_host)
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
     @app.middleware("http")
     async def _gate(request: Request, call_next):
         try:
-            check_request(request.method, request.headers)
+            check_request(request.method, request.headers, allowed_hosts=allowed_hosts)
         except GateRejected as exc:
             return gate_error_response(exc)
         return await call_next(request)
