@@ -91,7 +91,7 @@
 | `kind` | string | 是 | 固定 `"trash_fingerprint"` |
 | `path` | string | 是 | 隔离区绝对盘符路径；比较用 `safety.canonical` |
 | `fileCount` | int | 是 | payload 文件数（不含 marker/manifest） |
-| `bytes` | int | 是 | payload **去重后的物理占用**合计（按物理身份去重，allocated 不可知时回退 `st_size`），与 `EmptyStats.scanned_allocated_bytes` 同口径；不是逻辑大小，也不是「可释放量」 |
+| `bytes` | int | 是 | payload 的物理占用合计；调用方（M3）必须按物理身份去重后传入 `allocated_bytes`（allocated 不可知时回退 `st_size`），与 `EmptyStats.scanned_allocated_bytes` 同口径；不是逻辑大小，也不是「可释放量」 |
 | `manifestCount` | int | 是 | **逻辑批次**数：快照或 journal-only 各算一批；同一批的快照 + journal 合并为一行。用户可见的「批次数」就是它 |
 | `latestManifestMtimeNs` | string \| null | 是（键必须存在） | 逻辑批次的最新 `mtimeNs`（快照与 journal 取较新值）；`manifestCount==0` 时必须为 `null`，反之必须有值 |
 | `skippedLinks` | int | 是 | 枚举时跳过的 reparse point/junction 数 |

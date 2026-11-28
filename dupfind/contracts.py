@@ -418,6 +418,7 @@ def _require_json_tree(value: Any) -> None:
                     raise ValueError(f"摘要输入的键必须是字符串: {key!r}")
                 stack.append(child)
         elif isinstance(item, (list, tuple)):
+            # tuple 与 list 序列化成同一个 JSON 数组，是同一个值，不存在摘要歧义。
             stack.extend(item)
         elif item is None or isinstance(item, (str, bool, int)):
             continue
