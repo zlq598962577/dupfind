@@ -803,6 +803,73 @@ def test_plan_token_from_dict_normalizes_timestamp_to_utc() -> None:
     assert parsed == token
 
 
+def test_plan_token_direct_construction_roundtrips() -> None:
+    """绕过 create 直接构造的令牌也必须能往返，否则等于给 gate 埋 plan_changed。"""
+    from dupfind import contracts as contracts_module
+
+    report = _fingerprint()
+    protection = _protection()
+    items = (PlanItem(1, KEEP_A),)
+    groups = (_group(1, [KEEP_A], [REMOVE_A]),)
+    previewed_at = "2026-11-29T02:05:00+00:00"
+    digest = contracts_module.digest_json(
+        contracts_module._plan_token_payload(
+            1,
+            KIND_PLAN_TOKEN,
+            report,
+            protection,
+            "shortest",
+            items,
+            groups,
+            previewed_at,
+        )
+    )
+    token = PlanToken(
+        report=report,
+        protection=protection,
+        policy="shortest",
+        items=items,
+        groups=groups,
+        previewed_at="2026-11-29T10:05:00+08:00",
+        digest=digest,
+    )
+    assert token.previewed_at == previewed_at
+    assert PlanToken.from_dict(token.to_dict()) == token
+
+
+def test_restore_token_direct_construction_roundtrips() -> None:
+    from dupfind import contracts as contracts_module
+
+    report = _fingerprint()
+    trash = _trash()
+    issued_at = "2026-11-29T02:06:00+00:00"
+    digest = contracts_module.digest_json(
+        contracts_module._restore_token_payload(
+            1,
+            KIND_RESTORE_TOKEN,
+            report,
+            trash,
+            DIGEST_B,
+            "skip",
+            (1,),
+            DIGEST_C,
+            issued_at,
+        )
+    )
+    token = RestoreToken(
+        report=report,
+        trash=trash,
+        manifest_signature=DIGEST_B,
+        on_conflict="skip",
+        effective_group_ids=(1,),
+        preview_digest=DIGEST_C,
+        issued_at="2026-11-29T10:06:00+08:00",
+        digest=digest,
+    )
+    assert token.issued_at == issued_at
+    assert RestoreToken.from_dict(token.to_dict()) == token
+
+
 def test_plan_token_does_not_resolve_filesystem(monkeypatch) -> None:
     import dupfind.contracts as contracts_module
 

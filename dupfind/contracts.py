@@ -1190,6 +1190,13 @@ class PlanToken:
         if total > MAX_TOKEN_PATHS:
             _fail(code, f"令牌路径总数超过 {MAX_TOKEN_PATHS}")
         _require_aware_iso(self.previewed_at, "previewedAt", code)
+        # 直接构造（绕过 create）时也要与 from_dict 的折算一致，否则
+        # to_dict -> from_dict 会把一个未篡改的令牌判成 plan_changed。
+        object.__setattr__(
+            self,
+            "previewed_at",
+            _normalize_timestamp(self.previewed_at, "previewedAt", code),
+        )
         _require_digest(self.digest, "digest", code)
         expected = self._compute_digest()
         if not hmac.compare_digest(self.digest, expected):
@@ -1406,6 +1413,11 @@ class RestoreToken:
             _require_int(group_id, "effectiveGroupIds[]", code, minimum=1)
         _require_digest(self.preview_digest, "previewDigest", code)
         _require_aware_iso(self.issued_at, "issuedAt", code)
+        object.__setattr__(
+            self,
+            "issued_at",
+            _normalize_timestamp(self.issued_at, "issuedAt", code),
+        )
         _require_digest(self.digest, "digest", code)
         expected = self._compute_digest()
         if not hmac.compare_digest(self.digest, expected):
