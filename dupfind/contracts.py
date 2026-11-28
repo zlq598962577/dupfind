@@ -327,6 +327,20 @@ def _validate_relpath(value: object, label: str, code: ErrorCode) -> str:
     return text
 
 
+def _require_policy(value: object, code: ErrorCode) -> str:
+    policy = _require_str(value, "policy", code, max_len=_MAX_POLICY)
+    if _POLICY_RE.fullmatch(policy) is None:
+        _fail(code, f"policy 必须是小写标识符: {policy!r}")
+    return policy
+
+
+def _require_conflict_mode(value: object, code: ErrorCode) -> str:
+    mode = _require_str(value, "onConflict", code, max_len=16)
+    if mode not in RESTORE_CONFLICT_MODES:
+        _fail(code, f"onConflict 必须是 {RESTORE_CONFLICT_MODES} 之一: {mode!r}")
+    return mode
+
+
 def _require_digest(value: object, label: str, code: ErrorCode) -> str:
     text = _require_str(value, label, code, max_len=64)
     if _DIGEST_RE.fullmatch(text) is None:
@@ -410,15 +424,26 @@ def canonical_json(value: Any) -> str:
 def _require_json_tree(value: Any) -> None:
     """摘要树只允许 JSON 原生类型；float 会带来 -0.0/精度/跨版本表示差异。"""
     stack = [value]
+    # 自引用容器会让 json.dumps 抛 ValueError，但这里的遍历会先死循环；
+    # 记录容器 id 并在重复出现时直接失败。
+    seen: set[int] = set()
     while stack:
         item = stack.pop()
         if isinstance(item, dict):
+            marker = id(item)
+            if marker in seen:
+                raise ValueError("摘要输入含循环引用")
+            seen.add(marker)
             for key, child in item.items():
                 if not isinstance(key, str):
                     raise ValueError(f"摘要输入的键必须是字符串: {key!r}")
                 stack.append(child)
         elif isinstance(item, (list, tuple)):
             # tuple 与 list 序列化成同一个 JSON 数组，是同一个值，不存在摘要歧义。
+            marker = id(item)
+            if marker in seen:
+                raise ValueError("摘要输入含循环引用")
+            seen.add(marker)
             stack.extend(item)
         elif item is None or isinstance(item, (str, bool, int)):
             continue
@@ -426,6 +451,14 @@ def _require_json_tree(value: Any) -> None:
             raise ValueError(f"摘要输入不允许浮点数: {item!r}")
         else:
             raise ValueError(f"摘要输入含不支持的类型: {type(item).__name__}")
+
+
+def _digest_or_fail(value: Any, code: ErrorCode) -> str:
+    """create 工厂的摘要入口：摘要前置校验的失败也要变成 ContractError。"""
+    try:
+        return digest_json(value)
+    except (ValueError, TypeError, UnicodeEncodeError) as exc:
+        raise ContractError(code, f"摘要输入非法: {exc}") from exc
 
 
 def sha256_digest(data: str | bytes | bytearray | memoryview) -> str:
@@ -456,14 +489,26 @@ def report_path_key(path: str) -> str:
     return _path_key(_validate_abs_path(path, "path", ErrorCode.REPORT_INVALID))
 
 
+_MISSING = object()
+
+
+def _mapping_get(counts: Mapping[str, object], key: str) -> object:
+    """用 .get 而不是 in + []：__contains__ 与 __getitem__ 不一致的 Mapping 会抛 KeyError。"""
+    try:
+        return counts.get(key, _MISSING)
+    except (KeyError, TypeError) as exc:
+        raise ContractError(ErrorCode.REPORT_INVALID, f"coverage 无法读取字段 {key}") from exc
+
+
 def coverage_total(counts: Mapping[str, object]) -> int:
     if not isinstance(counts, Mapping):
         raise ContractError(ErrorCode.REPORT_INVALID, "coverage 必须是对象")
     total = 0
     for name in COVERAGE_PARTITIONS:
-        if name not in counts:
+        value = _mapping_get(counts, name)
+        if value is _MISSING:
             raise ContractError(ErrorCode.REPORT_INVALID, f"coverage 缺少分区: {name}")
-        total += _require_int(counts[name], f"coverage.{name}", ErrorCode.REPORT_INVALID)
+        total += _require_int(value, f"coverage.{name}", ErrorCode.REPORT_INVALID)
     return total
 
 
@@ -478,10 +523,11 @@ def validate_coverage(
     不能静默只校验七项，否则 M1 少写一个分区也发现不了。
     """
     total = coverage_total(counts)
+    embedded_value = _mapping_get(counts, COVERAGE_TOTAL_KEY)
     embedded = None
-    if COVERAGE_TOTAL_KEY in counts:
+    if embedded_value is not _MISSING:
         embedded = _require_int(
-            counts[COVERAGE_TOTAL_KEY],
+            embedded_value,
             COVERAGE_TOTAL_KEY,
             ErrorCode.REPORT_INVALID,
         )
@@ -942,6 +988,9 @@ class ProtectionVersion:
         exempt: Iterable[str] = (),
         builtin_version: int = BUILTIN_PROTECTION_VERSION,
     ) -> Self:
+        code = ErrorCode.CONFIG_INVALID
+        _require_bool(enabled, "protection.enabled", code)
+        _require_int(builtin_version, "protection.builtinVersion", code, minimum=1)
         soft_list = _policy_path_entries(soft, "protection.soft")
         skip_list = _policy_path_entries(scan_skip, "protection.scanSkip")
         exempt_list = _policy_path_entries(exempt, "protection.exempt")
@@ -953,7 +1002,7 @@ class ProtectionVersion:
         }
         return cls(
             enabled=enabled,
-            policy_sha256=digest_json(payload),
+            policy_sha256=_digest_or_fail(payload, code),
             builtin_version=builtin_version,
         )
 
@@ -1151,9 +1200,7 @@ class PlanToken:
             _fail(code, "计划令牌缺报告指纹")
         if not isinstance(self.protection, ProtectionVersion):
             _fail(code, "计划令牌缺保护版本")
-        policy = _require_str(self.policy, "policy", code, max_len=_MAX_POLICY)
-        if _POLICY_RE.fullmatch(policy) is None:
-            _fail(code, f"policy 必须是小写标识符: {policy!r}")
+        _require_policy(self.policy, code)
         if not isinstance(self.items, (list, tuple)):
             _fail(code, "items 必须是数组")
         if not isinstance(self.groups, (list, tuple)):
@@ -1260,7 +1307,8 @@ class PlanToken:
             )
         )
         previewed_at = _normalize_timestamp(previewed_at, "previewedAt", code)
-        digest = digest_json(
+        _require_policy(policy, code)
+        digest = _digest_or_fail(
             _plan_token_payload(
                 CONTRACT_VERSION,
                 KIND_PLAN_TOKEN,
@@ -1270,7 +1318,8 @@ class PlanToken:
                 normalized_items,
                 normalized_groups,
                 previewed_at,
-            )
+            ),
+            code,
         )
         return cls(
             report=report,
@@ -1396,9 +1445,7 @@ class RestoreToken:
         if self.trash.truncated:
             _fail(code, "隔离区枚举被截断，不能签发/执行还原令牌")
         _require_digest(self.manifest_signature, "manifestSignature", code)
-        on_conflict = _require_str(self.on_conflict, "onConflict", code, max_len=16)
-        if on_conflict not in RESTORE_CONFLICT_MODES:
-            _fail(code, f"onConflict 必须是 {RESTORE_CONFLICT_MODES} 之一: {on_conflict!r}")
+        _require_conflict_mode(self.on_conflict, code)
         if not isinstance(self.effective_group_ids, (list, tuple)):
             _fail(code, "effectiveGroupIds 必须是数组")
         object.__setattr__(self, "effective_group_ids", tuple(self.effective_group_ids))
@@ -1464,7 +1511,10 @@ class RestoreToken:
             _require_int(group_id, "effectiveGroupIds[]", code, minimum=1)
         ids = tuple(sorted(raw_ids))
         issued_at = _normalize_timestamp(issued_at, "issuedAt", code)
-        digest = digest_json(
+        _require_digest(manifest_signature, "manifestSignature", code)
+        _require_conflict_mode(on_conflict, code)
+        _require_digest(preview_digest, "previewDigest", code)
+        digest = _digest_or_fail(
             _restore_token_payload(
                 CONTRACT_VERSION,
                 KIND_RESTORE_TOKEN,
@@ -1475,7 +1525,8 @@ class RestoreToken:
                 ids,
                 preview_digest,
                 issued_at,
-            )
+            ),
+            code,
         )
         return cls(
             report=report,

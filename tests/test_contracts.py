@@ -1305,6 +1305,55 @@ def test_canonical_json_rejects_floats(bad: object) -> None:
         canonical_json(bad)
 
 
+@pytest.mark.parametrize("bad", [1.5, "\ud800", b"x", None])
+def test_plan_token_create_rejects_invalid_policy_as_contract_error(bad: object) -> None:
+    with pytest.raises(ContractError) as excinfo:
+        _plan_token(policy=bad)
+    assert excinfo.value.code is ErrorCode.PLAN_CHANGED
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"manifest_signature": 1.5},
+        {"manifest_signature": "\ud800"},
+        {"on_conflict": 1},
+        {"preview_digest": 1.5},
+        {"preview_digest": b"x"},
+    ],
+)
+def test_restore_token_create_rejects_invalid_fields_as_contract_error(overrides: dict) -> None:
+    with pytest.raises(ContractError) as excinfo:
+        _restore_token(**overrides)
+    assert excinfo.value.code is ErrorCode.RESTORE_CHANGED
+
+
+@pytest.mark.parametrize("bad", [1.5, True, "\ud800", None])
+def test_protection_create_rejects_invalid_builtin_version(bad: object) -> None:
+    with pytest.raises(ContractError) as excinfo:
+        _protection(builtin_version=bad)
+    assert excinfo.value.code is ErrorCode.CONFIG_INVALID
+
+
+def test_canonical_json_rejects_circular_reference() -> None:
+    payload: dict[str, object] = {}
+    payload["self"] = payload
+    with pytest.raises(ValueError):
+        canonical_json(payload)
+
+
+def test_validate_coverage_handles_inconsistent_mapping() -> None:
+    class Liar(dict):
+        def __contains__(self, key: object) -> bool:
+            return True
+
+    liar = Liar({name: 0 for name in COVERAGE_PARTITIONS})
+    del liar["shared"]
+    with pytest.raises(ContractError) as excinfo:
+        validate_coverage(liar)
+    assert excinfo.value.code is ErrorCode.REPORT_INVALID
+
+
 def test_documentation_examples_parse() -> None:
     """文档里的 JSON 示例必须能被真实解析器接受，防止示例漂移成不可用值。"""
     import re

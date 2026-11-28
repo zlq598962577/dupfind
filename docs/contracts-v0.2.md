@@ -54,7 +54,8 @@
 1. `path` 是本地盘符绝对路径（`F:\...`），不是 UNC、不是 `\\?\` 前缀、无 `..`。
 2. `mtimeNs` 在 JSON 中永远是字符串；`int` 只存在于 Python 内存。
 3. `same_as()` 比较身份键、`size`、`mtimeNs`、`scanStartedAt`、`sha256`（全部字段）；
-   路径大小写/相对段不同但指向同一文件时视为同一身份。
+   仅大小写差异会被 `normcase` 归一；含 `.`/`..` 段的路径在语法层直接
+   `report_invalid`，不做折叠。
 4. `scanStartedAt` 值为 null、空串、≤1024 字符的非法字符串或未来时间都不阻止
    构造指纹（否则用户连结果都看不到）；但 `report_freshness()` 会返回
    `age_unknown`，清理入口必须关闭。超过 1024 字符的字段值视为报告格式错误。
@@ -209,7 +210,7 @@ journal-only 时用去掉 `.journal` 的快照名）、`size`（快照 + journal
 
 排序键：`(normcase(abspath(path)), size, mtimeNs)`。
 摘要输入每行键为 `{"path","size","mtimeNs"}`，其中 `path` 使用规范化后的键
-（大小写/相对段不同但指向同一 manifest 时摘要一致）。journal 是崩溃恢复的
+（仅大小写差异被归一；含 `.`/`..` 段的路径在语法层被拒绝，不做折叠）。journal 是崩溃恢复的
 权威动作来源，必须与快照合并计入，不能只看快照。
 
 作用域：
