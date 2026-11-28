@@ -325,9 +325,10 @@ journal-only 时用去掉 `.journal` 的快照名）、`size`（快照 + journal
     }
   ],
   "previewedAt": "2026-11-29T02:05:00+00:00",
-  "digest": "e3b0e3b0e3b0e3b0e3b0e3b0e3b0e3b0e3b0e3b0e3b0e3b0e3b0e3b0e3b0e3b0"
+  "digest": "e071f1eb1e1f12e8d99addb38ddd52d3df5f835c8bb4c04ed4c75c28f902ced2"
 }
 ```
+
 
 ---
 
@@ -399,9 +400,10 @@ journal-only 时用去掉 `.journal` 的快照名）、`size`（快照 + journal
   "effectiveGroupIds": [1, 2],
   "previewDigest": "e5f6e5f6e5f6e5f6e5f6e5f6e5f6e5f6e5f6e5f6e5f6e5f6e5f6e5f6e5f6e5f6",
   "issuedAt": "2026-11-29T02:06:00+00:00",
-  "digest": "3c9d3c9d3c9d3c9d3c9d3c9d3c9d3c9d3c9d3c9d3c9d3c9d3c9d3c9d3c9d3c9d"
+  "digest": "ed7a0e8453bd525637b1931274ffec5e91a6d18d2d80a65955afa790debe3e32"
 }
 ```
+
 
 ---
 

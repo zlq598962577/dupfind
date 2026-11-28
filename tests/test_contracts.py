@@ -1211,6 +1211,34 @@ def test_canonical_json_keeps_unicode_deterministic() -> None:
     assert digest_json(payload) == sha256_digest(text)
 
 
+def test_documentation_examples_parse() -> None:
+    """文档里的 JSON 示例必须能被真实解析器接受，防止示例漂移成不可用值。"""
+    import re
+    from pathlib import Path
+
+    doc = Path(__file__).resolve().parent.parent / "docs" / "contracts-v0.2.md"
+    text = doc.read_text(encoding="utf-8")
+    blocks = re.findall(r"```json\n(.*?)```", text, re.S)
+    seen: set[str] = set()
+    for block in blocks:
+        data = json.loads(block)
+        kind = data.get("kind")
+        if kind == "report_fingerprint":
+            ReportFingerprint.from_dict(data)
+        elif kind == "trash_fingerprint":
+            TrashFingerprint.from_dict(data)
+        elif kind == "plan_token":
+            PlanToken.from_dict(data)
+        elif kind == "restore_token":
+            RestoreToken.from_dict(data)
+        elif "schemaVersion" in data and "policySha256" in data:
+            ProtectionVersion.from_dict(data)
+        else:
+            continue
+        seen.add(kind or "protection")
+    assert {"report_fingerprint", "trash_fingerprint", "plan_token", "restore_token", "protection"} <= seen
+
+
 def test_contracts_import_boundary() -> None:
     import ast
     from pathlib import Path
