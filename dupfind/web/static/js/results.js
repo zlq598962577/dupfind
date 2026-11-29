@@ -1,7 +1,7 @@
 /* 结果页：概览、类型 chips、排序 / 筛选 / 搜索、组卡与选择。 */
 
 import {
-  $, el, button, toast, formatBytes, formatTime, basename, copyText, parseSize,
+  $, el, button, toast, formatBytes, formatTime, formatAge, basename, copyText, parseSize,
 } from "./dom.js";
 import { api } from "./api.js";
 import {
@@ -69,7 +69,8 @@ function renderOverview() {
     note.append(el("span", "hint", "选择一份结果后显示概览。"));
   } else {
     const scan = state.view.scan || {};
-    const parts = [`扫描于 ${formatTime(scan.startedAt)}`];
+    // 时效常驻：用户第一眼要知道这份结果有多旧（24 小时后就不能清理了）
+    const parts = [`扫描于 ${formatTime(scan.startedAt)}（${formatAge(scan.startedAt)}）`];
     if (scan.filesScanned != null) parts.push(`查看 ${scan.filesScanned} 个文件`);
     note.append(el("span", "hint", parts.join(" · ")));
     if (state.view.coverage == null) {
