@@ -139,16 +139,6 @@ class RestorePayload(BaseModel):
     restoreToken: dict | None = None
 
 
-class RestorePreviewPayload(BaseModel):
-    """还原预览：显式组集合 + 冲突策略，服务端据此冻结令牌。"""
-
-    reportPath: str = Field(..., min_length=1)
-    groupIds: list[int] | None = None
-    trash: str | None = None
-    onConflict: str = "skip"
-    dryRun: bool = False
-
-
 class EmptyPayload(BaseModel):
     trash: str = Field(..., min_length=1)
     purgeManifests: bool = False
