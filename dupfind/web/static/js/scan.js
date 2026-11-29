@@ -145,10 +145,17 @@ export function stopPolling() {
 }
 
 export function pollScan(taskId) {
+  // 先清掉旧定时器：startScan 与「刷新后接管」可能各起一条轮询链，
+  // 两条链共用 state.pollTimer 会互相覆盖，stopPolling 只能清掉一条。
+  if (state.pollTimer) {
+    clearTimeout(state.pollTimer);
+    state.pollTimer = null;
+  }
   state.taskId = taskId;
   state.pollTimer = setTimeout(async () => {
     try {
       const task = await api(`/api/scan/${encodeURIComponent(taskId)}`);
+      state.scanPollFails = 0;
       updateProgress(task);
       if (task.state === "running") {
         pollScan(taskId);
@@ -158,8 +165,19 @@ export function pollScan(taskId) {
       setScanning(false);
       await finishScan(task);
     } catch (error) {
+      // 服务端任务很可能还在跑：一次瞬时失败就清掉任务身份、把按钮恢复成
+      // 「开始扫描」，用户再点就会对同一目录起第二个并发扫描。
+      const tries = state.scanPollFails || 0;
+      if (tries < 10) {
+        state.scanPollFails = tries + 1;
+        toast("进度查询失败，正在重试…", true);
+        pollScan(taskId);
+        return;
+      }
+      state.scanPollFails = 0;
       stopPolling();
       setScanning(false);
+      $("scanHint").textContent = "无法获取进度，任务可能仍在后台执行，请稍后刷新页面查看";
       toast(`进度查询失败：${error.message}`, true);
     }
   }, POLL_INTERVAL);
@@ -354,8 +372,10 @@ function buildCoverageLedger(coverage, task) {
     tile("同大小的文件", total, "只有大小相同的文件才可能重复");
     tile("已完整核对", compared, "逐字节比对过，无论是否相同");
     const rows = coverageRows(coverage);
+    // 只有「同一个文件的多个名字」不算未核对；跳过内容校验本质就是没核对，
+    // 排除它会让 tile 显示 0，而下方跳过面板列着几千个文件。
     const skippedTotal = rows
-      .filter((row) => row.key !== "shared" && row.key !== "hashSkipped")
+      .filter((row) => row.key !== "shared")
       .reduce((sum, row) => sum + row.count, 0);
     tile("未核对", skippedTotal, "见下方「跳过」面板");
     block.append(grid);

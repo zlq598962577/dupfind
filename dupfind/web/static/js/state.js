@@ -63,6 +63,8 @@ export const state = {
   selected: new Set(),
   taskId: null,
   pollTimer: null,
+  /** 扫描进度查询连续失败次数：瞬时失败不该让前端放弃轮询 */
+  scanPollFails: 0,
   scanStartedAt: 0,
   volumes: [],
   confirmThreshold: { files: 20, bytes: 1 << 30, groups: 100 },

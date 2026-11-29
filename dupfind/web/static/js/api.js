@@ -46,7 +46,8 @@ export async function api(path, options) {
 }
 
 /** 这些码意味着「手里的计划/预览已作废」，统一动作是重新预览或重新加载。 */
-export const STALE_PLAN_CODES = new Set(["plan_changed", "report_changed", "report_changing", "restore_changed", "trash_changed", "trash_busy"]);
+// trash_busy 不在其中：后端语义是「隔离区被占用，稍后再试，预览不作废」
+export const STALE_PLAN_CODES = new Set(["plan_changed", "report_changed", "report_changing", "restore_changed", "trash_changed"]);
 export const PREVIEW_REQUIRED = "preview_required";
 
 export function isStalePlan(error) {

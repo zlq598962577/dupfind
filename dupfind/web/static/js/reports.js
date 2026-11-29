@@ -84,6 +84,9 @@ export async function loadReport(path, options) {
     }
     if (view.ignore && view.ignore.path) state.ignorePath = view.ignore.path;
     if (!opts.keepFilters && previousPath !== view.reportPath) resetFilters();
+    // 门禁禁止清理时，残留的勾选必须立刻失效：同路径 reload 不走 resetFilters，
+    // 旧选择会让操作栏继续显示「已选 N 组」。
+    if (!state.capabilities || !state.capabilities.canApply) state.selected.clear();
     renderCurrentResult();
     renderResults();
     if (!opts.silent) {

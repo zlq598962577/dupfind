@@ -48,6 +48,15 @@ function initNav() {
   document.addEventListener("dupfind:open-scan", () => showView("scan"));
   document.addEventListener("dupfind:open-results", () => showView("results"));
   document.addEventListener("dupfind:open-trash", () => showView("trash"));
+  document.addEventListener("dupfind:open-scan-ledger", () => {
+    // 覆盖账长在扫描视图的完成页里：切过去并确保它展开
+    showView("scan");
+    const done = $("scanDone");
+    done.hidden = false;
+    const ledger = done.querySelector(".ledger");
+    if (ledger) ledger.open = true;
+    done.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
   document.addEventListener("dupfind:load-report", async (event) => {
     const detail = event.detail || {};
     const ok = await loadReport(detail.path);

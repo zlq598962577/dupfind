@@ -4,7 +4,7 @@ import {
   $, el, button, toast, formatBytes, formatDuration,
   openModal, closeModal, openDrawer, closeDrawer, previewRow, previewTable,
 } from "./dom.js";
-import { api, isStalePlan, PREVIEW_REQUIRED } from "./api.js";
+import { api, isStalePlan, PREVIEW_REQUIRED, GATE_CODES } from "./api.js";
 import {
   DISPOSAL_PHASE_TEXT, DISPOSAL_TITLE_TEXT, KEEP_TEXT, MAX_BATCH_GROUPS,
   POLL_INTERVAL, gateMessage, hasReport, state, trashForView,
@@ -222,6 +222,9 @@ async function startDisposal(plan, confirm) {
   }
   closeModal();
   showProgressModal("apply");
+  // 请求返回前就占住 id：否则 tasks.js 的轮询会看到「running 但 id 为 null」
+  // 而接管，与本函数的 pollDisposal 形成两条链
+  state.disposalTaskId = "starting";
   try {
     const task = await api("/api/apply", {
       method: "POST",
@@ -231,6 +234,7 @@ async function startDisposal(plan, confirm) {
     renderDisposalProgress(task);
     pollDisposal(task.id);
   } catch (error) {
+    state.disposalTaskId = null;
     $("progressModal").hidden = true;
     await handleDisposalError(error, { kind: "apply" });
   }
@@ -246,6 +250,19 @@ async function handleDisposalError(error, context) {
       toast(`${error.message}（已为你重新打开预览）`, true);
       if (ctx.kind === "apply") previewDisposal();
     }
+    return;
+  }
+  if (error.code === "trash_busy") {
+    // 隔离区被占用是「稍后再试」，预览并没有作废：重新预览只会再撞一次，
+    // 还白白消耗计划。保留当前计划，等用户稍后自己点。
+    toast(`${error.message}（计划仍然有效，稍后再试即可）`, true);
+    return;
+  }
+  if (error.code && GATE_CODES.has(error.code)) {
+    // 报告本身不可清理（过期/不完整/已变化）：刷新视图，让常驻横幅与
+    // 按钮禁用生效，而不是只弹一次 toast 后页面继续显示「可清理」。
+    toast(error.message, true);
+    await reloadReport();
     return;
   }
   if (isStalePlan(error)) {
@@ -392,6 +409,11 @@ export function adoptDisposalTask(task) {
 
 export function pollDisposal(taskId, attempt) {
   const tries = attempt || 0;
+  // 与 pollScan 同理：先清旧定时器，避免两条轮询链互相覆盖
+  if (state.disposalTimer) {
+    clearTimeout(state.disposalTimer);
+    state.disposalTimer = null;
+  }
   state.disposalTimer = setTimeout(async () => {
     if (state.disposalTaskId !== taskId) return;
     try {
@@ -637,7 +659,7 @@ export async function confirmRestore(groupIds, trashOverride) {
     nodes.push(conflictBlock);
   }
 
-  const foot = [button("取消", "ghost-btn", closeModal)];
+  const foot = [button("取消", "ghost-btn", cancelModal)];
 
   const emptyHint = el("p", "hint", "");
   const multiHint = el("p", "hint error-text", "检测到多个隔离区都有可还原文件，Web 一次只能还原一个；请用 CLI 分别还原。");
@@ -786,6 +808,16 @@ export async function confirmEmpty(trash) {
 
 // ---------- 初始化 ----------
 
+/** 关闭确认弹窗；若是从处置进度框进来的还原预览，取消后要把进度框还回去
+ * （里面还有「清空隔离区」按钮，否则用户只能重新触发一次处置才看得到）。 */
+function cancelModal() {
+  closeModal();
+  if (restoreReturnProgress) {
+    restoreReturnProgress = false;
+    $("progressModal").hidden = false;
+  }
+}
+
 export function initDisposal() {
   $("actionPreviewBtn").addEventListener("click", previewDisposal);
   $("actionCancelBtn").addEventListener("click", () => {
@@ -798,13 +830,13 @@ export function initDisposal() {
   });
   $("drawerCloseBtn").addEventListener("click", closeDrawer);
   $("drawerBackdrop").addEventListener("click", closeDrawer);
-  $("modalCloseBtn").addEventListener("click", closeModal);
-  $("modalBackdrop").addEventListener("click", closeModal);
+  $("modalCloseBtn").addEventListener("click", cancelModal);
+  $("modalBackdrop").addEventListener("click", cancelModal);
   $("emptyBtn").addEventListener("click", () => confirmEmpty(trashForView()));
   $("restoreAllBtn").addEventListener("click", () => confirmRestore(null));
   document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") return;
-    if (!$("modal").hidden) closeModal();
+    if (!$("modal").hidden) cancelModal();
     else if (!$("drawer").hidden) closeDrawer();
   });
   document.addEventListener("dupfind:restore-group", (event) => {

@@ -60,8 +60,10 @@ function renderOverview() {
   const summary = (state.view && state.view.summary) || {};
   $("overviewGroups").textContent = String(summary.groups != null ? summary.groups : "—");
   $("overviewSavings").textContent = formatBytes(summary.savingsBytes || 0);
-  // 产品决策：只留一个主数字。清空之前这里说的是「清空隔离区后可释放」。
-  $("overviewSavingsLabel").textContent = "清空隔离区后可释放";
+  // 产品决策：只留一个主数字。summary.savingsBytes 只累加「待处理」的确认组
+  // （后端 report_view 已处置/已忽略的组不再计入），所以这里必须写「还能清理」；
+  // 写成「清空隔离区后可释放」会在处置完 10 组后显示 0 B，而隔离区里其实堆着几十 GB。
+  $("overviewSavingsLabel").textContent = "还能清理";
 
   const note = $("overviewNote");
   note.replaceChildren();
@@ -185,7 +187,9 @@ export function isDisposable(group) {
 
 export function selectedGroups() {
   if (!state.view) return [];
-  return state.view.groups.filter((group) => state.selected.has(group.id));
+  // 只算「现在仍可处置」的组：门禁关闭或组已处置/忽略后，残留的 id
+  // 不能再撑起操作栏，否则用户点下去只会被后端拒绝。
+  return state.view.groups.filter((group) => state.selected.has(group.id) && isDisposable(group));
 }
 
 /** 过滤条件变化后把看不见的组从选择里摘掉，绝不处置屏幕外的组。 */
@@ -436,8 +440,13 @@ function buildSideBySide(group, keepPath) {
 
   const right = el("div", "compare-col remove");
   const removable = group.disposalState === "handled" ? [] : others;
-  right.append(el("h4", null, `将移走（${removable.length} 个物理簇）`));
+  // 后端视图没有 fileId，这里只能一文件一簇；数量以后端 removalCounts 为准，
+  // 否则「移走 1 份」的卡片展开后写「2 个物理簇」会自相矛盾。
+  right.append(el("h4", null, `将移走（${removalCountFor(group)} 份）`));
   removable.forEach((cluster) => cluster.forEach((file) => right.append(buildFileRow(file, "remove"))));
+  if (group.files.some((file) => file.shared)) {
+    right.append(el("p", "hint", "标「硬链接」的路径与保留项是同一份数据，不会单独占用空间。"));
+  }
   if (removable.length === 0) {
     right.append(el("p", "hint", group.disposalState === "handled" ? "这一组已经处置过了。" : "没有可移走的副本。"));
   }
@@ -541,7 +550,12 @@ function renderEmpty(empty) {
   text.textContent = "试试切换处置状态 / 类型、放宽结论筛选，或调低最小可节省空间。";
   actions.append(button("重置筛选", "secondary-btn", () => { resetFilters(); renderResults(); }));
   if (coverage && Number(coverage.nameFilteredOut || 0) > 0) {
-    actions.append(button("看看跳过了什么", "secondary-btn", () => document.dispatchEvent(new CustomEvent("dupfind:open-scan-ledger"))));
+    actions.append(
+      button("看看跳过了什么", "secondary-btn", () => {
+        // 覆盖账在扫描视图的完成页里：切过去并把「这次扫描」展开
+        document.dispatchEvent(new CustomEvent("dupfind:open-scan-ledger"));
+      })
+    );
   }
 }
 
@@ -575,8 +589,10 @@ export function renderResults() {
 
 function updateCounts() {
   const summary = (state.view && state.view.summary) || {};
+  // 「全部结论」的计数要和默认列表一致：默认只显示用户文件类别，
+  // 用 summary.groups（含程序数据）会让 chip 写 50、列表只出 30。
   const counts = {
-    all: summary.groups || 0,
+    all: summary.userGroups != null ? summary.userGroups : summary.groups || 0,
     confirmed: summary.confirmedGroups || 0,
     suspect: summary.suspectGroups || 0,
     shared: summary.sharedGroups || 0,

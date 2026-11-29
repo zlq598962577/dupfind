@@ -22,14 +22,24 @@ const REASON_TEXT = {
 let refreshing = false;
 
 export function updateTrashNav() {
-  const count = state.trash ? state.trash.totalFiles : 0;
+  // 角标是「本结果可还原的文件数」，不是隔离区总量（其他结果批次与未登记
+  // 文件不在其中）。数量为 0 时也要显示隔离区目录是否存在，否则隔离区里
+  // 堆着别的批次时用户会以为它空了。
   const badge = $("trashNavCount");
-  if (!count) {
+  const count = state.trash ? state.trash.totalFiles : 0;
+  const exists = Boolean(state.trash && state.trash.exists);
+  if (count > 0) {
+    badge.hidden = false;
+    badge.textContent = String(count);
+    badge.title = "本结果可还原的文件数";
+  } else if (exists) {
+    badge.hidden = false;
+    badge.textContent = "·";
+    badge.title = "隔离区里有文件，但没有属于本结果的可还原文件";
+  } else {
     badge.hidden = true;
-    return;
+    badge.title = "";
   }
-  badge.hidden = false;
-  badge.textContent = String(count);
 }
 
 export async function refreshTrash() {
@@ -46,6 +56,8 @@ export async function refreshTrash() {
     stats.append(el("p", "hint", "还没有当前结果：隔离区入口按当前扫描的盘符派生，先加载一份结果。"));
     scope.textContent = "";
     state.trash = null;
+    $("emptyBtn").disabled = true;
+    $("restoreAllBtn").disabled = true;
     updateTrashNav();
     return;
   }

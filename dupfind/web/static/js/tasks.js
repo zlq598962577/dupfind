@@ -1,6 +1,6 @@
 /* 任务面板：消费 /api/tasks，刷新后接管运行中的扫描与处置。 */
 
-import { $, el, formatBytes, formatDuration, formatTime } from "./dom.js";
+import { $, el, formatDuration, formatTime } from "./dom.js";
 import { api } from "./api.js";
 import { PHASE_TEXT, state } from "./state.js";
 import { adoptScanTask } from "./scan.js";
@@ -24,14 +24,20 @@ function taskRow(title, meta, badgeText, badgeClass, onClick) {
   return row;
 }
 
+/**
+ * 任务行文案只用 /api/tasks 摘要里真实存在的字段。
+ *
+ * 摘要字段由 server.py 的 TASK_SUMMARY_FIELDS 决定：扫描只有 phase /
+ * processedGroups / durationMs，没有 filesScanned / candidateGroups /
+ * confirmedGroups；处置的大小只有 *Text 字符串，没有 *Bytes。读不存在的
+ * 字段会恒得 0，把「已扫十几万文件」显示成「0 个文件」。
+ */
 function scanMeta(task) {
   const parts = [PHASE_TEXT[task.phase] || task.phase || "—"];
-  if (task.state === "running") {
-    parts.push(`${task.filesScanned || 0} 个文件`);
-    if (task.candidateGroups) parts.push(`候选 ${task.candidateGroups} 组`);
-  } else {
+  if (task.state === "running" && task.processedGroups) {
+    parts.push(`已核对 ${task.processedGroups} 组`);
+  } else if (task.state !== "running") {
     parts.push(`用时 ${formatDuration(task.durationMs || 0)}`);
-    if (task.confirmedGroups != null) parts.push(`确认 ${task.confirmedGroups} 组`);
   }
   parts.push(formatTime(task.startedAt));
   return parts.join(" · ");
@@ -41,24 +47,31 @@ function disposalMeta(task) {
   const parts = [DISPOSAL_KIND_TEXT[task.kind] || task.kind];
   if (task.kind === "apply") {
     parts.push(`${task.processedGroups || 0} / ${task.totalGroups || 0} 组`);
-    if (task.movedFiles) parts.push(`移动 ${task.movedFiles} 个 · ${formatBytes(task.movedBytes || 0)}`);
+    if (task.movedFiles) parts.push(`移动 ${task.movedFiles} 个 · ${task.movedText || "0 B"}`);
   } else if (task.kind === "restore") {
-    if (task.restoredFiles) parts.push(`还原 ${task.restoredFiles} 个 · ${formatBytes(task.restoredBytes || 0)}`);
+    if (task.restoredFiles) parts.push(`还原 ${task.restoredFiles} 个 · ${task.restoredText || "0 B"}`);
   } else if (task.kind === "empty") {
-    if (task.emptiedFiles) parts.push(`删除 ${task.emptiedFiles} 个 · 释放 ${formatBytes(task.emptiedBytes || 0)}`);
+    if (task.emptiedText) parts.push(`释放 ${task.emptiedText}`);
   }
   if (task.state !== "running") parts.push(`用时 ${formatDuration(task.durationMs || 0)}`);
   parts.push(formatTime(task.startedAt));
   return parts.join(" · ");
 }
 
+let refreshing = false;
+
 export async function refreshTasks() {
+  // 视图切换、2 秒定时器、tasks-changed 都会调用：并发时两个调用都会看到
+  // 「running 且 id 为 null」并各自接管，导致双轮询。
+  if (refreshing) return;
+  refreshing = true;
   const list = $("taskList");
   let data;
   try {
     data = await api("/api/tasks?limit=20");
   } catch (error) {
     list.replaceChildren(el("p", "hint error-text", `无法读取任务：${error.message}`));
+    refreshing = false;
     return;
   }
   const scans = data.scan || [];
@@ -80,6 +93,7 @@ export async function refreshTasks() {
 
   if (scans.length === 0 && disposals.length === 0) {
     list.append(el("p", "hint", "还没有任务。"));
+    refreshing = false;
     return;
   }
 
@@ -112,6 +126,7 @@ export async function refreshTasks() {
   const anyRunning = scans.some((task) => task.state === "running") || disposals.some((task) => task.state === "running");
   if (refreshTimer) clearTimeout(refreshTimer);
   refreshTimer = anyRunning ? setTimeout(refreshTasks, 2000) : null;
+  refreshing = false;
 }
 
 export function initTasks() {
