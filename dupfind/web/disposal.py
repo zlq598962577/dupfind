@@ -1162,6 +1162,10 @@ def build_restore_preview(
         "totalUnreadable": sum(bucket["unreadable"] for bucket in trashes),
         "trashFingerprint": fingerprint,
         "trashFingerprintError": fingerprint_error,
+        # 跨隔离区的组无法用单个 RestoreToken 表达（契约里 trash 只有一个），
+        # 前端必须禁用还原、提示用 CLI；后端签发令牌时也会拒绝（见
+        # build_restore_token 的 crossTrash 检查），不能只靠前端自觉。
+        "crossTrash": bool(cross_trash),
         "manifestSignature": manifest_signature,
     }
 
@@ -1242,6 +1246,14 @@ def build_restore_token(
         raise ContractError(
             ErrorCode.RESTORE_CHANGED,
             "还原预览不完整（manifest 或动作超出上限），请缩小范围或使用 CLI",
+        )
+    if preview.get("crossTrash"):
+        # 一个 RestoreToken 只能绑定一个隔离区；跨区组照签会在执行时只还原
+        # 一半，用户却看到「还原完成」。宁可让 Web 明确拒绝、提示 CLI。
+        raise ContractError(
+            ErrorCode.RESTORE_CHANGED,
+            "有组件的还原记录分布在多个隔离区，Web 无法一次还原；请用 CLI 分别还原",
+            current={"crossTrashGroupIds": preview.get("crossTrashGroupIds")},
         )
     preview_digest = digest_json(
         {

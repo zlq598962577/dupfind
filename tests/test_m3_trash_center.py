@@ -403,6 +403,35 @@ def test_restore_preview_marks_truncated_when_state_backfill_truncated(
     assert body["restoreTokenError"]
 
 
+def test_restore_token_refuses_cross_trash_group(client, report_path, data, tmp_path):
+    """跨隔离区的组不能签单个令牌：照签会在执行时只还原一半。"""
+    from dupfind.contracts import ContractError
+    from dupfind.report import load_report
+    from dupfind.web.disposal import build_restore_token
+    from dupfind.web.report_snapshot import snapshot_report
+
+    trash = tmp_path / "trash"
+    _apply_all(client, report_path, trash)
+    body = _restore_preview(client, report_path, trash).json()
+
+    # 直接验证签发层：预览标了跨区就拒绝，不能只靠前端自觉禁用按钮
+    preview = dict(body)
+    preview["crossTrash"] = True
+    preview["crossTrashGroupIds"] = [1]
+
+    document = load_report(report_path)
+    snapshot = snapshot_report(report_path, scan_started_at=document.raw_scan.get("startedAt"))
+    with pytest.raises(ContractError) as caught:
+        build_restore_token(
+            document,
+            preview,
+            on_conflict="skip",
+            group_ids=body["groupIds"],
+            report_fingerprint=snapshot.fingerprint,
+        )
+    assert "多个隔离区" in caught.value.message
+
+
 def test_restore_token_requires_marker(client, report_path, tmp_path):
     """无 marker 的隔离区（旧版）不能签发还原令牌：先 CLI --adopt。"""
     trash = tmp_path / "trash"
