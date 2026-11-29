@@ -23,4 +23,5 @@ dupfind-app = "dupfind.launcher:main"
 include = ["dupfind*"]
 
 [tool.setuptools.package-data]
-"dupfind.web" = ["static/*"]
+# static/js/* 是 ES modules；只写 static/* 不会递归，装出来的包会缺整个 js 目录
+"dupfind.web" = ["static/*", "static/js/*"]

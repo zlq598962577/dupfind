@@ -1,11 +1,12 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>dupfind · 本地重复文件可视化</title>
-  <link rel="stylesheet" href="/static/styles.css" />
-  <script defer src="/static/app.js"></script>
+  <link rel="stylesheet" href="/static/styles.css?v=0.2.0" />
+  <link rel="stylesheet" href="/static/v02.css?v=0.2.0" />
+  <script type="module" src="/static/js/main.js?v=0.2.0"></script>
 </head>
 <body>
   <header class="topbar">
@@ -16,204 +17,263 @@
         <p>本地重复文件清理 · 先看清楚，再动手</p>
       </div>
     </div>
+
+    <button class="result-chip" id="currentResult" type="button" hidden title="回到当前结果">
+      <span class="result-chip-dot" aria-hidden="true"></span>
+      <span class="result-chip-main">
+        <strong id="currentResultTitle">—</strong>
+        <span id="currentResultMeta">—</span>
+      </span>
+      <span class="result-chip-badge" id="currentResultBadge" hidden>—</span>
+    </button>
+
     <div class="topbar-actions">
+      <nav class="appnav" id="appNav" aria-label="主导航">
+        <button type="button" class="nav-btn active" data-view="scan">扫描</button>
+        <button type="button" class="nav-btn" data-view="results">结果</button>
+        <button type="button" class="nav-btn" data-view="trash">隔离区 <span class="nav-count" id="trashNavCount" hidden></span></button>
+      </nav>
       <span class="pill" id="serverPill">本地</span>
-      <button class="ghost-btn" id="themeToggle" type="button" aria-label="切换深色模式">
+      <button class="ghost-btn" id="themeToggle" type="button" aria-label="切换主题">
         <span id="themeIcon">◐</span><span id="themeLabel">深色</span>
       </button>
       <button class="ghost-btn" id="quitButton" type="button" title="关闭本地服务">退出</button>
     </div>
   </header>
 
-  <section class="summary" aria-label="扫描统计">
-    <div class="summary-tile">
-      <span class="summary-label">已扫文件</span>
-      <strong class="summary-value" id="statFiles">—</strong>
-    </div>
-    <div class="summary-tile">
-      <span class="summary-label">候选组</span>
-      <strong class="summary-value" id="statCandidates">—</strong>
-    </div>
-    <div class="summary-tile">
-      <span class="summary-label">确认组</span>
-      <strong class="summary-value" id="statConfirmed">—</strong>
-    </div>
-    <div class="summary-tile accent">
-      <span class="summary-label">可节省</span>
-      <strong class="summary-value" id="statSavings">—</strong>
-    </div>
-    <div class="summary-tile">
-      <span class="summary-label">排除 / 文件</span>
-      <strong class="summary-value" id="statExcluded">—</strong>
-    </div>
-    <div class="summary-tile">
-      <span class="summary-label">拒绝访问 / 错误</span>
-      <strong class="summary-value" id="statErrors">—</strong>
-    </div>
-    <div class="summary-flag" id="partialFlag" hidden>partial · 扫描未完成</div>
-  </section>
-
   <main class="layout">
-    <div class="panel-grid">
-      <section class="card">
-        <div class="card-head">
-          <h2>扫描</h2>
-          <span class="hint" id="scanHint">扫描只读；处置在勾选后单独确认</span>
-        </div>
-        <form id="scanForm" class="form">
-          <div class="field">
-            <label for="rootInput">根路径</label>
-            <input id="rootInput" name="root" list="volumeList" placeholder="F:\" autocomplete="off" required />
-            <datalist id="volumeList"></datalist>
+    <!-- ============ 扫描视图 ============ -->
+    <section class="view" id="viewScan">
+      <div class="panel-grid">
+        <section class="card">
+          <div class="card-head">
+            <h2>选择文件夹</h2>
+            <span class="hint">扫描只读，不会修改任何文件</span>
           </div>
-          <div class="field-row">
+
+          <div class="folder-picker">
+            <div class="folder-path" id="folderPath">尚未选择文件夹</div>
+            <div class="quick-roots" id="quickRoots" aria-label="盘符"></div>
             <div class="field">
-              <label for="minSizeInput">最小大小</label>
-              <input id="minSizeInput" name="minSize" placeholder="1KB" autocomplete="off" />
+              <label for="rootInput">或手动输入路径</label>
+              <input id="rootInput" name="root" placeholder="F:\" autocomplete="off" spellcheck="false" />
             </div>
-            <div class="field">
-              <label for="maxDepthInput">递归深度</label>
-              <input id="maxDepthInput" name="maxDepth" placeholder="不限" inputmode="numeric" autocomplete="off" />
+            <div class="recent-roots" id="recentRoots" hidden></div>
+          </div>
+
+          <details class="settings" id="scanSettings">
+            <summary>扫描设置（已按推荐设好）</summary>
+            <div class="settings-body">
+              <div class="field">
+                <span class="field-label">查找方式</span>
+                <div class="choice-row" role="radiogroup" aria-label="查找方式">
+                  <label class="choice">
+                    <input type="radio" name="scanMode" value="thorough" checked />
+                    <span class="choice-text"><b>按内容核对</b><small>完整，推荐</small></span>
+                  </label>
+                  <label class="choice">
+                    <input type="radio" name="scanMode" value="fast" />
+                    <span class="choice-text"><b>只看文件名</b><small>更快，可能漏改名副本</small></span>
+                  </label>
+                </div>
+              </div>
+              <div class="field-row">
+                <div class="field">
+                  <label for="minSizeInput">最小大小</label>
+                  <input id="minSizeInput" name="minSize" placeholder="1KB" autocomplete="off" />
+                </div>
+                <div class="field">
+                  <label for="maxDepthInput">递归深度</label>
+                  <input id="maxDepthInput" name="maxDepth" placeholder="不限" inputmode="numeric" autocomplete="off" />
+                </div>
+              </div>
+              <label class="switch small-switch">
+                <input type="checkbox" id="noHashInput" />
+                <span class="switch-track"></span>
+                <span class="switch-text">跳过内容校验（结论只能是“疑似”，最快）</span>
+              </label>
             </div>
-          </div>
-          <div class="switch-row">
-            <label class="switch">
-              <input type="checkbox" id="noHashInput" />
-              <span class="switch-track"></span>
-              <span class="switch-text">跳过哈希（结论为疑似）</span>
-            </label>
-            <label class="switch">
-              <input type="checkbox" id="contentOnlyInput" />
-              <span class="switch-track"></span>
-              <span class="switch-text">忽略文件名规则（全内容比对）</span>
-            </label>
-          </div>
+          </details>
+
           <div class="form-actions">
-            <button class="primary-btn" id="startBtn" type="submit">开始扫描</button>
+            <button class="primary-btn" id="startBtn" type="button">开始扫描</button>
             <button class="secondary-btn" id="cancelBtn" type="button" hidden>取消扫描</button>
           </div>
-        </form>
 
-        <div class="progress" id="progress" hidden>
-          <div class="progress-head">
-            <span class="progress-phase" id="phaseLabel">遍历中</span>
-            <span class="progress-ratio" id="progressDetail">0 个文件</span>
+          <div class="progress" id="progress" hidden>
+            <div class="progress-head">
+              <span class="progress-phase" id="phaseLabel">遍历中</span>
+              <span class="progress-ratio" id="progressDetail">0 个文件</span>
+            </div>
+            <div class="progress-bar" id="progressBar"><span></span></div>
+            <div class="progress-stats">
+              <span>候选组 <b id="liveCandidates">0</b></span>
+              <span>确认组 <b id="liveConfirmed">0</b></span>
+              <span>排除 <b id="liveExcluded">0</b></span>
+              <span>拒绝访问 <b id="liveDenied">0</b></span>
+              <span>已用 <b id="liveElapsed">0 秒</b></span>
+            </div>
+            <p class="hint progress-hint" id="scanHint">遍历阶段文件总数未知，暂不显示剩余时间</p>
           </div>
-          <div class="progress-bar" id="progressBar"><span></span></div>
-          <div class="progress-stats">
-            <span>候选组 <b id="liveCandidates">0</b></span>
-            <span>确认组 <b id="liveConfirmed">0</b></span>
-            <span>排除 <b id="liveExcluded">0</b></span>
-            <span>拒绝访问 <b id="liveDenied">0</b></span>
-          </div>
-        </div>
-      </section>
 
-      <section class="card">
-        <div class="card-head">
-          <h2>报告</h2>
-          <span class="hint">扫描完成后自动加载，也可手动指定 JSON</span>
-        </div>
-        <div class="field">
-          <label for="reportPathInput">报告文件路径</label>
-          <input id="reportPathInput" placeholder="dupfind-reports\scan-*.json" autocomplete="off" />
-        </div>
-        <div class="form-actions">
-          <button class="primary-btn" id="loadReportBtn" type="button">加载报告</button>
-        </div>
-        <dl class="report-meta" id="reportMeta">
-          <div><dt>根路径</dt><dd id="metaRoot">—</dd></div>
-          <div><dt>报告</dt><dd id="metaPath">—</dd></div>
-          <div><dt>内容比对</dt><dd id="metaHash">—</dd></div>
-          <div><dt>覆盖账</dt><dd id="metaCoverage">—</dd></div>
-        </dl>
-      </section>
-    </div>
+          <div class="scan-done" id="scanDone" hidden></div>
+        </section>
 
-    <section class="card toolbar" id="toolbar" hidden>
-      <div class="banner type-banner" id="typeBanner" hidden>
-        <span id="typeBannerText">当前只显示用户文件</span>
-        <button class="ghost-btn small" id="typeShowAllBtn" type="button">显示全部类型</button>
-      </div>
-      <div class="banner state-banner" id="stateBanner" hidden>
-        <span id="stateBannerText">已处置 0 组</span>
-        <button class="ghost-btn small" id="stateShowHandledBtn" type="button">查看已处置</button>
-        <button class="ghost-btn small" id="stateShowIgnoredBtn" type="button">查看已忽略</button>
-        <button class="ghost-btn small" id="stateRestoreBtn" type="button">还原本报告已处置…</button>
-      </div>
+        <div class="side-col">
+          <section class="card" id="tasksCard">
+            <div class="card-head">
+              <h2>任务</h2>
+              <span class="hint">刷新后自动接管运行中的任务</span>
+            </div>
+            <div class="task-list" id="taskList"></div>
+          </section>
 
-      <div class="toolbar-row">
-        <div class="search">
-          <span class="search-icon" aria-hidden="true">⌕</span>
-          <input id="searchInput" type="search" placeholder="搜索文件名或路径…" autocomplete="off" aria-label="搜索文件名或路径" />
-        </div>
-        <div class="segmented" id="disposalFilter" role="group" aria-label="按处置状态筛选">
-          <button type="button" data-disposal="pending" class="segment active">待处理 <span data-count="pending">0</span></button>
-          <button type="button" data-disposal="handled" class="segment">已处置 <span data-count="handled">0</span></button>
-          <button type="button" data-disposal="ignored" class="segment">已忽略 <span data-count="ignored">0</span></button>
-          <button type="button" data-disposal="all" class="segment">全部 <span data-count="disposalAll">0</span></button>
+          <section class="card" id="reportsCard">
+            <div class="card-head">
+              <h2>最近结果</h2>
+              <span class="hint" id="reportDirHint">—</span>
+            </div>
+            <div class="report-list" id="reportList"></div>
+            <p class="hint report-dir" id="reportDirPath"></p>
+          </section>
         </div>
       </div>
-
-      <div class="toolbar-row second">
-        <div class="segmented" id="typeFilter" role="group" aria-label="按文件类型筛选">
-          <button type="button" data-category="user" class="segment active">用户文件 <span data-count="user">0</span></button>
-          <button type="button" data-category="all" class="segment">全部类型 <span data-count="typeAll">0</span></button>
-        </div>
-        <div class="segmented" id="statusFilter" role="group" aria-label="按扫描结论筛选">
-          <button type="button" data-status="all" class="segment active">全部结论 <span data-count="all">0</span></button>
-          <button type="button" data-status="confirmed" class="segment">确认 <span data-count="confirmed">0</span></button>
-          <button type="button" data-status="suspect" class="segment">疑似 <span data-count="suspect">0</span></button>
-          <button type="button" data-status="shared" class="segment">硬链接 <span data-count="shared">0</span></button>
-        </div>
-      </div>
-
-      <div class="toolbar-row third">
-        <label class="inline-field">
-          <span>最小可节省</span>
-          <input id="minSavingsInput" placeholder="0" autocomplete="off" />
-        </label>
-        <label class="inline-field">
-          <span>保留策略</span>
-          <select id="keepSelect">
-            <option value="shortest">最短名称</option>
-            <option value="newest">最新修改</option>
-          </select>
-        </label>
-        <label class="switch small-switch">
-          <input type="checkbox" id="verifyContentInput" checked />
-          <span class="switch-track"></span>
-          <span class="switch-text">移动前复核内容（更安全，较慢）</span>
-        </label>
-        <span class="result-count" id="resultCount">0 组</span>
-      </div>
-
-      <div class="toolbar-row fourth">
-        <span class="row-label">批量选择</span>
-        <button class="secondary-btn small" id="selectPageBtn" type="button">本页</button>
-        <button class="secondary-btn small" id="selectAllBtn" type="button">全部筛选结果</button>
-        <button class="secondary-btn small" id="selectTop100Btn" type="button">释放最多 100 组</button>
-        <button class="secondary-btn small" id="minSavingsPresetBtn" type="button">≥1MB 全选</button>
-        <button class="ghost-btn small" id="clearSelectionBtn" type="button">清除选择</button>
-      </div>
-      <p class="hint toolbar-hint" id="selectionHint">硬链接组、疑似组、已处置组与受保护路径不可勾选</p>
-
-      <details class="dir-panel" id="dirPanel" hidden>
-        <summary>按目录查看 / 忽略</summary>
-        <div class="dir-list" id="dirList"></div>
-        <div class="dir-ignored" id="ignoredList"></div>
-      </details>
     </section>
 
-    <section class="groups" id="groupList" aria-live="polite"></section>
-    <div class="empty" id="emptyState">
-      <div class="empty-icon" aria-hidden="true">◍</div>
-      <h3>还没有报告</h3>
-      <p>选择盘符开始扫描，或在上方加载已有报告 JSON。</p>
-    </div>
-    <div class="load-more-wrap" id="loadMoreWrap" hidden>
-      <button class="secondary-btn" id="loadMoreBtn" type="button">加载更多</button>
-    </div>
+    <!-- ============ 结果视图 ============ -->
+    <section class="view" id="viewResults" hidden>
+      <section class="card overview" id="overview">
+        <div class="overview-main">
+          <div class="overview-figure">
+            <span class="overview-label">找到重复文件</span>
+            <strong class="overview-value" id="overviewGroups">—</strong>
+          </div>
+          <div class="overview-figure accent">
+            <span class="overview-label" id="overviewSavingsLabel">可清理</span>
+            <strong class="overview-value" id="overviewSavings">—</strong>
+          </div>
+          <div class="overview-note" id="overviewNote"></div>
+        </div>
+        <div class="overview-types" id="typeChips" role="group" aria-label="按文件类型筛选"></div>
+      </section>
+
+      <section class="card toolbar" id="toolbar">
+        <div class="banner type-banner" id="typeBanner" hidden>
+          <span id="typeBannerText"></span>
+          <button class="ghost-btn small" id="typeShowAllBtn" type="button">显示全部类型</button>
+        </div>
+        <div class="banner state-banner" id="stateBanner" hidden>
+          <span id="stateBannerText"></span>
+          <button class="ghost-btn small" id="stateShowHandledBtn" type="button">查看已处置</button>
+          <button class="ghost-btn small" id="stateShowIgnoredBtn" type="button">查看已忽略</button>
+          <button class="ghost-btn small" id="stateRestoreBtn" type="button">还原本结果已处置…</button>
+        </div>
+        <div class="banner gate-banner" id="gateBanner" hidden>
+          <span id="gateBannerText"></span>
+          <button class="ghost-btn small" id="gateRescanBtn" type="button">重新扫描</button>
+        </div>
+
+        <div class="toolbar-row">
+          <div class="search">
+            <span class="search-icon" aria-hidden="true">⌕</span>
+            <input id="searchInput" type="search" placeholder="搜索文件名或路径…" autocomplete="off" aria-label="搜索文件名或路径" />
+          </div>
+          <div class="segmented" id="disposalFilter" role="group" aria-label="按处置状态筛选">
+            <button type="button" data-disposal="pending" class="segment active">待处理 <span data-count="pending">0</span></button>
+            <button type="button" data-disposal="handled" class="segment">已处置 <span data-count="handled">0</span></button>
+            <button type="button" data-disposal="ignored" class="segment">已忽略 <span data-count="ignored">0</span></button>
+            <button type="button" data-disposal="all" class="segment">全部 <span data-count="disposalAll">0</span></button>
+          </div>
+        </div>
+
+        <div class="toolbar-row second">
+          <div class="segmented" id="statusFilter" role="group" aria-label="按扫描结论筛选">
+            <button type="button" data-status="all" class="segment active">全部结论 <span data-count="all">0</span></button>
+            <button type="button" data-status="confirmed" class="segment">确认 <span data-count="confirmed">0</span></button>
+            <button type="button" data-status="suspect" class="segment">疑似 <span data-count="suspect">0</span></button>
+            <button type="button" data-status="shared" class="segment">硬链接 <span data-count="shared">0</span></button>
+          </div>
+        </div>
+
+        <div class="toolbar-row third">
+          <label class="inline-field">
+            <span>排序</span>
+            <select id="sortSelect">
+              <option value="savings">可节省（默认）</option>
+              <option value="size">文件大小</option>
+              <option value="mtime">修改时间</option>
+              <option value="name">文件名</option>
+              <option value="files">文件数</option>
+            </select>
+          </label>
+          <label class="inline-field">
+            <span>最小可节省</span>
+            <input id="minSavingsInput" placeholder="0" autocomplete="off" />
+          </label>
+          <label class="inline-field">
+            <span>保留策略</span>
+            <select id="keepSelect">
+              <option value="shortest">最短名称</option>
+              <option value="newest">最新修改</option>
+            </select>
+          </label>
+          <label class="switch small-switch">
+            <input type="checkbox" id="verifyContentInput" checked />
+            <span class="switch-track"></span>
+            <span class="switch-text">移动前复核内容（更安全，较慢）</span>
+          </label>
+          <button class="ghost-btn small" id="bigOnlyBtn" type="button">只看大件 ≥1MB</button>
+          <button class="ghost-btn small" id="resetFiltersBtn" type="button">重置筛选</button>
+          <span class="result-count" id="resultCount">0 组</span>
+        </div>
+
+        <div class="toolbar-row fourth">
+          <span class="row-label">批量加入清单</span>
+          <button class="secondary-btn small" id="selectPageBtn" type="button">本页 20 组</button>
+          <button class="secondary-btn small" id="selectTop10Btn" type="button">当前筛选前 10 组</button>
+          <button class="ghost-btn small" id="clearSelectionBtn" type="button">清除选择</button>
+        </div>
+        <p class="hint toolbar-hint" id="selectionHint">一次最多 100 组；硬链接组、疑似组、已处置组与受保护路径不可勾选</p>
+
+        <details class="dir-panel" id="dirPanel" hidden>
+          <summary>按目录查看 / 忽略</summary>
+          <div class="dir-list" id="dirList"></div>
+          <div class="dir-ignored" id="ignoredList"></div>
+        </details>
+      </section>
+
+      <section class="groups" id="groupList" aria-live="polite"></section>
+      <div class="empty" id="emptyState" hidden>
+        <div class="empty-icon" aria-hidden="true">◍</div>
+        <h3 id="emptyTitle">没有匹配的分组</h3>
+        <p id="emptyText">试试切换处置状态 / 类型、放宽结论筛选，或调低最小可节省空间。</p>
+        <div class="empty-actions" id="emptyActions"></div>
+      </div>
+      <div class="load-more-wrap" id="loadMoreWrap" hidden>
+        <button class="secondary-btn" id="loadMoreBtn" type="button">加载更多</button>
+      </div>
+    </section>
+
+    <!-- ============ 隔离区视图 ============ -->
+    <section class="view" id="viewTrash" hidden>
+      <section class="card">
+        <div class="card-head">
+          <h2>隔离区</h2>
+          <span class="hint">文件先移入隔离区；清空后才真正释放空间</span>
+        </div>
+        <div class="trash-head">
+          <code class="trash-path" id="trashPath">—</code>
+          <button class="ghost-btn small" id="trashRefreshBtn" type="button">刷新</button>
+        </div>
+        <div class="trash-stats" id="trashStats"></div>
+        <p class="hint trash-scope" id="trashScope"></p>
+        <div class="trash-actions">
+          <button class="secondary-btn" id="restoreAllBtn" type="button">还原本结果已处置…</button>
+          <button class="primary-btn danger" id="emptyBtn" type="button">清空隔离区…</button>
+        </div>
+        <div class="trash-batches" id="trashBatches"></div>
+      </section>
+    </section>
   </main>
 
   <!-- 处置操作栏：有勾选时才出现 -->
@@ -224,13 +284,28 @@
         <span id="actionDetail">将移动 0 个文件 · 释放 0 B</span>
       </div>
       <div class="actionbar-buttons">
-        <button class="ghost-btn" id="actionCancelBtn" type="button">取消</button>
+        <button class="ghost-btn" id="actionListBtn" type="button">查看清单</button>
+        <button class="ghost-btn" id="actionCancelBtn" type="button">清空选择</button>
         <button class="primary-btn" id="actionPreviewBtn" type="button">预览并处置</button>
       </div>
     </div>
   </div>
 
-  <!-- 预览 / 确认对话框 -->
+  <!-- 清理清单抽屉 -->
+  <div class="drawer" id="drawer" hidden>
+    <div class="drawer-backdrop" id="drawerBackdrop"></div>
+    <aside class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
+      <div class="drawer-head">
+        <h2 id="drawerTitle">清理清单</h2>
+        <button class="ghost-btn small" id="drawerCloseBtn" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div class="drawer-summary" id="drawerSummary"></div>
+      <div class="drawer-body" id="drawerBody"></div>
+      <div class="drawer-foot" id="drawerFoot"></div>
+    </aside>
+  </div>
+
+  <!-- 通用确认 / 预览对话框 -->
   <div class="modal" id="modal" hidden>
     <div class="modal-backdrop" id="modalBackdrop"></div>
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
@@ -243,7 +318,7 @@
     </div>
   </div>
 
-  <!-- 处置进度 -->
+  <!-- 处置 / 还原 / 清空进度 -->
   <div class="modal" id="progressModal" hidden>
     <div class="modal-backdrop"></div>
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="progressTitle">
