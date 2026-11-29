@@ -205,6 +205,11 @@ def scan(
     except ReportError as exc:
         # 覆盖账写入前自检失败：同样按报告内容错误（退出码 3）而不是崩栈。
         _fail(str(exc), EXIT_REPORT)
+    except ContractError as exc:
+        # 保护策略摘要（ProtectionVersion.create）会拒绝配置层没拦住的写法
+        # （如 builtinVersion 超出安全整数范围）。这是配置错误，退出码 2，
+        # 不能让它变成 traceback。
+        _fail(f"扫描参数非法: {exc}", EXIT_USAGE)
     try:
         write_report(out, payload)
     except OSError as exc:

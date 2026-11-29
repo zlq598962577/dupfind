@@ -646,3 +646,27 @@ def test_scan_root_inside_temp_only_drops_that_rule(tmp_path):
     assert excluder.dir_exclusion(str(temp_root), "proj") is None, "扫描根本身不该被跳过"
     found = excluder.dir_exclusion(str(big_cache), "BigCache")
     assert found is not None and found.code == EXCLUSION_PROTECTED_SKIP
+
+
+def test_cli_scan_maps_protection_contract_error_to_usage(tmp_path, monkeypatch):
+    """保护策略摘要拒绝的配置（如 builtinVersion 超范围）不能变成 traceback。
+
+    真实触发点是 ``ScanOptions.snapshot()`` → ``ProtectionVersion.create()``，
+    所以直接让 snapshot 抛 ContractError，模拟配置层没拦住的那类写法。
+    """
+    from typer.testing import CliRunner
+
+    import dupfind.cli as cli_module
+    from dupfind.contracts import ContractError, ErrorCode
+    from fixture_builder import make_copy_pair
+
+    make_copy_pair(tmp_path, stem="报告", ext=".pdf")
+    out = tmp_path / "report.json"
+
+    def boom(self):
+        raise ContractError(ErrorCode.CONFIG_INVALID, "protection.builtinVersion 超出允许范围")
+
+    monkeypatch.setattr(cli_module.ScanOptions, "snapshot", boom)
+    result = CliRunner().invoke(cli_module.app, ["scan", str(tmp_path), "--out", str(out)])
+    assert result.exit_code == 2, (result.exit_code, result.stdout, result.exception)
+    assert isinstance(result.exception, SystemExit), "ContractError 不能漏成 traceback"

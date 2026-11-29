@@ -1111,6 +1111,14 @@ def build_restore_preview(
     cross_trash = sorted(
         group_id for group_id, buckets in group_trashes.items() if len(buckets) > 1
     )
+    # 不同组分别落在不同隔离区时，单个 RestoreToken 只能绑定一个隔离区：
+    # 照签会在执行时只还原第一个隔离区里的组，其余组留在原地却报「还原完成」。
+    # 这与「同一组横跨多区」是两回事，必须单独判。
+    involved_trashes = sorted(
+        {trash for buckets in restorable_trashes.values() for trash in buckets},
+        key=os.path.normcase,
+    )
+    multi_trash = len(involved_trashes) > 1
     groups_payload = [
         {
             "groupId": group_id,
@@ -1166,6 +1174,10 @@ def build_restore_preview(
         # 前端必须禁用还原、提示用 CLI；后端签发令牌时也会拒绝（见
         # build_restore_token 的 crossTrash 检查），不能只靠前端自觉。
         "crossTrash": bool(cross_trash),
+        # 选中的组分布在多个隔离区（不同组各在一个区）：同样无法用单个令牌
+        # 表达，签发层会拒绝。列出涉及的隔离区，前端据此提示「分批还原」。
+        "multiTrash": multi_trash,
+        "involvedTrashes": involved_trashes,
         "manifestSignature": manifest_signature,
     }
 
@@ -1254,6 +1266,14 @@ def build_restore_token(
             ErrorCode.RESTORE_CHANGED,
             "有组件的还原记录分布在多个隔离区，Web 无法一次还原；请用 CLI 分别还原",
             current={"crossTrashGroupIds": preview.get("crossTrashGroupIds")},
+        )
+    if preview.get("multiTrash"):
+        # 不同组分别落在不同隔离区：单个令牌只能覆盖一个区，其余组会静默
+        # 留在原地，而任务仍报成功。必须拒绝，让用户分批还原。
+        raise ContractError(
+            ErrorCode.RESTORE_CHANGED,
+            "选中的组分布在多个隔离区，Web 一次只能还原一个隔离区；请分批还原或使用 CLI",
+            current={"trashes": preview.get("involvedTrashes")},
         )
     preview_digest = digest_json(
         {
@@ -1405,6 +1425,36 @@ def validate_restore_scope(
         )
 
 
+def groups_missing_from_trash(
+    document: ReportDocument, trash: str, group_ids: list[int]
+) -> list[int]:
+    """这些组里，哪些在该隔离区中没有任何可还原动作。
+
+    旧脚本的 ``/api/restore`` 只给 trash + groupIds：``run_restore`` 会静默
+    跳过本区没有记录的组，任务仍报成功。这里在取锁后、动文件前补一道校验。
+    """
+    targets = set(group_ids)
+    found: set[int] = set()
+    try:
+        manifests = discover_manifests(trash)
+    except RestoreError:
+        return sorted(targets)
+    report_key = _path_key(document.path)
+    for path in manifests:
+        if _manifest_file_size(path) > MAX_PREVIEW_MANIFEST_BYTES:
+            continue
+        try:
+            manifest = load_manifest(path)
+        except (OSError, RestoreError):
+            continue
+        if _manifest_report_key(manifest) != report_key:
+            continue
+        for action in manifest.restorable:
+            if action.group_id in targets:
+                found.add(action.group_id)
+    return sorted(targets - found)
+
+
 def validate_trash_path(trash: str) -> str:
     """Web 传入的隔离区路径必须是本地绝对路径（真正的安全判定在 restore.py）。
 
@@ -1543,7 +1593,7 @@ def build_empty_preview(
     root = validate_trash_path(trash)
     if not os.path.isdir(root):
         raise RestoreError(f"隔离区不存在: {root}")
-    inspection = inspect_trash(root, keep_manifests=keep_manifests)
+    inspection = inspect_trash(root)
     registered = _registered_payload(root, inspection.manifests)
     unregistered = [
         path
@@ -1620,6 +1670,7 @@ __all__ = [
     "build_restore_preview",
     "build_restore_token",
     "default_trash_for",
+    "groups_missing_from_trash",
     "restore_target_groups",
     "restore_trash_candidates",
     "scan_restore_scope",
