@@ -18,6 +18,7 @@ from .config import Config
 from .ignore import IgnoreList
 from .models import FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM
 from .protection import ProtectionPolicy
+from .safety import canonical
 
 #: 排除分类码。字符串一旦写进报告就不要再改；新增只能追加。
 EXCLUSION_SYSTEM_DIR = "system_dir"
@@ -66,13 +67,22 @@ def _is_under_root(root: str, roots: tuple[str, ...]) -> bool:
     """扫描根是否位于任一跳过目录内（含相等）。
 
     用户明确把扫描根选在 Temp 下的某个文件夹时，跳过规则必须整体失效 ——
-    否则他选了个目录、报告却是 0 个文件。字符串前缀不够：用规约后的路径键。
+    否则他选了个目录、报告却是 0 个文件。
+
+    用 ``safety.canonical`` 而不是纯字符串键：扫描根可能通过 junction/8.3
+    短名指向 Temp，字符串前缀看不出来，会让例外失效、整棵树被跳过。
     """
     if not roots:
         return False
-    key = _norm(root)
+    try:
+        key = canonical(root)
+    except (OSError, ValueError):
+        key = _norm(root)
     for candidate in roots:
-        candidate_key = _norm(candidate)
+        try:
+            candidate_key = canonical(candidate)
+        except (OSError, ValueError):
+            candidate_key = _norm(candidate)
         if key == candidate_key or key.startswith(candidate_key.rstrip("\\") + "\\"):
             return True
     return False
