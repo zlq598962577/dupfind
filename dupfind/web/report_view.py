@@ -86,8 +86,16 @@ def _group_payload(
     clusters: list[list[ReportFile]] | None = None,
     policy: ProtectionPolicy | None = None,
     cache: CanonicalCache | None = None,
+    ignore: IgnoreList | None = None,
+    visible: list[ReportFile] | None = None,
 ) -> dict[str, Any]:
-    files = list(group.files)
+    """组卡片数据。
+
+    ``group`` 必须是**原始**组（含被忽略文件）：忽略是整簇语义，物理簇要按
+    原始成员聚才能知道「这一簇有链在忽略目录里」。``visible`` 是要展示的
+    文件（忽略目录里的不展示），``clusters`` 是可处置的物理簇。
+    """
+    files = list(visible) if visible is not None else list(group.files)
     if clusters is None:
         clusters = cluster_files(files)
     keepers: dict[str, str] = {}
@@ -110,7 +118,7 @@ def _group_payload(
         for cluster in clusters
         if all(protection_by_path.get(item.path) is None for item in cluster)
     )
-    meta = clusters_with_meta(group, policy=policy, cache=cache)
+    meta = clusters_with_meta(group, policy=policy, cache=cache, ignore=ignore)
     file_payloads = [
         _file_payload(
             item.path,
@@ -263,17 +271,13 @@ def build_view(
             continue
 
         effective = _group_payload(
-            ReportGroup(
-                id=group.id,
-                status=group.status,
-                size=group.size,
-                savings_bytes=savings_of_clusters(clusters, group.size),
-                files=files,
-            ),
+            group,
             document,
             clusters=clusters,
             policy=active,
             cache=cache,
+            ignore=ignore,
+            visible=files,
         )
         effective["ignoredFiles"] = len(hidden)
         if effective["protectedFiles"]:

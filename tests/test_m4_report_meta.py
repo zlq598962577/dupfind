@@ -251,3 +251,32 @@ def test_unstable_file_is_not_swallowed_by_clusters(tmp_path):
     assert meta["unstable"] is True
     assert meta["movable"] is False and meta["canKeep"] is False
     assert gp["actionable"] is True, "不稳定文件不阻止组内其余可处置簇"
+
+
+def test_view_matches_plan_when_hardlink_cluster_touches_ignore(tmp_path):
+    """硬链接簇有一条链在忽略目录里 → 整簇不可处置，视图必须与 build_plan 一致。
+
+    忽略是整簇语义（数据仍由忽略目录里的链持有）。原来视图按可见文件重算
+    簇，会把这组标成可清理，而预览会跳过它 —— 「卡片说能清、点下去说没有」。
+    """
+    from dupfind.apply import ApplyOptions, build_plan
+    from dupfind.ignore import IgnoreList
+    from dupfind.web.report_view import build_view
+
+    ignored_link = _file(r"D:\data\ignored\x.bin", file_id="0x1")
+    kept_link = _file(r"D:\data\keep\x.bin", file_id="0x1")
+    other = _file(r"D:\data\c.bin", file_id="0x2")
+    group = _group([ignored_link, kept_link, other])
+    document = _document(tmp_path, [group])
+    ignore = IgnoreList(tmp_path / "ignore.json", [r"D:\data\ignored"])
+
+    view = build_view(document, ignore=ignore)
+    plan = build_plan(document, ApplyOptions(trash_dir=str(tmp_path / "trash"), keep_mode="shortest", ignore=ignore))
+
+    view_groups = {item["id"]: item for item in view["groups"]}
+    assert plan.group_count == 0
+    assert plan.skipped == [(1, "组内文件位于忽略目录")]
+    # 视图要么不展示这组，要么明确标成不可处置，不能声称可清理
+    if 1 in view_groups:
+        assert view_groups[1]["actionable"] is False
+        assert view_groups[1]["blockReason"]

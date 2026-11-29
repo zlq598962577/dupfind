@@ -183,6 +183,14 @@ def clusters_with_meta(
                 ignored=ignored,
             )
         )
+    # 忽略目录是**整簇**语义：簇内任一文件被忽略，整簇不参与处置（数据仍由
+    # 忽略目录里的链持有）。有这种簇时整组不可处置，与 build_plan 的
+    # effective_group 判定一致 —— 否则视图说「可清理」、预览却跳过。
+    if any(cluster.ignored for cluster in meta.clusters):
+        meta.block_reason = "组内文件位于忽略目录"
+        for candidate in meta.clusters:
+            candidate.keepable = False
+        return meta
     if len(clusters) < 2:
         meta.block_reason = "组内只有一份物理数据（硬链接），无可节省空间"
         return meta
