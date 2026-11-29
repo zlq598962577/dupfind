@@ -363,6 +363,12 @@ def build_view(
         # 顶层覆盖账：旧报告没有 scan.coverage 时为 None，前端据此显示
         # 「旧结果没有覆盖记录」，而不是把缺失当成 0。
         "coverage": document.coverage,
+        # 排除分类聚合（M1-1）：旧报告没有 scan.exclusions 时为 None。
+        # 前端跳过面板据此显示「哪些目录/规则跳过了多少」，而不是只看
+        # excludedDirs/excludedFiles 两个总数。
+        "exclusions": document.exclusions,
+        # 生效扫描参数（M1-3）：旧报告为 None，前端显示「旧结果没有记录设置」。
+        "options": document.options,
         "summary": {
             "groups": len(groups),
             "confirmedGroups": counts["confirmed"],

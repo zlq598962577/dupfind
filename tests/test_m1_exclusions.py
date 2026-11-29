@@ -250,3 +250,43 @@ def test_load_report_rejects_malformed_scan_extensions(tmp_path: Path, mutate) -
     )
     with pytest.raises(ReportError):
         load_report(report)
+
+
+def test_view_exposes_exclusions_and_options(tmp_path: Path) -> None:
+    """结果视图要透出 scan.exclusions 与 scan.options，前端跳过面板才有的显示。"""
+    from dupfind.web.report_view import build_view
+
+    write_file(tmp_path, r"node_modules\a.txt")
+    make_copy_pair(tmp_path, stem="报告", ext=".pdf")
+    options = ScanOptions(
+        root=str(tmp_path),
+        config=Config(),
+        min_size=1024,
+        sample_size=4096,
+        threads=1,
+        cache_path=None,
+    )
+    result = run_scan(options)
+    payload = build_report(result.stats, result.groups, options=options.snapshot())
+    report = tmp_path / "report.json"
+    report.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    view = build_view(load_report(report))
+    assert view["options"]["mode"] == "name"
+    assert view["exclusions"][0]["code"] == EXCLUSION_DIR_NAME
+    assert view["exclusions"][0]["filesKnown"] is False
+
+
+def test_view_old_report_has_null_exclusions(tmp_path: Path) -> None:
+    from dupfind.web.report_view import build_view
+
+    payload = {
+        "version": 1,
+        "scan": {"root": str(tmp_path), "startedAt": "2026-11-29T10:00:00+08:00", "partial": False},
+        "groups": [],
+    }
+    report = tmp_path / "old.json"
+    report.write_text(json.dumps(payload), encoding="utf-8")
+    view = build_view(load_report(report))
+    assert view["exclusions"] is None
+    assert view["options"] is None
