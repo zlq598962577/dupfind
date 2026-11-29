@@ -20,7 +20,9 @@ Windows 单盘重复文件查找与清理工具。先看清楚，再动手。
 
 ## 安装
 
-需要 Python 3.11+，仅支持 Windows。
+**普通用户**：下载 `dupfind-<版本>-setup.exe` 双击安装。装到 `%LOCALAPPDATA%\Programs\dupfind`，不需要管理员权限，也不需要预装 Python。
+
+**从源码**：需要 Python 3.11+，仅支持 Windows。
 
 ```powershell
 pip install -e .
@@ -315,6 +317,33 @@ CI 见 `.github/workflows/ci.yml`：Windows + 3.11/3.12/3.13 矩阵。
 
 隔离区默认仍是 `<盘符>:\_dupfind_trash`；盘符根不可写（标准用户扫 C 盘）时改用 `<扫描根>\_dupfind_trash`，两者都不行才落到 `%LOCALAPPDATA%\dupfind\trash\<盘符>`。跨卷隔离区一律拒绝。
 
+## 打包安装包
+
+需要 PyInstaller 与 Inno Setup 6（两者都免费，含商业用途）：
+
+```powershell
+winget install JRSoftware.InnoSetup
+uv pip install --python .venv\Scripts\python.exe pyinstaller
+```
+
+然后一条命令出安装包：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\build.ps1 -Version 0.1.0
+```
+
+流程：测试 + ruff → PyInstaller（onedir）→ CLI 冒烟 → Inno Setup 编译 → 静默安装/运行/卸载冒烟。产物在 `dist\installer\dupfind-<版本>-setup.exe`（约 23 MB）。
+
+几个打包决定：
+
+- **onedir 而非 onefile**：onefile 每次启动都要解压到 `%TEMP%`，慢 2–5 秒且更易被误报。
+- **装到 `%LOCALAPPDATA%\Programs\dupfind`**：`PrivilegesRequired=lowest`，标准用户不弹 UAC 就能安装与升级。
+- **安装包同时带 `dupfind.exe` 和 `dupfind-cli.exe`**：前者双击启动 Web 界面，后者供高级用户与旧隔离区认领。
+- **卸载默认保留 `%LOCALAPPDATA%\dupfind`**，会单独询问是否删除报告与隔离区记录。
+- **不做代码签名**：首次安装会被 SmartScreen 提示「更多信息 → 仍要运行」。
+
+`-SkipTests` 跳过测试，`-SkipSmoke` 跳过安装冒烟。
+
 ## 已知限制
 
 - 仅支持 Windows，仅扫描单个卷，不跨盘
@@ -323,7 +352,7 @@ CI 见 `.github/workflows/ci.yml`：Windows + 3.11/3.12/3.13 矩阵。
 - 大报告（数万组）在 Web 界面加载较慢，尚未分页
 - Web 还原一次只处理一个隔离区；同一组的文件分散在多个隔离区时需用 CLI 分别还原
 - Web 界面没有账号鉴权，靠 Host/Origin/自定义头门禁 + 只监听 `127.0.0.1` 保护；不要用 `--host 0.0.0.0` 暴露到局域网
-- 安装包（PyInstaller + Inno Setup）尚未构建，当前需自行 `pip install -e ".[web,blake3]"`
+- 安装包未做代码签名，首次运行会被 SmartScreen 拦截，需要手动「仍要运行」
 
 ## 许可
 
