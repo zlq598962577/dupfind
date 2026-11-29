@@ -704,6 +704,7 @@ M6 保护策略未落地前，`current_protection_version()` 用空 soft/scanSki
 | `POST /api/restore` | 优先走令牌：`{trash, restoreId?, restoreToken}`；锁内重算隔离区身份与 manifest 签名，任何变化 → `restore_changed`。无令牌的旧请求体仍可用（保留旧状态码），但锁内同样重跑组归属校验。 |
 | `POST /api/reveal` | `{reportPath, path}`，只 `explorer /select,<path>`；路径必须属于该报告的结果且 canonical 在扫描根下，不启动文件本身。 |
 | `GET /api/meta`、`GET /api/config` | 新增 `protection` 摘要（`enabled/soft/scanSkip/exempt/builtinVersion/allowOverride:false`），只读、无放行入口。 |
+| `GET /api/browse?path=` | 文件夹选择器：只列子目录、不跟随重解析点、标注 `skipped/skipReason`（与扫描的目录黑名单同源）；省略 `path` 时返回 `volumes`/`places`。拒绝 UNC/相对路径/`..`/扩展前缀 → `config_invalid`。 |
 
 `GET /api/apply/preview` 的响应新增 `groups[]` 逐组明细：
 `{groupId, keepPath, keepPaths, removals[{path,size}], filesToMove, freedBytes, freedText, skipped, skippedReason}`；

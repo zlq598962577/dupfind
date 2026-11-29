@@ -31,6 +31,7 @@ from ..report_state import load_effective_state, set_manual_group_state
 from ..restore import CONFLICT_MODES, EmptyOptions, RestoreError, RestoreOptions, inspect_trash, trash_fingerprint
 from ..trash import TrashError
 from ..units import format_size, parse_size
+from .browse import BrowseError, browse
 from .disposal import (
     CONFIRM_THRESHOLD_BYTES,
     CONFIRM_THRESHOLD_FILES,
@@ -1236,6 +1237,14 @@ def create_app(
         except RevealError as exc:
             raise ContractError(ErrorCode.REPORT_INVALID, str(exc), current={"path": payload.path}) from exc
         return {"revealed": True, "path": target}
+
+    @app.get("/api/browse")
+    def browse_directories(path: str | None = Query(None)) -> dict[str, object]:
+        """文件夹选择器：只列子目录，标注「默认会跳过」，不跟随重解析点。"""
+        try:
+            return browse(path, policy=_protection_policy())
+        except BrowseError as exc:
+            raise ContractError(ErrorCode.CONFIG_INVALID, str(exc), current={"path": path}) from exc
 
     @app.post("/api/quit")
     def quit_app() -> dict[str, object]:
