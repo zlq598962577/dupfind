@@ -304,12 +304,15 @@ def _require_same_report(expected, current) -> None:
         )
 
 
-def _prepared_options(prepared: PreparedPlan) -> ApplyOptions:
+def _prepared_options(prepared: PreparedPlan, policy: ProtectionPolicy | None = None) -> ApplyOptions:
     """执行端只从预置上下文取选项，绝不回读请求体。
 
     ``skip_group_ids`` 显式留空：计划已经由令牌固定为「哪些组要动」，
     执行时再按当前状态跳过，会让「预览 N 组、执行 N-k 组」而不报错 ——
     处置状态的变化已由 ``_require_unchanged_scope`` 在取锁前拦成 409。
+
+    ``policy`` 必须是执行端当前的保护策略：不给的话 ``_Executor._precheck``
+    会回落到进程默认（无用户配置），用户配置的软保护在最后一公里失效。
     """
     options = ApplyOptions(
         trash_dir=prepared.trash_dir,
@@ -318,6 +321,7 @@ def _prepared_options(prepared: PreparedPlan) -> ApplyOptions:
         assume_yes=True,
         min_savings=prepared.min_savings,
         verify_content=prepared.verify_content,
+        protection=policy,
     )
     if prepared.sample_size:
         options.sample_size = prepared.sample_size
@@ -783,7 +787,7 @@ def create_app(
                 # 区分「去预览」和「在预览弹窗里输入 DELETE」。
                 current={"confirmRequired": True},
             )
-        options = _prepared_options(prepared)
+        options = _prepared_options(prepared, policy)
         # 隔离区被占用时提前返回：这是「稍后再试」，不该让用户的预览作废。
         # 必须同时探测锁文件（is_busy），否则跨进程占用会在消耗计划之后才
         # 由 start_apply 报出来，用户被迫重新预览。

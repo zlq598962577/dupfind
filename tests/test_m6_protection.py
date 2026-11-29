@@ -595,3 +595,21 @@ def test_temp_is_never_program_data_even_without_explicit_exclude():
     temp_file = os.path.join(tempfile.gettempdir(), "dupfind-probe.bin")
     assert policy.program_data_reason(temp_file) is None
     assert protected_reason(temp_file, policy=policy) is None
+
+def test_prepared_options_carry_user_protection_policy(tmp_path):
+    """执行端上下文必须带上当前保护策略，否则 _precheck 兜底用进程默认。"""
+    from types import SimpleNamespace
+
+    from dupfind.web.server import _prepared_options
+
+    policy = ProtectionPolicy(soft=(str(tmp_path / "AppData"),))
+    prepared = SimpleNamespace(
+        trash_dir=str(tmp_path / "trash"),
+        keep_mode="shortest",
+        min_savings=0,
+        verify_content=True,
+        sample_size=0,
+        ignore=None,
+    )
+    options = _prepared_options(prepared, policy)
+    assert options.protection is policy
