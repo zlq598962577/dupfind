@@ -176,3 +176,35 @@ def test_lan_bind_accepts_its_own_host(tmp_path):
     with make_web_client(app) as client:
         assert client.get("/api/meta", headers={"host": "192.168.1.5:8123"}).status_code == 200
         assert client.get("/api/meta", headers={"host": "192.168.1.6:8123"}).status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# 错误体形状：契约错误码是 {detail:{code,message}}，前端必须能取出 message
+# ---------------------------------------------------------------------------
+
+
+def test_contract_error_body_is_object_with_code(tmp_path):
+    """前端只认字符串 detail 时会把「报告已过期」显示成「请求失败（409）」。"""
+    from dupfind.contracts import ContractError, ErrorCode
+    from dupfind.web.disposal import DisposalTaskManager
+    from dupfind.web.server import create_app
+    from dupfind.web.tasks import ScanTaskManager
+    from web_fixtures import make_web_client
+
+    app = create_app(
+        manager=ScanTaskManager(tmp_path / "reports"),
+        disposal=DisposalTaskManager(),
+        ignore_path=tmp_path / "dupfind-ignore.json",
+    )
+
+    @app.get("/api/_boom")
+    def boom():
+        raise ContractError(ErrorCode.REPORT_EXPIRED, "报告已过期", {"freshness": "expired"})
+
+    with make_web_client(app) as client:
+        response = client.get("/api/_boom")
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert detail["code"] == "report_expired"
+    assert detail["message"] == "报告已过期"
+    assert detail["current"] == {"freshness": "expired"}

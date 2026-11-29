@@ -57,19 +57,49 @@ def _check_cli(target: Path) -> str:
     return (result.stdout or "").strip()
 
 
-def _check_server(target: Path) -> None:
-    """启动 GUI 版并轮询 /api/meta；不打开浏览器。"""
+def _free_port(preferred: int = DEFAULT_PORT, span: int = 40) -> int:
+    """找一个空闲端口。
+
+    不能直接用 8123：本机可能正跑着一个真实的 dupfind，冒烟脚本会连到那个
+    实例并「通过」，而刚打包的这个根本没起来。
+    """
+    import socket
+
+    for offset in range(span):
+        candidate = preferred + offset
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind(("127.0.0.1", candidate))
+            except OSError:
+                continue
+            return candidate
+    raise SystemExit(f"{preferred}-{preferred + span - 1} 没有空闲端口，无法冒烟")
+
+
+def _check_server(target: Path, data_dir: Path) -> None:
+    """启动 GUI 版并轮询 /api/meta；不打开浏览器。
+
+    用独立端口 + 独立数据目录：既不会连到本机已有的实例，也不会往用户真实的
+    %LOCALAPPDATA%\\dupfind 里写测试报告。
+    """
     exe = target / "dupfind.exe"
     if not exe.is_file():
         raise SystemExit(f"安装目录里没有 dupfind.exe：{target}")
+    port = _free_port()
     process = subprocess.Popen(
         [str(exe)],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        env={**_env_without_browser(), "BROWSER": "echo"},
+        env={
+            **_env_without_browser(),
+            "BROWSER": "echo",
+            "LOCALAPPDATA": str(data_dir.parent),
+            "DUPFIND_PORT": str(port),
+        },
     )
     try:
-        url = f"http://127.0.0.1:{DEFAULT_PORT}/api/meta"
+        url = f"http://127.0.0.1:{port}/api/meta"
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             try:
@@ -78,7 +108,7 @@ def _check_server(target: Path) -> None:
                         return
             except (urllib.error.URLError, TimeoutError, ConnectionError):
                 time.sleep(0.5)
-        raise SystemExit("打包后的服务在 30 秒内没有响应 /api/meta")
+        raise SystemExit(f"打包后的服务在 30 秒内没有响应 /api/meta（端口 {port}）")
     finally:
         process.terminate()
         try:
@@ -110,7 +140,7 @@ def main(argv: list[str] | None = None) -> int:
         print("[2/4] 检查 dupfind-cli.exe")
         print(f"      {_check_cli(target)}")
         print("[3/4] 检查本地服务")
-        _check_server(target)
+        _check_server(target, target.parent / "data")
         print("      /api/meta 200")
     finally:
         if not args.keep:

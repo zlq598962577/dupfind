@@ -113,8 +113,17 @@
       data = null;
     }
     if (!response.ok) {
+      // 契约错误体是 {detail:{code,message,current}}，旧接口是 {detail:"..."}。
+      // 只认字符串会把「报告已过期，请重新扫描」显示成「请求失败（409）」。
       const detail = data && (data.detail || data.message);
-      const text = typeof detail === "string" ? detail : `请求失败（${response.status}）`;
+      let text;
+      if (typeof detail === "string") {
+        text = detail;
+      } else if (detail && typeof detail === "object" && detail.message) {
+        text = detail.message;
+      } else {
+        text = `请求失败（${response.status}）`;
+      }
       throw new Error(text);
     }
     return data;

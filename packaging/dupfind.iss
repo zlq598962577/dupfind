@@ -55,6 +55,8 @@ Name: "{autodesktop}\dupfind"; Filename: "{app}\{#AppExeName}"; Tasks: desktopic
 Filename: "{app}\{#AppExeName}"; Description: "启动 dupfind"; Flags: nowait postinstall skipifsilent
 
 [Registry]
+; 不能加 uninsdeletevalue：PATH 是一个共用的值，删掉整条会把用户原有的
+; 其他路径一起清空。卸载时用 [Code] 里的 RemoveFromPath 精确摘掉本目录。
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; \
     ValueData: "{olddata};{app}"; Tasks: addtopath; Check: NeedsAddPath(ExpandConstant('{app}'))
 
@@ -75,14 +77,43 @@ begin
   Result := Pos(';' + Uppercase(Param) + ';', ';' + Uppercase(OrigPath) + ';') = 0;
 end;
 
+procedure RemoveFromPath(Param: string);
+var
+  OrigPath, Target, Candidate: string;
+  Parts: TStringList;
+  I: Integer;
+begin
+  if not RegQueryStringValue(HKCU, 'Environment', 'Path', OrigPath) then
+    exit;
+  Target := Uppercase(Param);
+  Parts := TStringList.Create;
+  try
+    Parts.Delimiter := ';';
+    Parts.StrictDelimiter := True;
+    Parts.DelimitedText := OrigPath;
+    for I := Parts.Count - 1 downto 0 do
+    begin
+      Candidate := Trim(Parts[I]);
+      if (Candidate <> '') and (Uppercase(Candidate) = Target) then
+        Parts.Delete(I);
+    end;
+    RegWriteExpandStringValue(HKCU, 'Environment', 'Path', Parts.DelimitedText);
+  finally
+    Parts.Free;
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
+  if CurUninstallStep = usUninstall then
+    RemoveFromPath(ExpandConstant('{app}'));
+
   if CurUninstallStep = usPostUninstall then
   begin
     if MsgBox('是否同时删除扫描报告与隔离区记录？' + #13#10 +
               '位置：' + ExpandConstant('{localappdata}\dupfind') + #13#10 + #13#10 +
               '选择「否」会保留这些文件，方便以后还原。',
-              mbConfirmation, MB_YESNO) = IDYES then
+              mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
       DelTree(ExpandConstant('{localappdata}\dupfind'), True, True, True);
   end;
 end;

@@ -61,10 +61,57 @@ def test_launcher_reuses_running_instance(monkeypatch):
     from dupfind import launcher
 
     opened: list[str] = []
-    monkeypatch.setattr(launcher, "_already_running", lambda port: True)
+    monkeypatch.setattr(launcher, "_is_dupfind", lambda port: True)
     monkeypatch.setattr(launcher.webbrowser, "open", lambda url: opened.append(url))
     assert launcher.main() == 0
     assert opened and opened[0].startswith("http://127.0.0.1")
+
+
+def test_launcher_ignores_foreign_service_on_default_port(monkeypatch):
+    """8123 被别的程序占用时不能当成「dupfind 已在运行」。"""
+    import http.server
+    import threading
+
+    from dupfind import launcher
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b'{"hello":"not dupfind"}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 8123), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        assert launcher._is_dupfind(8123) is False
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_launcher_recognises_dupfind_meta(monkeypatch):
+    from dupfind import launcher
+
+    class _Response:
+        status = 200
+
+        def read(self, _limit):
+            return b'{"version": "0.1.0", "volumes": ["C:\\\\"]}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return False
+
+    monkeypatch.setattr(launcher.urllib.request, "urlopen", lambda request, timeout: _Response())
+    assert launcher._is_dupfind(8123) is True
 
 
 def test_quit_endpoint_requests_shutdown(tmp_path: Path):
