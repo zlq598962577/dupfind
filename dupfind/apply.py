@@ -256,7 +256,13 @@ def plan_group(
         if problem is not None:
             return [], [], problem
     elif protected:
-        keep = protected[0]
+        # 受保护簇强制保留，但它本身可能就在隔离区里（例如默认隔离区放在
+        # %LOCALAPPDATA%，又恰好被扫描到）。此时把活副本移进隔离区、keeper
+        # 又是隔离区里的那份，用户随后 empty 就把唯一数据删光。
+        usable = [cluster for cluster in protected if not _trash_cluster(cluster, trash, cache)]
+        if not usable:
+            return [], [], "组内受保护的副本都位于隔离区，无可安全处置的文件"
+        keep = usable[0]
     else:
         outside = [cluster for cluster in clusters if not _trash_cluster(cluster, trash, cache)]
         if not outside:

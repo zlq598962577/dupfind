@@ -626,3 +626,23 @@ def test_prepared_options_carry_user_protection_policy(tmp_path):
     )
     options = _prepared_options(prepared, policy)
     assert options.protection is policy
+
+
+def test_scan_root_inside_temp_only_drops_that_rule(tmp_path):
+    """扫描根在 Temp 下时只让 Temp 那条失效，用户另配的 scanSkip 仍生效。"""
+    from dupfind.config import Config
+    from dupfind.exclude import EXCLUSION_PROTECTED_SKIP, Excluder
+
+    temp_root = tmp_path / "Temp" / "proj"
+    temp_root.mkdir(parents=True)
+    big_cache = tmp_path / "BigCache"
+    big_cache.mkdir()
+    policy = ProtectionPolicy(
+        scan_skip=(str(tmp_path / "Temp"), str(big_cache)),
+        soft=(),
+        soft_exclude=(str(tmp_path / "Temp"),),
+    )
+    excluder = Excluder(Config(), str(temp_root), protection=policy)
+    assert excluder.dir_exclusion(str(temp_root), "proj") is None, "扫描根本身不该被跳过"
+    found = excluder.dir_exclusion(str(big_cache), "BigCache")
+    assert found is not None and found.code == EXCLUSION_PROTECTED_SKIP

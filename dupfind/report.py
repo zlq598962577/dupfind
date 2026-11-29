@@ -37,12 +37,17 @@ def _format_file_id(entry: FileEntry) -> str | None:
 def _exclusion_rows(exclusions: dict[str, ExclusionStat]) -> list[dict[str, Any]]:
     """排除分类 -> 报告行；按「影响最大」排序，前端可直接取前 3 类展示。
 
-    目录级跳过不枚举子树，``files`` 只是已知部分：带 ``filesKnown=false``，
-    前端显示「另有未知数量」，绝不把未知显示成 0。
+    同一个分类码可能既命中目录又命中文件（``glob`` 的规则可以同时匹配两者，
+    重解析点也可能是目录）。``filesKnown`` 因此按**实际计数**判断：只有
+    这一行里有目录、又没有任何文件级命中时，文件数才是未知的；绝不能按
+    分类码固定成「目录类永远未知」，那会把「glob 命中 7 个文件」显示成
+    「另有未知数量」。
     """
     rows: list[dict[str, Any]] = []
     for code, stat in exclusions.items():
         label, kind = EXCLUSION_LABELS.get(code, (code, "file"))
+        # 有文件级命中 ⇒ 文件数已知；只有「纯目录命中」时才是未知（没枚举子树）。
+        files_known = stat.files > 0 or (stat.dirs == 0 and kind == "file")
         rows.append(
             {
                 "code": code,
@@ -50,7 +55,7 @@ def _exclusion_rows(exclusions: dict[str, ExclusionStat]) -> list[dict[str, Any]
                 "kind": kind,
                 "dirs": stat.dirs,
                 "files": stat.files,
-                "filesKnown": kind == "file",
+                "filesKnown": files_known,
             }
         )
     rows.sort(key=lambda row: (-(row["dirs"] + row["files"]), row["code"]))
@@ -317,9 +322,12 @@ def _parse_exclusions(scan: dict[str, Any]) -> list[dict[str, Any]] | None:
             raise ReportError(f"scan.exclusions[{index}].code 非法")
         dirs = item.get("dirs", 0)
         files = item.get("files", 0)
-        if not _is_count(dirs) or not _is_count(files):
-            raise ReportError(f"scan.exclusions[{index}] 的 dirs/files 必须是整数")
+        if not _is_count(dirs) or dirs < 0 or not _is_count(files) or files < 0:
+            raise ReportError(f"scan.exclusions[{index}] 的 dirs/files 必须是非负整数")
         label, kind = EXCLUSION_LABELS.get(code, (code, "file"))
+        raw_known = item.get("filesKnown", files > 0 or (dirs == 0 and kind == "file"))
+        if not isinstance(raw_known, bool):
+            raise ReportError(f"scan.exclusions[{index}].filesKnown 必须是布尔值")
         rows.append(
             {
                 "code": code,
@@ -327,7 +335,7 @@ def _parse_exclusions(scan: dict[str, Any]) -> list[dict[str, Any]] | None:
                 "kind": item.get("kind") if item.get("kind") in ("dir", "file") else kind,
                 "dirs": dirs,
                 "files": files,
-                "filesKnown": bool(item.get("filesKnown", kind == "file")),
+                "filesKnown": raw_known,
             }
         )
     return rows

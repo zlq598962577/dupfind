@@ -184,19 +184,33 @@ def clusters_with_meta(
             )
         )
     # 忽略目录是**整簇**语义：簇内任一文件被忽略，整簇不参与处置（数据仍由
-    # 忽略目录里的链持有）。有这种簇时整组不可处置，与 build_plan 的
-    # effective_group 判定一致 —— 否则视图说「可清理」、预览却跳过。
-    if any(cluster.ignored for cluster in meta.clusters):
-        meta.block_reason = "组内文件位于忽略目录"
-        for candidate in meta.clusters:
-            candidate.keepable = False
-        return meta
+    # 忽略目录里的链持有）。整组是否因此不可处置，要看**剩余可处置簇**是否
+    # 仍有 ≥2 个 —— 与 build_plan 的 effective_group 完全一致，不能「有任一
+    # 忽略簇就整组放弃」（那会把还能清理的组误标成不可处置）。
     if len(clusters) < 2:
         meta.block_reason = "组内只有一份物理数据（硬链接），无可节省空间"
         return meta
+    usable = [cluster for cluster in meta.clusters if not cluster.ignored]
+    if len(usable) < 2:
+        meta.block_reason = (
+            "组内文件位于忽略目录"
+            if len(usable) < len(meta.clusters)
+            else "组内只有一份物理数据（硬链接），无可节省空间"
+        )
+        for candidate in meta.clusters:
+            candidate.keepable = False
+        return meta
 
+    # 与 build_plan 同一口径：先把忽略簇剔掉，再在剩余副本上算 keeper。
+    effective = ReportGroup(
+        id=group.id,
+        status=group.status,
+        size=group.size,
+        savings_bytes=group.savings_bytes,
+        files=[item for cluster in usable for item in cluster.files],
+    )
     keep, removals, problem = plan_group(
-        group, "shortest", trash=trash, policy=active, cache=cache
+        effective, "shortest", trash=trash, policy=active, cache=cache
     )
     if problem is not None:
         meta.block_reason = problem
@@ -204,7 +218,8 @@ def clusters_with_meta(
     meta.recommended_keep = choose_keep(keep, "shortest").path
     meta.keep_paths = [item.path for item in keep]
     meta.actionable = True
-    total = sum(cluster.occupancy for cluster in meta.clusters)
+    # 只算可处置簇：忽略目录里的簇不会被移走，把它算进「可释放」会高估。
+    total = sum(cluster.occupancy for cluster in usable)
     # 每个簇作为 keeper 时的可释放量。``can_keep`` 是「能不能被用户选作保留项」：
     # 隔离区副本与忽略目录里的簇不能选（选了就等于把活文件移进隔离区）；
     # 受保护簇必须保留，所以只有它自己可作 keeper。数字与可选性分开给，

@@ -290,3 +290,46 @@ def test_view_old_report_has_null_exclusions(tmp_path: Path) -> None:
     view = build_view(load_report(report))
     assert view["exclusions"] is None
     assert view["options"] is None
+
+
+def test_exclusion_files_known_when_code_hits_files(tmp_path: Path) -> None:
+    """同一分类码命中文件时，文件数就是已知的，不能固定按「目录类」标未知。
+
+    ``glob`` 规则既能匹配目录也能匹配文件；重解析点也可能是文件。
+    按分类码写死 ``filesKnown`` 会把「glob 命中 7 个文件」显示成「另有未知数量」。
+    """
+    from dupfind.models import ExclusionStat
+    from dupfind.report import _exclusion_rows
+
+    rows = _exclusion_rows(
+        {
+            "glob": ExclusionStat(dirs=0, files=7),
+            "reparse_point": ExclusionStat(dirs=2, files=0),
+            "dir_name": ExclusionStat(dirs=3, files=0),
+        }
+    )
+    by_code = {row["code"]: row for row in rows}
+    assert by_code["glob"]["filesKnown"] is True
+    assert by_code["reparse_point"]["filesKnown"] is False
+    assert by_code["dir_name"]["filesKnown"] is False
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"code": "glob", "dirs": 0, "files": 1, "filesKnown": "false"},
+        {"code": "glob", "dirs": -1, "files": 1},
+        {"code": "glob", "dirs": 0, "files": -1},
+    ],
+)
+def test_load_report_rejects_bad_exclusion_row(tmp_path: Path, row) -> None:
+    scan = {
+        "root": str(tmp_path),
+        "startedAt": "2026-11-29T10:00:00+08:00",
+        "partial": False,
+        "exclusions": [row],
+    }
+    report = tmp_path / "bad.json"
+    report.write_text(json.dumps({"version": 1, "scan": scan, "groups": []}), encoding="utf-8")
+    with pytest.raises(ReportError):
+        load_report(report)

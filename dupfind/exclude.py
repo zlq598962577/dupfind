@@ -130,13 +130,22 @@ class Excluder:
         # M6：Temp 等「默认不扫描」目录。它属于排除规则，所以 --no-exclude
         # 能把它一起关掉（用户明确要求强制扫描时不该再拦）。
         #
-        # 例外：扫描根本身就在跳过目录里时（用户明确选了 Temp 下某个文件夹），
-        # 该跳过规则对本扫描整体失效 —— 否则用户选了个目录、结果一个文件都没扫。
+        # 例外：只让**覆盖扫描根的那条**跳过规则失效（用户明确选了 Temp 下
+        # 某个文件夹）。不能把整份 scanSkip 关掉 —— 用户同时配了
+        # ``protect.scanSkip = ["D:\BigCache"]`` 时，D:\BigCache 仍应被跳过。
         self._protection = None
-        if enabled and protection is not None and not _is_under_root(
-            ntpath.abspath(root), protection.scan_skip
-        ):
-            self._protection = protection
+        if enabled and protection is not None:
+            root_path = ntpath.abspath(root)
+            if _is_under_root(root_path, protection.scan_skip):
+                remaining = tuple(
+                    item for item in protection.scan_skip if not _is_under_root(root_path, (item,))
+                )
+                if remaining:
+                    from dataclasses import replace
+
+                    self._protection = replace(protection, scan_skip=remaining)
+            else:
+                self._protection = protection
 
     def _matches_glob(self, path: str, name: str) -> str | None:
         normalized_path = _norm(path)

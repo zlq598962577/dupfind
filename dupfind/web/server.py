@@ -616,7 +616,19 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         ignore = _load_ignore()
         state = load_effective_state(document)
-        view = build_view(document, ignore=ignore, state=state, policy=_protection_policy())
+        # 视图要按与执行相同的隔离区判定「哪些副本已在隔离区」：默认隔离区
+        # 由报告盘符派生，与前端 trashForView() 同一规则。
+        try:
+            view_trash = default_trash_for(document.root)
+        except RestoreError:
+            view_trash = None
+        view = build_view(
+            document,
+            ignore=ignore,
+            state=state,
+            policy=_protection_policy(),
+            trash=view_trash,
+        )
         view["snapshot"] = _snapshot_payload(report_path, document)
         return view
 

@@ -88,6 +88,7 @@ def _group_payload(
     cache: CanonicalCache | None = None,
     ignore: IgnoreList | None = None,
     visible: list[ReportFile] | None = None,
+    trash: str | None = None,
 ) -> dict[str, Any]:
     """组卡片数据。
 
@@ -118,7 +119,7 @@ def _group_payload(
         for cluster in clusters
         if all(protection_by_path.get(item.path) is None for item in cluster)
     )
-    meta = clusters_with_meta(group, policy=policy, cache=cache, ignore=ignore)
+    meta = clusters_with_meta(group, policy=policy, cache=cache, ignore=ignore, trash=trash)
     file_payloads = [
         _file_payload(
             item.path,
@@ -208,6 +209,7 @@ def build_view(
     ignore: IgnoreList | None = None,
     state: EffectiveState | None = None,
     policy: ProtectionPolicy | None = None,
+    trash: str | None = None,
 ) -> dict[str, Any]:
     """生成 Web 视图：叠加类别、忽略清单与处置状态后的组与汇总。"""
     active = policy if policy is not None else default_policy()
@@ -278,6 +280,7 @@ def build_view(
             cache=cache,
             ignore=ignore,
             visible=files,
+            trash=trash,
         )
         effective["ignoredFiles"] = len(hidden)
         if effective["protectedFiles"]:
