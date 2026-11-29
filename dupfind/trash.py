@@ -10,7 +10,13 @@ from datetime import datetime
 
 from .jsonio import read_json, write_json_atomic
 from .units import iso_now
-from .win32 import close_handle, long_path, open_exclusive
+from .win32 import (
+    ERROR_LOCK_VIOLATION,
+    ERROR_SHARING_VIOLATION,
+    close_handle,
+    long_path,
+    open_exclusive,
+)
 
 _DRIVE_RE = re.compile(r"^[A-Za-z]:$")
 _TRASH_MANIFEST_RE = re.compile(
@@ -466,9 +472,36 @@ class TrashLock:
             os.makedirs(ntpath.dirname(self._path) or ".", exist_ok=True)
             self._handle = open_exclusive(self._path)
         except OSError as exc:
-            raise TrashBusy(
-                f"隔离区正被另一个处置任务使用，请等它结束后再试：{ntpath.dirname(self._path)}"
-            ) from exc
+            # 只有「另一个句柄持有这个锁」才是 busy。无权限、父目录不可建、
+            # 盘符无效等同样是 OSError，但它们不是「等一会就好」—— 若一并
+            # 报成 busy，用户会永远重试一个根本不可能成功的隔离区。
+            if getattr(exc, "winerror", None) in (ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION):
+                raise TrashBusy(
+                    f"隔离区正被另一个处置任务使用，请等它结束后再试：{ntpath.dirname(self._path)}"
+                ) from exc
+            raise
+
+    def probe_busy(self) -> bool:
+        """只读探测锁是否被占用，不建目录、不建锁文件。
+
+        用于 ``/api/apply`` 在真正取锁之前判断「稍后再试」。不能用
+        :meth:`acquire`：它会 ``makedirs`` 父目录并创建锁文件，即使这次请求
+        随后因并发双击失败，磁盘上也已多出目录和锁文件，违背「校验失败磁盘
+        零变化」。锁文件不存在 ⇒ 不可能有进程持有它 ⇒ 直接判定不忙。
+
+        锁文件存在但打不开、且不是「被占用」错误（无权限等），仍按不可用
+        抛出，交由调用方报 ``trash_invalid``。
+        """
+        if not os.path.exists(long_path(self._path)):
+            return False
+        try:
+            handle = open_exclusive(self._path)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) in (ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION):
+                return True
+            raise
+        close_handle(handle)
+        return False
 
     def release(self) -> None:
         if self._handle is not None:

@@ -496,12 +496,13 @@ def test_apply_endpoint_preserves_specific_error_codes(client, report_path, data
 
 
 def test_apply_endpoint_rejects_bad_keep_mode(client, report_path, tmp_path):
+    """keep 枚举非法是参数错误，不是「keeper 选错」（invalid_keeper 留给 M4）。"""
     response = client.post(
         "/api/apply/preview",
         json={"reportPath": str(report_path), "keep": "oldest", "trash": str(tmp_path / "trash")},
     )
     assert response.status_code == 422
-    assert response.json()["detail"]["code"] == "invalid_keeper"
+    assert response.json()["detail"]["code"] == "config_invalid"
 
 
 def test_restore_endpoint_brings_files_back(client, report_path, data, tmp_path):

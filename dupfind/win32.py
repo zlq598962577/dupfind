@@ -72,6 +72,8 @@ FILE_ATTRIBUTE_READONLY = 0x00000001
 FILE_ATTRIBUTE_NORMAL = 0x00000080
 OPEN_ALWAYS = 4
 ERROR_SHARING_VIOLATION = 32
+#: 独占打开时「文件被另一个句柄以不兼容方式持有」的另一表现形式
+ERROR_LOCK_VIOLATION = 33
 
 
 def long_path(path: str) -> str:
@@ -160,6 +162,11 @@ def open_exclusive(path: str) -> int:
     ``dwShareMode=0`` 意味着在这个句柄关闭前，任何其它进程（包括命令行）
     都无法打开它 —— 这正是跨进程互斥要的语义。``os.open`` 没有这个能力，
     它总是允许共享读写。
+
+    失败时 ``OSError`` 的 ``winerror`` 保留原始 Win32 码：调用方据此区分
+    「锁被占用」（``ERROR_SHARING_VIOLATION``/``ERROR_LOCK_VIOLATION``）与
+    「路径不可用」（无权限、父目录不存在、盘符无效）。不加区分会把
+    「隔离区不可写」误报成「正被另一个任务使用」，用户永远等不到它结束。
     """
     handle = _CreateFileW(
         long_path(path),
@@ -172,7 +179,7 @@ def open_exclusive(path: str) -> int:
     )
     if handle == INVALID_HANDLE_VALUE or handle is None:
         error = ctypes.get_last_error()
-        raise OSError(error, f"无法独占打开 {path}")
+        raise OSError(error, f"无法独占打开 {path}", None, error)
     return int(handle)
 
 

@@ -276,6 +276,9 @@ journal-only 时用去掉 `.journal` 的快照名）、`size`（快照 + journal
    `items[].keepPath` 必须属于该组 `keepPaths`（按 `normcase(abspath)` 比较）。
 3. 被跳过组（`skipped != null`）：`keepPaths` 与 `removals` 必须为空；
    `items[].keepPath` 仍保留用户原始选择，用于审计。
+   **本批 M2-4 只对可执行组签发条目**（`skipped` 恒为 `null`）：被跳过的组
+   在预览响应 `skippedByReason`/`skipped` 里给出，不随令牌留存（见 §13.1）。
+   契约允许 `skipped != null`，留给需要审计跳过原因的场景，但当前实现不产生。
 4. `keepPaths` 与 `removals` 在**整份令牌**内不得出现同一路径（按
    `normcase(abspath)`）。这只是字符串级去重：junction/8.3/硬链接别名是
    **物理身份**问题，必须由 `resolve_group_plan`/apply 在执行层用
@@ -654,9 +657,9 @@ sum(七项) == scan.coverage.sameSizeFiles
 | 阶段 | 行为 |
 |---|---|
 | `/api/apply/preview` | 一次读盘得到 `(snapshot, document)`；`build_plan` 后用 `build_plan_token` 冻结令牌，连同执行上下文（隔离区、最小可节省、内容复核、忽略清单快照、预览时已处置组）存进 `PreparedPlanStore`，返回 `planId` + `planToken`。可执行组为 0 时不签发令牌。 |
-| `/api/apply` | 只接受 `{planId, planToken, confirm}`。校验顺序：令牌存在 → `PlanToken.from_dict` → 与服务端保存的 `to_dict()` 全等 → 报告指纹 `same_as` → 24h 时效 → `partial` → `ProtectionVersion.same_as` → 忽略清单/处置状态未变 → `plan_from_token` → 规模确认 → 隔离区占用探测（`is_busy`，会短暂 probe 锁文件）→ 原子 `claim(planId)` → 起线程。前 12 步不触碰 `TrashLock`，最后一步由 `start_apply` 同步取锁。 |
+| `/api/apply` | 只接受 `{planId, planToken, confirm}`。校验顺序：令牌存在 → `PlanToken.from_dict` → 与服务端保存的 `to_dict()` 全等 → 报告指纹 `same_as` → 24h 时效 → `partial` → `ProtectionVersion.same_as` → 忽略清单/处置状态未变 → `plan_from_token` → 规模确认 → 隔离区占用探测（`is_busy`，只读 `probe_busy`：锁文件不存在即判定不忙，存在则尝试独占打开后立即释放，**不建目录、不建锁文件**）→ 原子 `claim(planId)` → 起线程。`claim` 之前的全部步骤都不改变磁盘，也不长期持有 `TrashLock`；真正取锁由 `start_apply` 同步完成。 |
 | `plan_from_token` | **重跑唯一 resolver** `plan_group`（受保护路径、隔离区副本、簇完整性），再要求令牌的 `keepPaths` 恰为一簇、`removals` 恰为其余全部簇、`keepPath` 等于策略重算结果。 |
-| 失败语义 | 令牌缺失/过期/被淘汰 → `preview_required`（用户唯一可做的是重新预览）；令牌被改、报告变化、策略变化、忽略清单/处置状态变化、执行层判定变化 → `plan_changed` / `report_changed`。并发双击时第二个请求在 `claim` 处失败，返回 `plan_changed`（计划已被占用），与串行重放（`get` 返回 None）的 `preview_required` 略有不同，前端对两者都提示「重新预览」。 |
+| 失败语义 | 令牌缺失/过期/被淘汰 → `preview_required`（用户唯一可做的是重新预览）；令牌被改、报告变化、策略变化、忽略清单/处置状态变化、执行层判定变化 → `plan_changed` / `report_changed`。并发双击时第二个请求在 `claim` 处失败，返回 `plan_changed`（计划已被占用），与串行重放（`get` 返回 None）的 `preview_required` 略有不同，前端对两者都提示「重新预览」。**规模超阈值但缺 `confirm`** 也用 `preview_required`：契约没有专门的「需二次确认」码，而该情形下用户必须回到预览弹窗输入 DELETE 再执行，动作与「重新预览」一致；`current` 里带 `confirmRequired: true` 供前端区分文案。 |
 | 一次性 | `claim(planId)` 在锁内取出并删除，双击只有一个请求能执行；缺 `confirm`、隔离区忙（`is_busy` 同时探测本进程任务与跨进程锁文件）等校验失败**不**消耗计划。 |
 | 业务上限 | `MAX_BATCH_GROUPS = 100`：预览时 `groupIds` 超过即 `batch_limit_exceeded`（契约的 1000 只是防滥用硬上限）；路径总数超过 `MAX_TOKEN_PATHS` 同样在签发前返回 `batch_limit_exceeded`，不能留给 `PlanToken.create` 变成 `plan_changed` 死循环。 |
 
@@ -680,6 +683,22 @@ M6 保护策略未落地前，`current_protection_version()` 用空 soft/scanSki
 > —— 令牌自洽但 keeper/簇与 resolver 重算结果不符时，用户能做的只有重新预览，
 > 与 `plan_changed` 的语义完全一致；`invalid_keeper` 预留给 M4 逐组改选 keeper
 > 的入口（届时「改选后不合法」是参数错误，与「计划过期」不同）。
+>
+> **keep 策略枚举非法**（如 `"oldest"`）报 `config_invalid`(422)，不是
+> `invalid_keeper`：后者在 §10 专指「用户选的 keeper 受保护/在隔离区/已变化」，
+> 用在这里会让 M4 无码可用，前端动作也会错（改策略 vs 改选保留项）。
+
+> **请求体/查询参数形状非法**（Pydantic 校验失败，如 `planToken` 传字符串、
+> `limit=0`）统一转成 `config_invalid`(422) 契约错误体，不再漏出 FastAPI 默认的
+> `{"detail":[{loc,msg,type}]}` 数组 —— 前端 `api()` 只认 `detail.message`。
+
+> **隔离区不可用 ≠ 占用**：`is_busy` 只把「锁文件被另一句柄独占」
+> （`ERROR_SHARING_VIOLATION`/`ERROR_LOCK_VIOLATION`）判为 `trash_busy`；无权限、
+> 盘符无效、父目录建不了等报 `trash_invalid`，否则用户会永远重试一个不可能成功的
+> 隔离区。`is_busy` 用只读 `probe_busy`，不建目录、不建锁文件。
+
+> **计划回存不续期**：`claim` 之后起线程失败（并发抢锁、线程创建失败）会把计划
+> 放回存储，但保留原 `expires_at` —— 回存不能把快过期的计划续成「再 30 分钟」。
 
 > 第 1 批只交付端点；前端在**第 2 批（信任 UI）**消费它们：`/api/tasks` 用于刷新后
 > 接管运行中的扫描/处置，`/api/reports` 用于「最近结果」列表。前端当前仍走

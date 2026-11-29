@@ -8,6 +8,7 @@ import threading
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -26,6 +27,7 @@ from ..ignore import IgnoreError, IgnoreList, default_ignore_path, update_ignore
 from ..report import ReportError, load_report
 from ..report_state import load_effective_state, set_manual_group_state
 from ..restore import CONFLICT_MODES, EmptyOptions, RestoreError, RestoreOptions
+from ..trash import TrashError
 from ..units import format_size, parse_size
 from .disposal import (
     CONFIRM_THRESHOLD_BYTES,
@@ -165,8 +167,11 @@ def _apply_options(payload: PreviewPayload) -> ApplyOptions:
     """把请求体转成 ApplyOptions，顺便校验参数。"""
     keep = payload.keep.lower()
     if keep not in KEEP_MODES:
+        # 这是参数枚举非法，不是「keeper 选错」。invalid_keeper 在契约 §10 的
+        # 语义是「用户选的 keeper 受保护/在隔离区/已变化」，且 §13.1 明确
+        # 留给 M4 逐组改选；用在这里会让 M4 无码可用，前端动作也会错。
         raise ContractError(
-            ErrorCode.INVALID_KEEPER,
+            ErrorCode.CONFIG_INVALID,
             f"保留策略必须是 {', '.join(KEEP_MODES)} 之一",
             current={"keep": payload.keep},
         )
@@ -189,7 +194,9 @@ def _resolve_trash(payload: PreviewPayload, document) -> str:
     try:
         return validate_trash_path(trash)
     except RestoreError as exc:
-        raise ContractError(ErrorCode.TRASH_INVALID, str(exc), current={"trash": trash}) from exc
+        # 这里是「路径参数非法」（相对路径/非本地盘符），不是「目录不是合法
+        # 隔离区」（marker/schema 不对）—— 后者才是 §10 的 trash_invalid。
+        raise ContractError(ErrorCode.CONFIG_INVALID, str(exc), current={"trash": trash}) from exc
 
 
 def _snapshot_payload(report_path: Path, document) -> dict[str, object]:
@@ -321,6 +328,11 @@ def _payload_matches(prepared: PreparedPlan, token: PlanToken) -> bool:
     return token.to_dict() == prepared.token.to_dict()
 
 
+def _ignore_key(path: str) -> str:
+    """忽略清单目录的比较键：Windows 路径大小写不敏感，比较前归一化。"""
+    return os.path.normcase(ntpath.normpath(str(path)))
+
+
 def _require_unchanged_scope(
     document, prepared: PreparedPlan, token: PlanToken, ignore_path: Path
 ) -> None:
@@ -335,7 +347,11 @@ def _require_unchanged_scope(
         current = IgnoreList.load(ignore_path)
     except IgnoreError as exc:
         raise ContractError(ErrorCode.CONFIG_INVALID, f"忽略清单无法读取：{exc}") from exc
-    if frozenset(current.directories) != frozenset(prepared.ignore_dirs):
+    # 按 normcase+normpath 比较：Windows 路径大小写不敏感，用户把 E:\Games
+    # 改写成 e:\games 不该被当成「清单变了」而强制重新预览。
+    if frozenset(_ignore_key(path) for path in current.directories) != frozenset(
+        _ignore_key(path) for path in prepared.ignore_dirs
+    ):
         raise ContractError(
             ErrorCode.PLAN_CHANGED,
             "忽略清单在预览后发生了变化，请重新预览",
@@ -384,6 +400,27 @@ def create_app(
     @app.exception_handler(ContractError)
     def _contract_error(_: Request, exc: ContractError) -> JSONResponse:
         return JSONResponse(status_code=exc.http_status, content=exc.body)
+
+    @app.exception_handler(RequestValidationError)
+    def _validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
+        """请求体/查询参数形状不对也走契约错误体（§10）。
+
+        FastAPI 默认返回 ``{"detail":[{loc,msg,type},...]}``，前端 ``api()``
+        取不到 ``detail.message``，只能显示「请求失败（422）」。这里挑第一条
+        错误转成 ``{code,message,current}``，其余字段放 ``current.errors``。
+        """
+        errors = exc.errors()
+        first = errors[0] if errors else {}
+        loc = ".".join(str(part) for part in first.get("loc", ()))
+        message = first.get("msg") or "请求参数不合法"
+        if loc:
+            message = f"{loc}: {message}"
+        error = ContractError(
+            ErrorCode.CONFIG_INVALID,
+            message,
+            current={"errors": [{"loc": list(item.get("loc", ())), "msg": item.get("msg")} for item in errors]},
+        )
+        return JSONResponse(status_code=error.http_status, content=error.body)
 
     def _load_ignore() -> IgnoreList:
         try:
@@ -646,12 +683,21 @@ def create_app(
             raise ContractError(
                 ErrorCode.PREVIEW_REQUIRED,
                 f"本次将移动 {plan.file_count} 个文件、释放 {format_size(plan.freed_bytes)}，需要确认后再执行",
+                # 与「令牌过期/缺失」共用 preview_required，靠这个标记让前端
+                # 区分「去预览」和「在预览弹窗里输入 DELETE」。
+                current={"confirmRequired": True},
             )
         options = _prepared_options(prepared)
         # 隔离区被占用时提前返回：这是「稍后再试」，不该让用户的预览作废。
         # 必须同时探测锁文件（is_busy），否则跨进程占用会在消耗计划之后才
         # 由 start_apply 报出来，用户被迫重新预览。
-        if disposal.is_busy(prepared.trash_dir):
+        try:
+            busy = disposal.is_busy(prepared.trash_dir)
+        except TrashError as exc:
+            # 隔离区不可用（无权限/盘符无效/父目录建不了）不是「稍后再试」：
+            # 报 trash_invalid 让用户换目录，而不是等一个永远不会结束的任务。
+            raise ContractError(ErrorCode.TRASH_INVALID, str(exc), current={"trash": prepared.trash_dir}) from exc
+        if busy:
             raise ContractError(
                 ErrorCode.TRASH_BUSY,
                 f"该隔离区已有任务在执行，请等它结束后再试：{prepared.trash_dir}",
@@ -666,13 +712,14 @@ def create_app(
         try:
             task = disposal.start_apply(document, options, None, plan=plan)
         except TrashBusy as exc:
-            # 跨进程抢锁失败（CLI 或第二个实例）同样是「稍后再试」：计划放回去
-            app.state.plans.put(prepared)
+            # 跨进程抢锁失败（CLI 或第二个实例）同样是「稍后再试」：计划放回去。
+            # 用 restore 而非 put：回存不能重置 TTL，否则快过期的计划凭空续命。
+            app.state.plans.restore(prepared)
             raise ContractError(ErrorCode.TRASH_BUSY, str(exc)) from exc
         except BaseException:
             # 起线程前的意外失败：计划已在 claim 时被消耗，必须放回去，
             # 否则用户被迫重新预览。
-            app.state.plans.put(prepared)
+            app.state.plans.restore(prepared)
             raise
         return task.snapshot()
 

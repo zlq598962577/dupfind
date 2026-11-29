@@ -176,6 +176,23 @@ class PreparedPlanStore:
             self._plans[plan.plan_id] = plan
         return plan
 
+    def restore(self, plan: PreparedPlan) -> bool:
+        """把被 ``claim`` 取走、但最终没能起线程的计划放回去，**不重置 TTL**。
+
+        不能复用 :meth:`put`：那会把 ``expires_at`` 重置成「从现在起再
+        TTL」，让一份快过期的计划凭空续命，违反「预览后 TTL 过期」；容量
+        已满时还会按新的 ``created_at`` 参与淘汰，把别人的计划挤掉。这里
+        原样放回；若它已过期或位置被新计划占用，直接丢弃并返回 False。
+        """
+        now = self._clock()
+        if plan.expired(now):
+            return False
+        with self._lock:
+            if len(self._plans) >= self._max:
+                return False
+            self._plans[plan.plan_id] = plan
+        return True
+
     def get(self, plan_id: str) -> PreparedPlan | None:
         now = self._clock()
         with self._lock:

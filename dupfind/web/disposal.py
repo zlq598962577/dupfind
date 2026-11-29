@@ -212,7 +212,11 @@ def build_preview(
         requiresConfirmation=(
             file_count > CONFIRM_THRESHOLD_FILES
             or freed > CONFIRM_THRESHOLD_BYTES
-            or plan.group_count > CONFIRM_THRESHOLD_GROUPS
+            # 与 plan.plan_requires_confirmation 同一口径（>=）：执行端把
+            # MAX_BATCH_GROUPS=100 当上限，恰好 100 组是最坏情况，正该确认。
+            # 两处用不同比较符，将来调大 CONFIRM_THRESHOLD_FILES 后会出现
+            # 「预览不弹确认、执行却要确认」的死路。
+            or plan.group_count >= CONFIRM_THRESHOLD_GROUPS
         ),
         skippedByReason=[
             {"reason": reason, "groups": count} for reason, count in reason_counts.most_common(12)
@@ -354,16 +358,20 @@ class DisposalTaskManager:
         同时看两处：本进程里仍有 running 任务，或锁文件被别的进程（CLI /
         第二个实例）独占。只用 ``running_for`` 会漏掉后者 —— 那样 /api/apply
         会在消耗掉计划之后才在 start_apply 里报 trash_busy，用户被迫重新预览。
+
+        隔离区本身不可用（无权限、盘符无效、父目录建不了）不是 busy，而是
+        ``TrashError``：调用方据此报 ``trash_invalid``，用户才知道要换目录，
+        而不是无限等待一个永远不会结束的「任务」。
+
+        用 ``probe_busy`` 而非 ``acquire``：后者会建父目录和锁文件，在并发
+        双击失败的请求里留下磁盘副作用。
         """
         if self.running_for(trash) is not None:
             return True
-        probe = TrashLock(trash)
         try:
-            probe.acquire()
-        except TrashBusy:
-            return True
-        probe.release()
-        return False
+            return TrashLock(trash).probe_busy()
+        except OSError as exc:
+            raise TrashError(f"隔离区不可用：{exc}") from exc
 
     def running_for(self, trash: str) -> DisposalTask | None:
         """同一隔离区上仍在跑的任务（本进程内）。"""

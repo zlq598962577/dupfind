@@ -771,3 +771,74 @@ def test_load_report_snapshot_rejects_invalid_report(tmp_path):
     broken.write_text("{not json", encoding="utf-8")
     with pytest.raises(ReportError):
         load_report_snapshot(broken)
+
+
+def test_unusable_trash_path_is_not_reported_as_busy():
+    """隔离区不可用（盘符无效/无权限）不能被当成「被另一个任务占用」。
+
+    否则用户看到「请等它结束后再试」，会一直重试一个根本没有任务的路径。
+    """
+    from dupfind.trash import TrashBusy, TrashLock
+
+    lock = TrashLock(r"Z:\dupfind-does-not-exist\trash")
+    with pytest.raises(OSError) as info:
+        lock.acquire()
+    assert not isinstance(info.value, TrashBusy), "路径不可用不能被当成「被占用」"
+
+
+def test_validation_error_uses_contract_body(client):
+    """Pydantic 校验失败也要是契约错误体，前端才拿得到 detail.message。"""
+    response = client.post("/api/apply", json={"planId": "x", "planToken": "not-a-dict"})
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert isinstance(detail, dict), "不能漏出 FastAPI 默认的数组 detail"
+    assert detail["code"] == "config_invalid"
+    assert detail["message"]
+
+
+def test_plan_restore_keeps_original_expiry():
+    """claim 后回存不能续期：快过期的计划不能因为回存又活 30 分钟。"""
+    from datetime import datetime
+
+    from dupfind.contracts import PlanGroup, PlanItem, PlanToken, ProtectionVersion, ReportFingerprint
+    from dupfind.web.gate import PreparedPlan, PreparedPlanStore
+
+    now = [1000.0]
+    store = PreparedPlanStore(ttl_seconds=10, max_entries=3, clock=lambda: now[0])
+    fingerprint = ReportFingerprint(path=r"D:\x\r.json", size=10, mtime_ns=1, scan_started_at=None, sha256=None)
+    protection = ProtectionVersion.create(
+        enabled=False, soft=(), scan_skip=(), exempt=(), builtin_version=1
+    )
+    token = PlanToken.create(
+        report=fingerprint,
+        protection=protection,
+        policy="shortest",
+        items=[PlanItem(group_id=1, keep_path=r"D:\x\a.pdf")],
+        groups=[
+            PlanGroup(
+                group_id=1,
+                keep_paths=(r"D:\x\a.pdf",),
+                removals=(r"D:\x\b.pdf",),
+                skipped=None,
+            )
+        ],
+        previewed_at=datetime.now().astimezone(),
+    )
+    prepared = PreparedPlan(
+        token=token,
+        report_path=r"D:\x\r.json",
+        trash_dir=r"D:\trash",
+        keep_mode="shortest",
+        min_savings=0,
+        verify_content=True,
+        group_ids=(1,),
+    )
+    store.put(prepared)
+    expires_at = prepared.expires_at
+    now[0] += 8
+    claimed = store.claim(prepared.plan_id)
+    assert claimed is not None
+    assert store.restore(claimed) is True
+    assert claimed.expires_at == expires_at, "回存不能重置 TTL"
+    now[0] += 3
+    assert store.get(prepared.plan_id) is None, "原 TTL 到期后应失效"
