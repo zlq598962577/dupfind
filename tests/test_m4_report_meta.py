@@ -226,3 +226,28 @@ def test_can_keep_excludes_ordinary_clusters_when_protected_present(tmp_path):
     assert meta["0x2"]["canKeep"] is False
     assert meta["0x2"]["movable"] is True, "可移走但不能选作保留项"
     assert view["groups"][0]["recommendedKeep"] == appdata
+
+
+def test_unstable_file_is_not_swallowed_by_clusters(tmp_path):
+    """不稳定文件不进物理簇，但前端按 clusters 渲染，必须仍能看到它。"""
+    from dupfind.web.report_view import build_view
+
+    stable_a = _file(str(tmp_path / "a.bin"), file_id="0x1")
+    stable_b = _file(str(tmp_path / "b.bin"), file_id="0x2")
+    unstable = ReportFile(
+        path=str(tmp_path / "c.bin"),
+        size_on_disk=SIZE,
+        normalized_name="c",
+        mtime=MTIME,
+        file_id="0x3",
+        shared=False,
+        unstable=True,
+    )
+    group = ReportGroup(id=1, status="confirmed", size=SIZE, savings_bytes=SIZE, files=[stable_a, stable_b, unstable])
+    gp = build_view(_document(tmp_path, [group]))["groups"][0]
+    rendered = [path for cluster in gp["clusters"] for path in (item["path"] for item in cluster)]
+    assert str(tmp_path / "c.bin") in rendered
+    meta = next(row for row in gp["clusterMeta"] if row["paths"] == [str(tmp_path / "c.bin")])
+    assert meta["unstable"] is True
+    assert meta["movable"] is False and meta["canKeep"] is False
+    assert gp["actionable"] is True, "不稳定文件不阻止组内其余可处置簇"

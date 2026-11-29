@@ -146,6 +146,30 @@ def _group_payload(
         }
         for cluster in meta.clusters
     ]
+    # 不稳定文件不参与聚簇（内容在校验期间变过，不能下结论），但前端按
+    # ``clusters`` 渲染时会把它们整行吞掉。这里单独补成单文件簇：可见、
+    # 不可移走、不可选作保留项。
+    covered = {item.path for cluster in meta.clusters for item in cluster.files}
+    for item in files:
+        if item.path in covered:
+            continue
+        payload = payload_by_path.get(item.path)
+        if payload is None:
+            continue
+        cluster_payload.append([payload])
+        cluster_meta.append(
+            {
+                "key": payload["path"],
+                "paths": [item.path],
+                "occupancy": item.size_on_disk if item.size_on_disk is not None else group.size,
+                "protected": None,
+                "inTrash": False,
+                "movable": False,
+                "canKeep": False,
+                "freedIfKept": None,
+                "unstable": True,
+            }
+        )
     return {
         "id": group.id,
         "status": group.status,
