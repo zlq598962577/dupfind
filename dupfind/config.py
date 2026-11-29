@@ -133,12 +133,24 @@ def _as_int(value: Any, key: str) -> int:
         raise ConfigError(f"配置项 {key} 必须是整数: {value!r}") from exc
 
 
+#: Windows 保留设备名：策略摘要层（contracts）会拒绝它们，配置层必须先拦，
+#: 否则「扫描跑完写报告时」才抛 ContractError，CLI 变成 traceback。
+_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{index}" for index in range(1, 10)}
+    | {f"LPT{index}" for index in range(1, 10)}
+)
+
+
 def _require_absolute_dir(value: str, key: str) -> str:
     """保护目录必须是本地绝对路径。
 
     相对路径会按进程 CWD 解析，同一份配置在不同启动目录下保护不同的东西，
     等于没有保护。盘符根也不接受：``protect.soft = ["D:\\\\"]`` 会让整盘
     都变成不可移动，用户多半是写错了。
+
+    这里的规则必须与 ``contracts.ProtectionVersion.create`` 一致（保留设备名、
+    冒号、尾随空格/点）：不一致会让错误推迟到扫描结束写报告时才炸。
     """
     text = str(value or "").strip()
     if not text:
@@ -153,7 +165,20 @@ def _require_absolute_dir(value: str, key: str) -> str:
         raise ConfigError(f"配置项 {key} 必须是本地盘符路径: {value}")
     if not rest.strip("\\"):
         raise ConfigError(f"配置项 {key} 不能是盘符根目录: {value}")
-    return ntpath.normpath(normalized)
+    # 先折叠 ``.``/``..`` 再逐段校验：``..`` 本身以点结尾，不折叠会被
+    # 「尾随点」规则误杀；折叠后仍有尾随点/冒号/保留名的段才是真非法。
+    folded = ntpath.normpath(normalized)
+    _, folded_rest = ntpath.splitdrive(folded)
+    for part in folded_rest.strip("\\").split("\\"):
+        if not part:
+            continue
+        if part != part.rstrip(" ."):
+            raise ConfigError(f"配置项 {key} 的路径段含尾随空格或点: {part!r}")
+        if ":" in part:
+            raise ConfigError(f"配置项 {key} 的路径段含冒号: {part!r}")
+        if part.split(".", 1)[0].upper() in _RESERVED_NAMES:
+            raise ConfigError(f"配置项 {key} 的路径段是 Windows 保留设备名: {part!r}")
+    return folded
 
 
 def load_config(explicit: Path | None = None) -> Config:

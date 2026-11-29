@@ -177,17 +177,30 @@ builtinVersion = 2
 
 @pytest.mark.parametrize(
     "entry",
-    ['soft = ["relative\\\\dir"]', 'soft = ["D:\\\\"]', 'soft = ["\\\\server\\\\share"]', 'soft = ["D:\\\\a/../b"]'],
+    [
+        'soft = ["relative\\\\dir"]',
+        'soft = ["D:\\\\"]',
+        'soft = ["\\\\server\\\\share"]',
+        # 策略摘要层会拒绝的写法，配置层必须先拦（否则扫描跑完才 traceback）
+        'soft = ["D:\\\\ok\\\\x."]',
+        'soft = ["D:\\\\ok\\\\CON"]',
+        'soft = ["D:\\\\ok\\\\a:b"]',
+    ],
 )
 def test_config_rejects_invalid_protection_paths(tmp_path, entry):
     path = _write_config(tmp_path, f"[protect]\n{entry}\n")
-    # '..' 会被 normpath 折叠而不是拒绝：只断言真正非法的几类
-    if ".." in entry:
-        config = load_config(path)
-        assert config.protect_soft == [r"D:\b"]
-        return
     with pytest.raises(ConfigError):
         load_config(path)
+
+
+def test_config_normalizes_parent_segments(tmp_path):
+    """``..`` 由 normpath 折叠成规约路径，与扫描期用的是同一份。
+
+    用单引号 TOML 字面量：双引号里 ``\\a`` 不是合法转义，测不到配置层逻辑。
+    """
+    path = _write_config(tmp_path, "[protect]\nsoft = ['D:\\\\a\\\\..\\\\b']\n")
+    config = load_config(path)
+    assert config.protect_soft == [r"D:\b"]
 
 
 def test_config_rejects_non_boolean_enabled(tmp_path):
