@@ -109,10 +109,32 @@ def _group_payload(
         if all(protection_by_path.get(item.path) is None for item in cluster)
     )
     meta = clusters_with_meta(group, policy=policy)
+    file_payloads = [
+        _file_payload(
+            item.path,
+            group.size,
+            item.size_on_disk,
+            item.mtime,
+            item.normalized_name,
+            item.shared,
+            item.unstable,
+            protection=protection_by_path.get(item.path),
+            movable=protection_by_path.get(item.path) is None,
+        )
+        for item in files
+    ]
+    payload_by_path = {item["path"]: item for item in file_payloads}
+    # ``clusters`` 的形状是「文件对象数组的数组」：前端组卡并排直接按簇渲染，
+    # 硬链接整簇合并显示。元信息放平行的 ``clusterMeta``，避免把渲染结构
+    # 塞进元数据、或让元数据改形状就破坏前端。
     cluster_payload = [
+        [payload_by_path[item.path] for item in cluster.files if item.path in payload_by_path]
+        for cluster in meta.clusters
+    ]
+    cluster_meta = [
         {
             "key": cluster.key,
-            "files": [item.path for item in cluster.files],
+            "paths": [item.path for item in cluster.files],
             "occupancy": cluster.occupancy,
             "protected": cluster.protected,
             "inTrash": cluster.in_trash,
@@ -132,6 +154,7 @@ def _group_payload(
         "movableClusters": movable_clusters,
         "protectedFiles": sum(1 for value in protection_by_path.values() if value is not None),
         "clusters": cluster_payload,
+        "clusterMeta": cluster_meta,
         # M4：逐组推荐保留 + 每个 keeper 的可释放量（与预览/执行同源）
         "recommendedKeep": meta.recommended_keep,
         "freedByKeeper": meta.freed_by_keeper,
@@ -141,20 +164,7 @@ def _group_payload(
         "removalCounts": removal_counts,
         "category": category,
         "topDir": top_dir(files[0].path, document.root),
-        "files": [
-            _file_payload(
-                item.path,
-                group.size,
-                item.size_on_disk,
-                item.mtime,
-                item.normalized_name,
-                item.shared,
-                item.unstable,
-                protection=protection_by_path.get(item.path),
-                movable=protection_by_path.get(item.path) is None,
-            )
-            for item in files
-        ],
+        "files": file_payloads,
     }
 
 

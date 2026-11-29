@@ -718,8 +718,9 @@ M6 保护策略未落地前，`current_protection_version()` 用空 soft/scanSki
 `protection`（`hard`/`soft`/`program_data`/null）与 `movable`。`summary` 新增
 `protectedGroups`/`protectedFiles`，顶层新增 `protection` 摘要。
 
-`clusters[]` 的每一项是
-`{key, files[], occupancy, protected, inTrash, movable, canKeep, freedIfKept}`。
+`clusters` 是**文件对象数组的数组**（前端组卡按簇并排渲染，硬链接整簇合并），
+每个文件对象与 `files[]` 同形。簇元信息在平行的 `clusterMeta[]`：
+`{key, paths[], occupancy, protected, inTrash, movable, canKeep, freedIfKept}`。
 `movable`（能不能被移走）与 `canKeep`（能不能被选作保留项）是两件事：
 受保护簇不可移走、但必须保留；组内存在受保护簇时，普通簇可移走却不能选作
 keeper（resolver 会整组拒绝）。`freedByKeeper` 只对 `canKeep` 的簇给出数字，

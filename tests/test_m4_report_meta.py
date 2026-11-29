@@ -141,6 +141,23 @@ def test_view_exposes_clusters_and_recommended_keep(tmp_path):
     }
 
 
+def test_view_clusters_shape_matches_frontend(tmp_path):
+    """``clusters`` 必须是「文件对象数组的数组」——前端组卡直接按簇渲染。"""
+    from dupfind.web.report_view import build_view
+
+    files = [_file(str(tmp_path / name), file_id=f"0x{index}") for index, name in enumerate(("a.bin", "b.bin"))]
+    view = build_view(_document(tmp_path, [_group(files)]))
+    group = view["groups"][0]
+    assert isinstance(group["clusters"], list)
+    assert len(group["clusters"]) == 2
+    for cluster in group["clusters"]:
+        assert isinstance(cluster, list) and cluster
+        assert {"path", "size", "sizeOnDisk", "mtime", "category"} <= set(cluster[0])
+    # 元信息平行放在 clusterMeta，带 canKeep / freedIfKept
+    assert {row["key"] for row in group["clusterMeta"]} == {"0x0", "0x1"}
+    assert all("canKeep" in row and "freedIfKept" in row for row in group["clusterMeta"])
+
+
 def test_view_summary_savings_matches_freed_by_keeper(tmp_path):
     """概览的 savingsBytes 与推荐 keeper 的 freedByKeeper 必须是同一个数。"""
     from dupfind.web.report_view import build_view
