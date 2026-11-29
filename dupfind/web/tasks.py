@@ -85,7 +85,11 @@ class ScanTask:
             code: {
                 "dirs": stat.dirs,
                 "files": stat.files,
-                "filesKnown": exclusion_kind(code) == "file",
+                # 与 report._exclusion_rows 同一口径：有文件级命中就是已知的，
+                # 只有「纯目录命中」才是未知。按分类码写死会让任务快照与
+                # 最终报告的 filesKnown 互相矛盾。
+                "filesKnown": stat.files > 0
+                or (stat.dirs == 0 and exclusion_kind(code) == "file"),
             }
             for code, stat in progress.exclusions.items()
         }

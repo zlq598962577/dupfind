@@ -333,3 +333,72 @@ def test_load_report_rejects_bad_exclusion_row(tmp_path: Path, row) -> None:
     report.write_text(json.dumps({"version": 1, "scan": scan, "groups": []}), encoding="utf-8")
     with pytest.raises(ReportError):
         load_report(report)
+
+
+def test_task_snapshot_files_known_matches_report(tmp_path: Path) -> None:
+    """扫描任务快照与最终报告的 filesKnown 必须同一口径。"""
+    from dupfind.models import ExclusionStat
+    from dupfind.web.tasks import ScanTask
+
+    task = ScanTask(id="t", root=str(tmp_path), report_path="x", min_size=0, no_hash=False, content_only=False, max_depth=None)
+    task.exclusions = {}
+    from dupfind.pipeline import ScanProgress
+
+    task.apply_progress(
+        ScanProgress(
+            phase="scanning",
+            files_scanned=0,
+            excluded_dirs=0,
+            excluded_files=0,
+            access_denied=0,
+            errors=0,
+            candidate_groups=0,
+            processed_groups=0,
+            confirmed_groups=0,
+            partial=False,
+            exclusions={
+                "glob": ExclusionStat(dirs=0, files=7),
+                "reparse_point": ExclusionStat(dirs=2, files=0),
+            },
+        )
+    )
+    assert task.exclusions["glob"]["filesKnown"] is True
+    assert task.exclusions["reparse_point"]["filesKnown"] is False
+
+
+def test_epoch_mtime_report_is_viewable(tmp_path: Path) -> None:
+    """mtime 落在 1970 附近的报告不能让结果页 500（Windows 无法表示）。"""
+    from dupfind.units import iso_from_mtime
+    from dupfind.web.report_view import build_view
+
+    assert iso_from_mtime(0.0) is None
+    write_file(tmp_path, "a.bin")
+    write_file(tmp_path, "a - 副本.bin")
+    payload = {
+        "version": 1,
+        "scan": {"root": str(tmp_path), "startedAt": "2026-11-29T10:00:00+08:00", "partial": False},
+        "groups": [
+            {
+                "id": 1,
+                "status": "confirmed",
+                "size": 2048,
+                "savingsBytes": 2048,
+                "files": [
+                    {
+                        "path": str(tmp_path / name),
+                        "normalizedName": "a",
+                        "mtime": "1970-01-01T00:00:00+00:00",
+                        "fileId": f"0x{i}",
+                        "shared": False,
+                        "unstable": False,
+                        "sizeOnDisk": 2048,
+                    }
+                    for i, name in enumerate(("a.bin", "a - 副本.bin"))
+                ],
+            }
+        ],
+    }
+    report = tmp_path / "epoch.json"
+    report.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    view = build_view(load_report(report))
+    assert view["groups"][0]["files"][0]["mtime"] is None

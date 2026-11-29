@@ -1002,7 +1002,6 @@ def _logical_batches(manifests: list[Path]) -> list[TrashBatch]:
 def inspect_trash(
     trash: str | Path,
     *,
-    keep_manifests: bool = True,
     max_files: int | None = None,
 ) -> TrashInspection:
     """统一枚举隔离区：payload、manifest、逻辑批次与物理文件聚合。
@@ -1010,8 +1009,9 @@ def inspect_trash(
     预览、清空、还原与指纹都从这里派生，保证口径一致。``truncated`` 为真时
     调用方**必须**拒绝签发还原令牌或执行清空。
 
-    ``keep_manifests`` 只影响指纹里的 ``keepManifests`` 标志（镜像
-    ``EmptyOptions.keep_manifests``），不改变枚举结果。
+    ``keep_manifests`` 不属于枚举结果：它只进指纹标志，必须由调用方在
+    ``trash_fingerprint(..., keep_manifests=...)`` 时显式传入，否则
+    「预览说保留 manifest、执行却删掉」这类两端口径不一致会逃过 same_as。
     """
     root = _validate_trash(str(trash))
     if not os.path.isdir(long_path(root)):
@@ -1237,7 +1237,7 @@ def run_empty(trash: str, options: EmptyOptions, stats: EmptyStats | None = None
 
     stats = stats if stats is not None else EmptyStats()
     # 预览与执行共用同一个枚举：预览数字小于实际删除，比没有预览更危险。
-    inspection = inspect_trash(root, keep_manifests=options.keep_manifests)
+    inspection = inspect_trash(root)
     if inspection.truncated:
         # 截断的枚举不能用来清空：未枚举到的文件同样会被删除，而用户看到的
         # 数字小于实际，等于给了虚假的「只有这么多」。

@@ -44,6 +44,7 @@ from .disposal import (
     build_restore_preview,
     build_restore_token,
     default_trash_for,
+    groups_missing_from_trash,
     restore_target_groups,
     scan_restore_scope,
     trash_center,
@@ -1099,6 +1100,19 @@ def create_app(
                     validate_restore_scope(captured_document, captured_trash, captured_groups)
                 except RestoreScopeError as exc:
                     raise ContractError(ErrorCode.RESTORE_CHANGED, str(exc)) from exc
+                # 选中的组必须都在这个隔离区里有记录。旧脚本可以传任意
+                # groupIds；不查的话 run_restore 只还原本区里找到的组，
+                # 其余组静默留在别的隔离区，任务却报「还原完成」。
+                missing = groups_missing_from_trash(
+                    captured_document, captured_trash, captured_groups
+                )
+                if missing:
+                    raise ContractError(
+                        ErrorCode.RESTORE_CHANGED,
+                        f"第 {'、'.join(str(item) for item in missing)} 组的还原记录不在所选隔离区；"
+                        "请分批还原或使用 CLI",
+                        current={"groupIds": missing, "trash": captured_trash},
+                    )
 
         try:
             task = disposal.start_restore(
@@ -1173,7 +1187,9 @@ def create_app(
             if expected is None:
                 return
             try:
-                current = trash_fingerprint(inspect_trash(target, keep_manifests=not payload.purgeManifests))
+                current = trash_fingerprint(
+                    inspect_trash(target), keep_manifests=not payload.purgeManifests
+                )
             except RestoreError as exc:
                 raise ContractError(ErrorCode.TRASH_INVALID, str(exc)) from exc
             if not expected.same_as(current):

@@ -457,3 +457,85 @@ def test_restore_preview_is_idempotent_by_token_digest(client, report_path, tmp_
     second = _restore_preview(client, report_path, trash).json()
     assert first["restoreId"] == second["restoreId"]
     assert len(client.app.state.restores) == 1
+
+
+def test_restore_refuses_groups_spread_across_trashes(client, report_path, data, tmp_path):
+    """不同组分别落在不同隔离区：不能签单个令牌（否则只还原一个区却报成功）。"""
+    from dupfind.web.disposal import build_restore_token
+    from dupfind.contracts import ContractError
+    from dupfind.report import load_report
+    from dupfind.web.report_snapshot import snapshot_report
+
+    trash = tmp_path / "trash"
+    _apply_all(client, report_path, trash)
+    body = _restore_preview(client, report_path, trash).json()
+
+    preview = dict(body)
+    preview["multiTrash"] = True
+    preview["involvedTrashes"] = [str(trash), str(tmp_path / "trash2")]
+
+    document = load_report(report_path)
+    snapshot = snapshot_report(report_path, scan_started_at=document.raw_scan.get("startedAt"))
+    with pytest.raises(ContractError) as caught:
+        build_restore_token(
+            document,
+            preview,
+            on_conflict="skip",
+            group_ids=body["groupIds"],
+            report_fingerprint=snapshot.fingerprint,
+        )
+    assert "多个隔离区" in caught.value.message
+
+
+def test_legacy_restore_rejects_group_missing_from_trash(client, report_path, data, tmp_path):
+    """旧脚本传 {trash, groupIds} 时，组必须真的在该隔离区里有记录。"""
+    from dupfind.web.disposal import groups_missing_from_trash
+    from dupfind.report import load_report
+
+    trash = tmp_path / "trash"
+    _apply_all(client, report_path, trash)
+    document = load_report(report_path)
+
+    assert groups_missing_from_trash(document, str(trash), [1, 2]) == []
+    empty = tmp_path / "empty_trash"
+    empty.mkdir()
+    assert groups_missing_from_trash(document, str(empty), [1, 2]) == [1, 2]
+
+
+def test_empty_purge_requires_matching_keep_manifests(client, report_path, tmp_path):
+    """清空指纹必须绑定 keepManifests：预览说保留就不能 purge，反之亦然。"""
+    trash = tmp_path / "trash"
+    _apply_all(client, report_path, trash)
+
+    kept = client.get("/api/empty/preview", params={"trash": str(trash)}).json()
+    assert kept["keepManifests"] is True
+    refused = client.post(
+        "/api/empty",
+        json={
+            "trash": str(trash),
+            "confirm": True,
+            "purgeManifests": True,
+            "fingerprint": kept["fingerprint"],
+        },
+    )
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["code"] == "trash_changed"
+    assert next(trash.glob("manifest-*.json")).is_file(), "预览说保留，manifest 不能被删"
+
+    purged = client.get(
+        "/api/empty/preview", params={"trash": str(trash), "keepManifests": False}
+    ).json()
+    assert purged["fingerprint"]["keepManifests"] is False
+    accepted = client.post(
+        "/api/empty",
+        json={
+            "trash": str(trash),
+            "confirm": True,
+            "purgeManifests": True,
+            "fingerprint": purged["fingerprint"],
+        },
+    )
+    assert accepted.status_code == 200, accepted.text
+    task = _wait(client, accepted.json()["id"])
+    assert task["state"] == "succeeded"
+    assert not list(trash.glob("manifest-*.json"))

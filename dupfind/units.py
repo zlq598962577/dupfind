@@ -58,8 +58,18 @@ def iso_now() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-def iso_from_mtime(ts: float) -> str:
-    return datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+def iso_from_mtime(ts: float) -> str | None:
+    """时间戳转本地 ISO；Windows 上 1970 附近的值无法表示，返回 None。
+
+    ``datetime.fromtimestamp(0)`` 在 Windows 会抛 ``OSError [Errno 22]``
+    （本地时区偏移 + 1970 早于 FILETIME 下限）。报告里的 mtime 是外部数据，
+    一份手工生成/时区错乱的报告不该让整个结果页 500；调用方已有 ``null``
+    的展示路径。
+    """
+    try:
+        return datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+    except (OSError, OverflowError, ValueError):
+        return None
 
 
 def parse_iso(value: str) -> float | None:
