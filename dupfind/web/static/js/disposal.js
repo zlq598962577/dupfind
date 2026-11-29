@@ -1,0 +1,847 @@
+/* 处置流程：清理清单抽屉、预览弹窗、计划令牌、409 重预览、进度、还原与清空确认。 */
+
+import {
+  $, el, button, toast, formatBytes, formatDuration,
+  openModal, closeModal, openDrawer, closeDrawer, previewRow, previewTable,
+} from "./dom.js";
+import { api, isStalePlan, PREVIEW_REQUIRED, GATE_CODES } from "./api.js";
+import {
+  DISPOSAL_PHASE_TEXT, DISPOSAL_TITLE_TEXT, KEEP_TEXT, MAX_BATCH_GROUPS,
+  POLL_INTERVAL, gateMessage, hasReport, state, trashForView,
+} from "./state.js";
+import { selectionStats, selectedGroups } from "./results.js";
+import { reloadReport } from "./reports.js";
+
+// 从处置进度框打开还原确认框时，取消后要把进度框（含「清空隔离区」）还回去
+let restoreReturnProgress = false;
+// 还原预览请求序号：连续点不同组的「还原此组」时，旧预览不能覆盖新确认框
+let restoreSeq = 0;
+
+export function syncSelectionBar() {
+  const stats = selectionStats();
+  const bar = $("actionBar");
+  bar.hidden = stats.groups === 0;
+  $("actionGroups").textContent = `已选 ${stats.groups} 组`;
+  $("actionDetail").textContent = `预计移动 ${stats.files} 个文件 · 释放 ${formatBytes(stats.bytes)}`;
+  // 栏隐藏时按钮点不到，但门禁切换后要确保它不会带着旧状态被重新显示
+  $("actionPreviewBtn").disabled = !state.capabilities || !state.capabilities.canPreview;
+}
+
+// ---------- 清理清单抽屉 ----------
+
+export function renderDrawer() {
+  const groups = selectedGroups();
+  const stats = selectionStats();
+  const summary = $("drawerSummary");
+  summary.replaceChildren();
+  const big = el("div", "drawer-big");
+  big.append(el("strong", null, `${stats.groups} 组 · 移走 ${stats.files} 个文件`));
+  big.append(el("span", "preview-big", `释放 ${formatBytes(stats.bytes)}`));
+  summary.append(big);
+  summary.append(el("p", "hint", "文件先移入隔离区（可还原）；清空隔离区后才真正释放空间。"));
+
+  const body = $("drawerBody");
+  body.replaceChildren();
+  if (groups.length === 0) {
+    body.append(el("p", "hint", "清单是空的。在结果页勾选要清理的组。"));
+  }
+  groups.forEach((group) => {
+    const row = el("div", "drawer-row");
+    const keepPath = (group.keepers || {})[state.keep] || null;
+    const main = el("div", "drawer-row-main");
+    main.append(el("span", "drawer-row-title", `${group.files.length} 个文件 · ${formatBytes(group.size)} · 可释放 ${formatBytes(group.savingsBytes)}`));
+    if (keepPath) main.append(el("code", "drawer-row-keep", `保留 ${keepPath}`));
+    row.append(main);
+    row.append(
+      button("移出", "ghost-btn small", () => {
+        state.selected.delete(group.id);
+        renderDrawer();
+        syncSelectionBar();
+        document.dispatchEvent(new CustomEvent("dupfind:selection-changed"));
+      })
+    );
+    body.append(row);
+  });
+
+  const foot = $("drawerFoot");
+  foot.replaceChildren();
+  foot.append(button("关闭", "ghost-btn", closeDrawer));
+  const go = el("button", "primary-btn danger", "移入隔离区（可还原）");
+  go.type = "button";
+  go.disabled =
+    groups.length === 0 ||
+    groups.length > MAX_BATCH_GROUPS ||
+    !hasReport() ||
+    !state.capabilities ||
+    !state.capabilities.canPreview;
+  go.addEventListener("click", () => {
+    closeDrawer();
+    previewDisposal();
+  });
+  foot.append(go);
+}
+
+// ---------- 预览 ----------
+
+export async function previewDisposal() {
+  if (!hasReport()) return;
+  const ids = Array.from(state.selected);
+  if (ids.length === 0) return;
+  if (ids.length > MAX_BATCH_GROUPS) {
+    toast(`一次最多 ${MAX_BATCH_GROUPS} 组，请分批处理`, true);
+    return;
+  }
+  if (!state.capabilities || !state.capabilities.canPreview) {
+    toast(gateMessage() || "当前结果不能预览处置", true);
+    return;
+  }
+  $("actionPreviewBtn").disabled = true;
+  try {
+    const preview = await api("/api/apply/preview", {
+      method: "POST",
+      body: {
+        reportPath: state.view.reportPath,
+        groupIds: ids,
+        keep: state.keep,
+        trash: trashForView(),
+        minSavings: $("minSavingsInput").value.trim() || "0",
+        verifyContent: $("verifyContentInput").checked,
+      },
+    });
+    // 计划只随这次预览的弹窗闭包传递：用户关掉弹窗去改筛选后，
+    // 旧计划绝不能被下一次点击复用。
+    const plan = preview.planId && preview.planToken
+      ? { planId: preview.planId, planToken: preview.planToken }
+      : null;
+    showPreview(preview, plan);
+  } catch (error) {
+    toast(`无法生成预览：${error.message}`, true);
+  } finally {
+    // 恢复成「门禁允许吗」而不是无条件可用
+    $("actionPreviewBtn").disabled = !state.capabilities || !state.capabilities.canPreview;
+  }
+}
+
+function showPreview(preview, plan) {
+  const nodes = [];
+  const summary = el("div", "preview-summary");
+  summary.append(el("strong", null, `${preview.groupCount} 组 · ${preview.fileCount} 个文件`));
+  summary.append(el("span", "preview-big", `释放 ${preview.freedText}`));
+  nodes.push(summary);
+
+  nodes.push(previewRow("保留策略", KEEP_TEXT[preview.keepMode] || preview.keepMode));
+  nodes.push(previewRow("隔离区", preview.trash));
+  nodes.push(previewRow("说明", "文件先移入隔离区，磁盘空间要清空隔离区后才释放"));
+  if (preview.estimatedSeconds > 0) {
+    nodes.push(previewRow("预计耗时", formatDuration(preview.estimatedSeconds * 1000)));
+  }
+
+  if (preview.missingFiles > 0) {
+    nodes.push(
+      el("p", "hint warn-text", `有 ${preview.missingFiles} 个待移动文件已不在磁盘上（可能被其他程序移动或删除），它们会被跳过，不影响其余文件。`)
+    );
+  }
+
+  if (preview.skippedByReason && preview.skippedByReason.length > 0) {
+    const block = el("div", "preview-block");
+    block.append(el("h3", null, "未纳入处置的组"));
+    const table = el("div", "preview-table");
+    preview.skippedByReason.forEach((item) => {
+      const line = el("div", "preview-line");
+      line.append(el("span", "preview-key", item.reason));
+      line.append(el("span", "preview-num", `${item.groups} 组`));
+      table.append(line);
+    });
+    block.append(table);
+    nodes.push(block);
+  }
+
+  nodes.push(previewTable("按目录", preview.byDirectory, "directory"));
+  nodes.push(previewTable("按扩展名", preview.byExtension, "extension"));
+
+  if (preview.skipped && preview.skipped.length > 0) {
+    const block = el("div", "preview-block");
+    block.append(el("h3", null, `未纳入处置的组（${preview.skipped.length}）`));
+    const table = el("div", "preview-table");
+    preview.skipped.slice(0, 12).forEach((item) => {
+      const line = el("div", "preview-line");
+      line.append(el("span", "preview-key", `#${item.groupId}`));
+      line.append(el("span", "preview-num", item.reason));
+      table.append(line);
+    });
+    if (preview.skipped.length > 12) table.append(el("p", "hint", `…… 另有 ${preview.skipped.length - 12} 组`));
+    block.append(table);
+    nodes.push(block);
+  }
+
+  const foot = [button("取消", "ghost-btn", closeModal)];
+
+  if (preview.fileCount === 0) {
+    nodes.push(el("p", "hint", "没有可处置的文件。"));
+    openModal("预览", nodes, foot);
+    return;
+  }
+
+  if (preview.requiresConfirmation) {
+    // 只有「规模超过阈值」才要求输入 DELETE；缺 confirm 时后端返回
+    // preview_required + current.confirmRequired=true，前端据此回到这里。
+    const confirmRow = el("label", "confirm-row");
+    confirmRow.append(el("span", null, "本次规模较大，请输入 DELETE 确认："));
+    const input = document.createElement("input");
+    input.id = "confirmInput";
+    input.autocomplete = "off";
+    input.placeholder = "DELETE";
+    confirmRow.append(input);
+    nodes.push(confirmRow);
+    const go = el("button", "primary-btn danger", "移入隔离区");
+    go.type = "button";
+    go.disabled = true;
+    input.addEventListener("input", () => {
+      go.disabled = input.value.trim() !== "DELETE";
+    });
+    go.addEventListener("click", () => startDisposal(plan, true));
+    foot.push(go);
+    openModal("确认处置", nodes, foot);
+    input.focus();
+    return;
+  }
+
+  const go = el("button", "primary-btn danger", "移入隔离区");
+  go.type = "button";
+  go.addEventListener("click", () => startDisposal(plan, false));
+  foot.push(go);
+  openModal("确认处置", nodes, foot);
+}
+
+async function startDisposal(plan, confirm) {
+  if (!plan) {
+    // 没有可执行计划：绝不能退回「按当前参数重算」
+    closeModal();
+    toast("没有可执行的计划，请重新预览", true);
+    return;
+  }
+  closeModal();
+  showProgressModal("apply");
+  // 请求返回前就占住 id：否则 tasks.js 的轮询会看到「running 但 id 为 null」
+  // 而接管，与本函数的 pollDisposal 形成两条链
+  state.disposalTaskId = "starting";
+  try {
+    const task = await api("/api/apply", {
+      method: "POST",
+      body: { planId: plan.planId, planToken: plan.planToken, confirm },
+    });
+    state.disposalTaskId = task.id;
+    renderDisposalProgress(task);
+    pollDisposal(task.id);
+  } catch (error) {
+    state.disposalTaskId = null;
+    $("progressModal").hidden = true;
+    await handleDisposalError(error, { kind: "apply" });
+  }
+}
+
+/** 统一 409 / 门禁流程：能重预览就重预览，不能就说明原因。 */
+async function handleDisposalError(error, context) {
+  const ctx = context || {};
+  if (error.code === PREVIEW_REQUIRED) {
+    if (error.current && error.current.confirmRequired) {
+      toast("本次规模较大，请回到预览弹窗输入 DELETE 再执行", true);
+    } else {
+      toast(`${error.message}（已为你重新打开预览）`, true);
+      if (ctx.kind === "apply") previewDisposal();
+    }
+    return;
+  }
+  if (error.code === "trash_busy") {
+    // 隔离区被占用是「稍后再试」，预览并没有作废：重新预览只会再撞一次，
+    // 还白白消耗计划。保留当前计划，等用户稍后自己点。
+    toast(`${error.message}（计划仍然有效，稍后再试即可）`, true);
+    return;
+  }
+  if (error.code && GATE_CODES.has(error.code)) {
+    // 报告本身不可清理（过期/不完整/已变化）：刷新视图，让常驻横幅与
+    // 按钮禁用生效，而不是只弹一次 toast 后页面继续显示「可清理」。
+    toast(error.message, true);
+    await reloadReport();
+    return;
+  }
+  if (isStalePlan(error)) {
+    // 计划/报告/隔离区变了：刷新视图，让用户在新状态上重新预览
+    toast(`${error.message}（已刷新结果）`, true);
+    await reloadReport();
+    if (ctx.kind === "apply" && state.selected.size > 0) previewDisposal();
+    return;
+  }
+  toast(error.message, true);
+}
+
+// ---------- 进度 ----------
+
+function showProgressModal(kind) {
+  if (state.disposalTimer) {
+    clearTimeout(state.disposalTimer);
+    state.disposalTimer = null;
+  }
+  state.disposalTaskId = null;
+  $("progressTitle").textContent = DISPOSAL_TITLE_TEXT[kind] || "处置中";
+  $("disposalPhase").textContent = "准备中";
+  $("disposalDetail").textContent = kind === "apply" ? "0 / 0 组" : "";
+  $("disposalBar").firstElementChild.style.width = "0%";
+  $("disposalStats").replaceChildren();
+  $("progressFoot").replaceChildren();
+  if (kind === "apply") {
+    const stop = el("button", "secondary-btn", "停止");
+    stop.type = "button";
+    stop.id = "stopDisposalBtn";
+    stop.addEventListener("click", cancelDisposal);
+    $("progressFoot").append(stop);
+  }
+  $("progressModal").hidden = false;
+}
+
+export function renderDisposalProgress(task) {
+  $("disposalPhase").textContent = DISPOSAL_PHASE_TEXT[task.phase] || task.phase || "处理中";
+  const isApply = task.kind === "apply";
+  const total = task.totalGroups || 0;
+  const done = task.processedGroups || 0;
+  $("disposalDetail").textContent = isApply ? `${done} / ${total} 组` : "";
+  const percent = !isApply || total === 0
+    ? (task.state === "running" ? 0 : 100)
+    : Math.min(100, Math.round((done / total) * 100));
+  $("disposalBar").firstElementChild.style.width = `${percent}%`;
+
+  const stats = $("disposalStats");
+  stats.replaceChildren();
+  if (!isApply) {
+    if (task.kind === "restore") {
+      if (task.state === "running") {
+        stats.append(el("span", "hint", "正在按 manifest 还原文件…"));
+        return;
+      }
+      const moved = Math.max(0, (task.restoredFiles || 0) - (task.alreadyRestored || 0));
+      statRow(stats, [
+        ["已还原", `${moved} 个`],
+        ["已在原处", String(task.alreadyRestored || 0)],
+        ["总大小", task.restoredText || "0 B"],
+        ["缺失", String(task.missingFiles || 0)],
+        ["失败", String(task.failedFiles || 0)],
+      ]);
+      if (task.stateSynced === false) {
+        stats.append(el("p", "hint warn-text", "处置状态未能同步：页面可能仍把这些组显示为已处置。"));
+      }
+    } else if (task.kind === "empty") {
+      if (task.state === "running") {
+        stats.append(el("span", "hint", "正在删除隔离区文件…"));
+        return;
+      }
+      statRow(stats, [
+        ["已删除", `${task.emptiedFiles || 0} 个`],
+        ["实际释放", task.emptiedText || "0 B"],
+        ["失败", String(task.failedFiles || 0)],
+      ]);
+      if (task.sharedFiles) {
+        stats.append(
+          el("p", "hint warn-text", `另有 ${task.sharedFiles} 个文件的硬链接仍在隔离区外，${formatBytes(task.sharedBytes || 0)} 未真正释放。`)
+        );
+      }
+    }
+    return;
+  }
+  statRow(stats, [
+    ["已移动", `${task.movedFiles} 个`],
+    ["释放", task.movedText || "0 B"],
+    ["跳过", String(task.skippedFiles || 0)],
+    ["失败", String(task.failedFiles || 0)],
+  ]);
+  if (task.state === "running" && done > 0 && total > done && task.durationMs > 0) {
+    const remaining = Math.round((task.durationMs / done) * (total - done));
+    stats.append(el("span", "hint", `预计剩余 ${formatDuration(remaining)}`));
+  }
+}
+
+function statRow(container, pairs) {
+  pairs.forEach(([label, value]) => {
+    const node = el("span");
+    node.append(document.createTextNode(`${label} `));
+    node.append(el("b", null, value));
+    container.append(node);
+  });
+}
+
+async function cancelDisposal() {
+  const taskId = state.disposalTaskId;
+  const node = $("stopDisposalBtn");
+  if (!taskId) return;
+  if (node) {
+    node.disabled = true;
+    node.textContent = "停止中…";
+  }
+  try {
+    const result = await api(`/api/disposal/${encodeURIComponent(taskId)}/cancel`, { method: "POST" });
+    if (result.cancelled) {
+      $("disposalPhase").textContent = "正在停止…（当前组完成后生效）";
+    } else {
+      toast("任务已经结束，无需停止");
+    }
+  } catch (error) {
+    if (node) {
+      node.disabled = false;
+      node.textContent = "停止";
+    }
+    toast(`停止失败：${error.message}`, true);
+  }
+}
+
+/**
+ * 接管一个已经在后台运行的任务（页面刷新后）。
+ *
+ * 不能只清空进度框的按钮：apply 任务要保留「停止」，否则用户看着进度
+ * 却无法叫停；restore/empty 不需要停止按钮。进度框的骨架与标题都由
+ * showProgressModal 按 kind 建好，这里只补任务 id 与首次渲染。
+ */
+export function adoptDisposalTask(task) {
+  if (!task || task.state !== "running" || state.disposalTaskId) return;
+  showProgressModal(task.kind);
+  state.disposalTaskId = task.id;
+  renderDisposalProgress(task);
+  pollDisposal(task.id);
+}
+
+export function pollDisposal(taskId, attempt) {
+  const tries = attempt || 0;
+  // 与 pollScan 同理：先清旧定时器，避免两条轮询链互相覆盖
+  if (state.disposalTimer) {
+    clearTimeout(state.disposalTimer);
+    state.disposalTimer = null;
+  }
+  state.disposalTimer = setTimeout(async () => {
+    if (state.disposalTaskId !== taskId) return;
+    try {
+      const task = await api(`/api/disposal/${encodeURIComponent(taskId)}`);
+      if (state.disposalTaskId !== taskId) return;
+      renderDisposalProgress(task);
+      if (task.state === "running") {
+        pollDisposal(taskId, 0);
+        return;
+      }
+      await finishDisposal(task);
+    } catch (error) {
+      // 服务端任务很可能还在跑：不能立刻关进度框、丢掉任务 id
+      if (tries >= 10) {
+        $("disposalPhase").textContent = "进度未知";
+        $("disposalStats").append(
+          el("p", "hint error-text", `无法获取任务进度（${error.message}）。任务可能仍在后台执行，请稍后刷新页面查看。`)
+        );
+        $("progressFoot").replaceChildren(button("关闭", "secondary-btn", () => { $("progressModal").hidden = true; }));
+        state.disposalTaskId = null;
+        return;
+      }
+      toast("处置进度查询失败，正在重试…", true);
+      pollDisposal(taskId, tries + 1);
+    }
+  }, POLL_INTERVAL);
+}
+
+async function finishDisposal(task) {
+  state.disposalTaskId = null;
+  state.lastDisposal = task;
+  const foot = $("progressFoot");
+  foot.replaceChildren();
+  const movedAnything = task.movedFiles > 0;
+  if (task.state === "failed") {
+    $("disposalPhase").textContent = "失败";
+    $("disposalStats").append(el("p", "hint error-text", task.error || task.message || "未知错误"));
+  } else {
+    $("disposalPhase").textContent = task.state === "cancelled" ? "已停止" : task.message || "完成";
+    $("disposalBar").firstElementChild.style.width = "100%";
+  }
+
+  if (task.kind === "apply" && !task.stateWritten) {
+    $("disposalStats").append(
+      el("p", "hint error-text", "处置状态未能写入磁盘：下次加载结果时这些组可能仍显示为待处理，可在卡片上手动标记「已忽略」修正。")
+    );
+  }
+
+  foot.append(button("关闭", "secondary-btn", () => { $("progressModal").hidden = true; }));
+
+  if (movedAnything) {
+    const restoreIds = (task.handledGroupIds || []).concat(task.partialGroupIds || []);
+    foot.append(
+      button("还原本次处置", "secondary-btn", () => confirmRestore(restoreIds.length ? restoreIds : null))
+    );
+    foot.append(button("清空隔离区", "primary-btn danger", () => confirmEmpty(task.trash)));
+  }
+
+  if (task.kind === "apply") {
+    if (movedAnything) toast(`已移动 ${task.movedFiles} 个文件到隔离区（清空后才释放空间）`);
+    state.selected.clear();
+    if (state.view) {
+      await reloadReport({ keepFilters: true });
+      if (task.remainingGroupIds && task.remainingGroupIds.length > 0) {
+        toast(`${task.remainingGroupIds.length} 组仍未处理，可继续勾选处置`);
+      }
+    }
+    document.dispatchEvent(new CustomEvent("dupfind:trash-changed"));
+    return;
+  }
+
+  if (task.kind === "restore") {
+    if (state.view) await reloadReport({ keepFilters: true });
+    document.dispatchEvent(new CustomEvent("dupfind:trash-changed"));
+    if (task.state === "failed") return;
+    const moved = Math.max(0, (task.restoredFiles || 0) - (task.alreadyRestored || 0));
+    const parts = [`已还原 ${moved} 个文件`];
+    if (task.alreadyRestored) parts.push(`其中 ${task.alreadyRestored} 个已在原处`);
+    parts.push(task.restoredText || "0 B");
+    if (task.missingFiles) parts.push(`${task.missingFiles} 个缺失`);
+    toast(parts.join(" · "));
+    return;
+  }
+
+  // empty：完成后刷新隔离区视图与当前结果（状态可能已回填）
+  document.dispatchEvent(new CustomEvent("dupfind:trash-changed"));
+  if (task.state === "failed") return;
+  toast(task.message || "隔离区已清空");
+  state.selected.clear();
+  if (state.view) await reloadReport({ keepFilters: true });
+}
+
+// ---------- 还原 ----------
+
+export async function confirmRestore(groupIds, trashOverride) {
+  if (!hasReport()) return;
+  const seq = ++restoreSeq;
+  const reportPath = state.view.reportPath;
+  const params = new URLSearchParams({ reportPath });
+  const trash = trashOverride || trashForView();
+  if (trash) params.set("trash", trash);
+  (groupIds || []).forEach((id) => params.append("groupIds", String(id)));
+  let preview;
+  try {
+    preview = await api(`/api/restore/preview?${params.toString()}`);
+  } catch (error) {
+    if (seq !== restoreSeq) return;
+    toast(`无法预览还原：${error.message}`, true);
+    return;
+  }
+  if (seq !== restoreSeq) return;
+
+  const unsafe = new Set(preview.unsafeGroupIds || []);
+  const requested = groupIds || null;
+  const previewGroups = Array.isArray(preview.groupIds) ? preview.groupIds : [];
+  // 执行只发「预览里真正统计过、且不是 unsafe」的组；报告级也不能留空，
+  // 否则服务端会用另一个隔离区重新推导
+  const baseIds = requested || previewGroups;
+  const effectiveIds = baseIds.filter((id) => !unsafe.has(id));
+  const allRequestedUnsafe = baseIds.length > 0 && effectiveIds.length === 0;
+  const totalAlready = preview.totalAlready || 0;
+  const totalRejected = preview.totalRejected || 0;
+  // 可还原的隔离区：可直接还原的文件、已在原处的文件，以及（选「保留两者」
+  // 时）原位置有同名文件的冲突文件。只看 files/alreadyRestored 会让
+  // 「只有冲突文件」的批次被当成「没有可还原的文件」。
+  const usable = (preview.trashes || []).filter(
+    (item) => item.exists && (item.files > 0 || item.alreadyRestored > 0 || item.conflicts > 0)
+  );
+  const detailBuckets = (preview.trashes || []).filter(
+    (item) =>
+      item.exists &&
+      (item.files > 0 || item.alreadyRestored > 0 || item.missing > 0 ||
+        item.conflicts > 0 || item.rejected > 0 || item.skippedPending > 0 || item.unreadable > 0)
+  );
+
+  const nodes = [];
+  const scopeText = requested && requested.length ? `选中的 ${requested.length} 组` : "本结果全部已处置组";
+  nodes.push(previewRow("范围", scopeText));
+  nodes.push(previewRow("将还原", preview.totalFiles > 0 ? `${preview.totalFiles} 个文件 · ${preview.totalText}` : "0 个文件"));
+  if (totalAlready > 0) {
+    nodes.push(previewRow("已在原处", `${totalAlready} 个（会写回记录并把组恢复为待处理）`));
+  }
+
+  detailBuckets.forEach((item) => {
+    nodes.push(previewRow("隔离区", item.path));
+    const details = [];
+    if (item.alreadyRestored) details.push(`${item.alreadyRestored} 个已在原处`);
+    if (item.missing) details.push(`${item.missing} 个缺失`);
+    if (item.conflicts) details.push(`${item.conflicts} 个原位置已有文件`);
+    if (item.skippedPending) details.push(`${item.skippedPending} 个未实际移动`);
+    if (item.rejected) details.push(`${item.rejected} 个记录不合法（会被拒绝）`);
+    if (item.unreadable) details.push(`${item.unreadable} 份记录无法读取`);
+    if (details.length) nodes.push(el("p", "hint", `另有：${details.join(" · ")}。`));
+  });
+
+  if (preview.unscopedManifests) {
+    nodes.push(
+      el("p", "hint warn-text", `隔离区里还有 ${preview.unscopedManifests} 份记录无法归属到本结果（旧版本、相对路径或仅 journal），Web 不会动它们；可用 dupfind restore <隔离区> --report <本结果> 或整区还原。`)
+    );
+  }
+  if (preview.totalOtherReportManifests) {
+    nodes.push(el("p", "hint", `隔离区里有 ${preview.totalOtherReportManifests} 份其他结果的批次，不受本次还原影响。`));
+  }
+  if (totalRejected) {
+    nodes.push(el("p", "hint warn-text", `有 ${totalRejected} 个动作记录不合法（路径越界/镜像不符），已被排除。`));
+  }
+  if (preview.staleGroupIds && preview.staleGroupIds.length) {
+    nodes.push(el("p", "hint warn-text", `状态里有 ${preview.staleGroupIds.length} 个组号不在当前结果中（结果可能已重新扫描），已忽略。`));
+  }
+  if (unsafe.size > 0) {
+    let detail;
+    if (!requested) detail = `第 ${[...unsafe].join("、")} 组已从本次还原中排除。`;
+    else if (allRequestedUnsafe) detail = "选中的组全部被排除，没有可还原的组。";
+    else detail = `已从本次还原中排除 ${[...unsafe].join("、")} 组。`;
+    nodes.push(el("p", "hint error-text", `隔离区记录与当前结果不一致（结果可能已重新扫描）：${detail}`));
+  }
+  if (preview.crossTrashGroupIds && preview.crossTrashGroupIds.length) {
+    nodes.push(
+      el("p", "hint error-text", `第 ${preview.crossTrashGroupIds.join("、")} 组分布在多个隔离区；Web 暂不支持跨隔离区合并还原，请用 CLI 分别还原。`)
+    );
+  }
+  if (preview.truncated) {
+    nodes.push(el("p", "hint error-text", "隔离区记录数量或体积超出 Web 预览上限，无法安全统计；请用 CLI 整区还原。"));
+  }
+  if (preview.totalUnreadable) {
+    nodes.push(el("p", "hint warn-text", `另有 ${preview.totalUnreadable} 份隔离区记录无法读取，未计入统计。`));
+  }
+  if (preview.missingGroupIds && preview.missingGroupIds.length) {
+    nodes.push(el("p", "hint", `第 ${preview.missingGroupIds.join("、")} 组在隔离区里没有找到相关记录。`));
+  }
+
+  // 还原冲突：默认跳过，可选「保留两者（自动改名）」；不提供覆盖。
+  // 预览的 totalFiles 只统计「可直接还原」的文件，冲突文件单独计在
+  // conflicts 里 —— 选「保留两者」后它们也会被还原，按钮的可用性必须
+  // 跟着选项重算，否则用户选了保留两者却按不动「还原」。
+  let onConflict = "skip";
+  const totalConflicts = (preview.trashes || []).reduce((sum, item) => sum + (item.conflicts || 0), 0);
+  const conflictRow = el("div", "choice-row conflict-choice");
+  const conflictChoices = [
+    ["skip", "跳过", "原位置已有文件时保留它，不还原这一份"],
+    ["rename", "保留两者", "自动改名后还原，两份都留下"],
+  ];
+  const restoreButton = el("button", "primary-btn", "还原");
+  restoreButton.type = "button";
+  restoreButton.disabled = true;
+  const bucketUsableWith = (item) =>
+    item.exists && (item.files > 0 || item.alreadyRestored > 0 || (onConflict === "rename" && item.conflicts > 0));
+  const refreshRestoreButton = () => {
+    const candidates = (preview.trashes || []).filter(bucketUsableWith);
+    const pending = preview.totalFiles + (onConflict === "rename" ? totalConflicts : 0);
+    const blockedNow =
+      candidates.length !== 1 ||
+      (preview.crossTrashGroupIds || []).length > 0 ||
+      allRequestedUnsafe ||
+      Boolean(preview.truncated);
+    restoreButton.dataset.blocked = blockedNow ? "1" : "0";
+    restoreButton.disabled = blockedNow || effectiveIds.length === 0 || (pending === 0 && totalAlready === 0);
+  };
+  conflictChoices.forEach(([value, label, hint]) => {
+    const option = el("label", "choice");
+    const input = document.createElement("input");
+    input.type = "radio";
+    input.name = "onConflict";
+    input.value = value;
+    input.checked = value === "skip";
+    input.addEventListener("change", () => {
+      if (input.checked) {
+        onConflict = value;
+        refreshRestoreButton();
+        refreshHints();
+      }
+    });
+    const text = el("span", "choice-text");
+    text.append(el("b", null, label));
+    text.append(el("small", null, hint));
+    option.append(input, text);
+    conflictRow.append(option);
+  });
+  if (totalConflicts > 0) {
+    const conflictBlock = el("div", "preview-block");
+    conflictBlock.append(el("h3", null, `原位置已有同名文件时（${totalConflicts} 个）`));
+    conflictBlock.append(conflictRow);
+    nodes.push(conflictBlock);
+  }
+
+  const foot = [button("取消", "ghost-btn", cancelModal)];
+
+  const emptyHint = el("p", "hint", "");
+  const multiHint = el("p", "hint error-text", "检测到多个隔离区都有可还原文件，Web 一次只能还原一个；请用 CLI 分别还原。");
+  nodes.push(emptyHint, multiHint);
+  const refreshHints = () => {
+    const candidates = (preview.trashes || []).filter(bucketUsableWith);
+    emptyHint.hidden = candidates.length !== 0;
+    emptyHint.textContent =
+      totalConflicts > 0 && onConflict === "skip"
+        ? "原位置已有同名文件：选择「保留两者」可改名还原。"
+        : "没有可还原的文件。";
+    multiHint.hidden = candidates.length <= 1;
+  };
+  restoreButton.addEventListener("click", () => {
+    const target = (preview.trashes || []).find(bucketUsableWith);
+    if (!target) {
+      toast("没有可还原的文件", true);
+      return;
+    }
+    startRestore(target.path, effectiveIds, reportPath, onConflict);
+  });
+  refreshRestoreButton();
+  refreshHints();
+  foot.push(restoreButton);
+  restoreReturnProgress = !$("progressModal").hidden;
+  $("progressModal").hidden = true;
+  openModal("确认还原", nodes, foot);
+}
+
+async function startRestore(trash, groupIds, reportPath, onConflict) {
+  if (!state.view || state.view.reportPath !== reportPath) {
+    closeModal();
+    toast("结果已切换，请重新打开还原预览", true);
+    return;
+  }
+  if (!groupIds || groupIds.length === 0) {
+    closeModal();
+    toast("没有可还原的组", true);
+    return;
+  }
+  closeModal();
+  showProgressModal("restore");
+  try {
+    const body = { trash, reportPath, groupIds, onConflict: onConflict || "skip", dryRun: false };
+    const task = await api("/api/restore", { method: "POST", body });
+    state.disposalTaskId = task.id;
+    renderDisposalProgress(task);
+    pollDisposal(task.id);
+  } catch (error) {
+    $("progressModal").hidden = true;
+    toast(`还原失败：${error.message}`, true);
+  }
+}
+
+export function restoreReportScope() {
+  confirmRestore(null);
+}
+
+// ---------- 清空 ----------
+
+/**
+ * 清空确认：给事实，用「按钮 + 勾选」，不要求输入 DELETE（产品已拍板）。
+ *
+ * 数字来自 /api/restore/preview，只覆盖「本结果可还原的文件」；清空会连同
+ * 未登记文件与其他结果的批次一起删除，而那些不在这个数字里。所以这里
+ * 必须把口径写清楚，绝不把它当成「隔离区总大小」。
+ */
+export async function confirmEmpty(trash) {
+  const target = trash || trashForView();
+  if (!target) {
+    toast("无法确定隔离区位置", true);
+    return;
+  }
+  $("progressModal").hidden = true;
+  let facts = null;
+  try {
+    facts = await api(`/api/restore/preview?reportPath=${encodeURIComponent(state.view ? state.view.reportPath : "")}&trash=${encodeURIComponent(target)}`);
+  } catch (ignored) {
+    facts = null;
+  }
+
+  const nodes = [];
+  nodes.push(el("p", "danger-lead", "清空隔离区会永久删除其中全部文件，不会进入 Windows 回收站，也无法恢复。"));
+  nodes.push(previewRow("隔离区", target));
+
+  const summary = el("div", "preview-summary danger");
+  const files = facts ? facts.totalFiles || 0 : 0;
+  const bytes = facts ? facts.totalBytes || 0 : 0;
+  summary.append(el("strong", null, `本结果可还原 ${files} 个文件`));
+  summary.append(el("span", "preview-big", `${formatBytes(bytes)}`));
+  nodes.push(summary);
+  if (facts) {
+    nodes.push(
+      previewRow("统计口径", "本结果可还原的文件（按隔离区记录逐条核对），不是隔离区总大小")
+    );
+    if (facts.totalOtherReportManifests) {
+      nodes.push(
+        previewRow("其他结果批次", `${facts.totalOtherReportManifests} 份，会被一并删除`)
+      );
+    }
+    if (facts.truncated) {
+      nodes.push(el("p", "hint error-text", "隔离区记录超出统计上限，上面的数字只是下限；建议用 CLI 清空。"));
+    }
+  } else {
+    nodes.push(el("p", "hint warn-text", "无法读取隔离区记录，下面的数字不可用。"));
+  }
+  const otherBatches = facts ? facts.totalOtherReportManifests || 0 : 0;
+  if (files > 0 || otherBatches > 0) {
+    nodes.push(
+      el("p", "hint warn-text", "隔离区里没有处置记录的文件（未登记文件）以及无法归属到本结果的文件，同样会被永久删除，且不在上面的数字里。")
+    );
+  }
+
+  const ack = el("label", "ack-row");
+  const ackInput = document.createElement("input");
+  ackInput.type = "checkbox";
+  ackInput.id = "emptyAck";
+  const ackText = el("span", null, "我已知晓，无法恢复");
+  ack.append(ackInput, ackText);
+  nodes.push(ack);
+
+  const cancel = button("取消", "ghost-btn", closeModal);
+  const go = el("button", "primary-btn danger", "永久删除隔离区内容");
+  go.type = "button";
+  go.disabled = true;
+  ackInput.addEventListener("change", () => {
+    go.disabled = !ackInput.checked;
+  });
+  go.addEventListener("click", async () => {
+    closeModal();
+    showProgressModal("empty");
+    try {
+      const task = await api("/api/empty", { method: "POST", body: { trash: target, confirm: true } });
+      state.disposalTaskId = task.id;
+      renderDisposalProgress(task);
+      pollDisposal(task.id);
+    } catch (error) {
+      $("progressModal").hidden = true;
+      toast(`清空失败：${error.message}`, true);
+    }
+  });
+  openModal("清空隔离区", nodes, [cancel, go]);
+  // 取消默认聚焦，避免回车误删
+  cancel.focus();
+}
+
+// ---------- 初始化 ----------
+
+/** 关闭确认弹窗；若是从处置进度框进来的还原预览，取消后要把进度框还回去
+ * （里面还有「清空隔离区」按钮，否则用户只能重新触发一次处置才看得到）。 */
+function cancelModal() {
+  closeModal();
+  if (restoreReturnProgress) {
+    restoreReturnProgress = false;
+    $("progressModal").hidden = false;
+  }
+}
+
+export function initDisposal() {
+  $("actionPreviewBtn").addEventListener("click", previewDisposal);
+  $("actionCancelBtn").addEventListener("click", () => {
+    state.selected.clear();
+    document.dispatchEvent(new CustomEvent("dupfind:selection-changed"));
+  });
+  $("actionListBtn").addEventListener("click", () => {
+    renderDrawer();
+    openDrawer();
+  });
+  $("drawerCloseBtn").addEventListener("click", closeDrawer);
+  $("drawerBackdrop").addEventListener("click", closeDrawer);
+  $("modalCloseBtn").addEventListener("click", cancelModal);
+  $("modalBackdrop").addEventListener("click", cancelModal);
+  $("emptyBtn").addEventListener("click", () => confirmEmpty(trashForView()));
+  $("restoreAllBtn").addEventListener("click", () => confirmRestore(null));
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    if (!$("modal").hidden) cancelModal();
+    else if (!$("drawer").hidden) closeDrawer();
+  });
+  document.addEventListener("dupfind:restore-group", (event) => {
+    const detail = event.detail || {};
+    if (detail.groupId) confirmRestore([detail.groupId]);
+  });
+  document.addEventListener("dupfind:restore-report", () => confirmRestore(null));
+}

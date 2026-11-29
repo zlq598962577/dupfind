@@ -1,0 +1,440 @@
+/* 扫描向导：文件夹选择、查找方式、进度、完成页覆盖账与跳过面板。 */
+
+import { $, el, toast, formatBytes, formatDuration, formatTime, parseSize } from "./dom.js";
+import { api } from "./api.js";
+import { PHASE_TEXT, POLL_INTERVAL, state, scanModeFromInputs } from "./state.js";
+import { recentRoots, rememberRoot } from "./theme.js";
+import { afterScan } from "./reports.js";
+
+let elapsedTimer = null;
+
+export function currentRoot() {
+  return $("rootInput").value.trim();
+}
+
+export function setRoot(path) {
+  const text = String(path || "").trim();
+  $("rootInput").value = text;
+  $("folderPath").textContent = text || "尚未选择文件夹";
+  $("folderPath").classList.toggle("empty", !text);
+  renderRecentRoots();
+}
+
+export function initScan() {
+  $("startBtn").addEventListener("click", startScan);
+  $("cancelBtn").addEventListener("click", cancelScan);
+  $("rootInput").addEventListener("input", () => setRoot($("rootInput").value));
+  $("noHashInput").addEventListener("change", () => {
+    // 跳过校验与「按内容核对」互斥：勾上就切到最快模式，避免两个开关互相矛盾
+    if ($("noHashInput").checked) {
+      document.querySelectorAll('input[name="scanMode"]').forEach((node) => {
+        node.checked = node.value === "fast";
+      });
+    }
+  });
+  document.querySelectorAll('input[name="scanMode"]').forEach((node) => {
+    node.addEventListener("change", () => {
+      if (node.checked && node.value === "thorough") $("noHashInput").checked = false;
+    });
+  });
+  setRoot("");
+}
+
+export function renderQuickRoots(volumes, preferred) {
+  state.volumes = volumes || [];
+  const wrap = $("quickRoots");
+  wrap.replaceChildren();
+  state.volumes.forEach((volume) => {
+    const node = el("button", "quick-root", volume);
+    node.type = "button";
+    node.addEventListener("click", () => setRoot(volume));
+    wrap.append(node);
+  });
+  if (preferred) setRoot(preferred);
+  renderRecentRoots();
+}
+
+function renderRecentRoots() {
+  const wrap = $("recentRoots");
+  const roots = recentRoots().filter((item) => item.toLowerCase() !== currentRoot().toLowerCase());
+  wrap.replaceChildren();
+  wrap.hidden = roots.length === 0;
+  if (roots.length === 0) return;
+  wrap.append(el("span", "recent-label", "最近使用"));
+  roots.forEach((root) => {
+    const node = el("button", "recent-root", root);
+    node.type = "button";
+    node.title = root;
+    node.addEventListener("click", () => setRoot(root));
+    wrap.append(node);
+  });
+}
+
+// ---------- 进度 ----------
+
+function stopElapsed() {
+  if (elapsedTimer) {
+    clearInterval(elapsedTimer);
+    elapsedTimer = null;
+  }
+}
+
+function startElapsed() {
+  stopElapsed();
+  state.scanStartedAt = Date.now();
+  const tick = () => {
+    const seconds = Math.max(0, Math.round((Date.now() - state.scanStartedAt) / 1000));
+    $("liveElapsed").textContent = formatDuration(seconds * 1000);
+  };
+  tick();
+  elapsedTimer = setInterval(tick, 1000);
+}
+
+export function setScanning(running) {
+  $("startBtn").disabled = running;
+  $("startBtn").textContent = running ? "扫描中…" : "开始扫描";
+  $("cancelBtn").hidden = !running;
+  $("cancelBtn").disabled = false;
+  $("cancelBtn").textContent = "取消扫描";
+  if (!running) stopElapsed();
+}
+
+export function updateProgress(task) {
+  $("progress").hidden = false;
+  const phase = task.phase === "done" ? "done" : task.phase || "scanning";
+  $("phaseLabel").textContent = PHASE_TEXT[phase] || phase;
+
+  const files = task.filesScanned || 0;
+  const candidates = task.candidateGroups || 0;
+  const confirmed = task.confirmedGroups || 0;
+  const processed = task.processedGroups || 0;
+
+  const bar = $("progressBar");
+  if (phase === "verifying" || phase === "grouping") {
+    bar.classList.remove("indeterminate");
+    const percent = candidates > 0 ? Math.min(100, Math.round((processed / candidates) * 100)) : 0;
+    bar.firstElementChild.style.width = `${percent}%`;
+    $("progressDetail").textContent = `${processed} / ${candidates} 组 · ${files} 个文件`;
+  } else if (phase === "done") {
+    bar.classList.remove("indeterminate");
+    bar.firstElementChild.style.width = "100%";
+    $("progressDetail").textContent =
+      candidates > 0 ? `${candidates} 个候选组 · ${files} 个文件` : `${files} 个文件`;
+  } else {
+    bar.classList.add("indeterminate");
+    bar.firstElementChild.style.width = "";
+    $("progressDetail").textContent = `${files} 个文件`;
+  }
+
+  $("liveCandidates").textContent = candidates;
+  $("liveConfirmed").textContent = confirmed;
+  $("liveExcluded").textContent = (task.excludedDirs || 0) + (task.excludedFiles || 0);
+  $("liveDenied").textContent = task.accessDenied || 0;
+  $("scanHint").textContent =
+    phase === "verifying" || phase === "grouping"
+      ? "正在逐字节核对同大小文件的候选组"
+      : "遍历阶段文件总数未知，暂不显示剩余时间";
+}
+
+export function stopPolling() {
+  if (state.pollTimer) {
+    clearTimeout(state.pollTimer);
+    state.pollTimer = null;
+  }
+  state.taskId = null;
+}
+
+export function pollScan(taskId) {
+  // 先清掉旧定时器：startScan 与「刷新后接管」可能各起一条轮询链，
+  // 两条链共用 state.pollTimer 会互相覆盖，stopPolling 只能清掉一条。
+  if (state.pollTimer) {
+    clearTimeout(state.pollTimer);
+    state.pollTimer = null;
+  }
+  state.taskId = taskId;
+  state.pollTimer = setTimeout(async () => {
+    try {
+      const task = await api(`/api/scan/${encodeURIComponent(taskId)}`);
+      state.scanPollFails = 0;
+      updateProgress(task);
+      if (task.state === "running") {
+        pollScan(taskId);
+        return;
+      }
+      stopPolling();
+      setScanning(false);
+      await finishScan(task);
+    } catch (error) {
+      // 服务端任务很可能还在跑：一次瞬时失败就清掉任务身份、把按钮恢复成
+      // 「开始扫描」，用户再点就会对同一目录起第二个并发扫描。
+      const tries = state.scanPollFails || 0;
+      if (tries < 10) {
+        state.scanPollFails = tries + 1;
+        toast("进度查询失败，正在重试…", true);
+        pollScan(taskId);
+        return;
+      }
+      state.scanPollFails = 0;
+      stopPolling();
+      setScanning(false);
+      $("scanHint").textContent = "无法获取进度，任务可能仍在后台执行，请稍后刷新页面查看";
+      toast(`进度查询失败：${error.message}`, true);
+    }
+  }, POLL_INTERVAL);
+}
+
+async function finishScan(task) {
+  if (task.state === "failed") {
+    renderScanDone(null, task);
+    toast(`扫描失败：${task.error || "未知错误"}`, true);
+    document.dispatchEvent(new CustomEvent("dupfind:tasks-changed"));
+    return;
+  }
+  if (task.state === "cancelled") {
+    toast("扫描已取消，已保存不完整结果", false);
+  } else {
+    toast(`扫描完成：${task.filesScanned} 个文件，${task.confirmedGroups} 个确认组`);
+  }
+  document.dispatchEvent(new CustomEvent("dupfind:tasks-changed"));
+  await afterScan(task);
+}
+
+async function startScan() {
+  const root = currentRoot();
+  if (!root) {
+    toast("请先选择或填写扫描文件夹", true);
+    $("rootInput").focus();
+    return;
+  }
+  if (state.taskId) {
+    toast("已有扫描在进行中，请先取消", true);
+    return;
+  }
+  let minSize = "1KB";
+  let maxDepth = null;
+  try {
+    minSize = $("minSizeInput").value.trim() || "1KB";
+    parseSize(minSize);
+    const depthRaw = $("maxDepthInput").value.trim();
+    if (depthRaw) {
+      maxDepth = Number(depthRaw);
+      if (!Number.isInteger(maxDepth) || maxDepth < 0) throw new Error("递归深度必须是非负整数");
+    }
+  } catch (error) {
+    toast(error.message, true);
+    return;
+  }
+
+  const thorough = document.querySelector('input[name="scanMode"]:checked').value === "thorough";
+  const mode = scanModeFromInputs($("noHashInput").checked, thorough);
+  rememberRoot(root);
+
+  $("scanDone").hidden = true;
+  setScanning(true);
+  $("progress").hidden = false;
+  $("progressBar").classList.add("indeterminate");
+  $("phaseLabel").textContent = PHASE_TEXT.scanning;
+  $("progressDetail").textContent = "0 个文件";
+  startElapsed();
+
+  try {
+    const task = await api("/api/scan", {
+      method: "POST",
+      body: {
+        root,
+        minSize,
+        noHash: mode === "no_hash",
+        // 「按内容核对」= 忽略文件名规则，同大小文件全部进入内容比对
+        contentOnly: mode === "thorough",
+        maxDepth,
+      },
+    });
+    updateProgress(task);
+    pollScan(task.id);
+    document.dispatchEvent(new CustomEvent("dupfind:tasks-changed"));
+  } catch (error) {
+    setScanning(false);
+    $("progress").hidden = true;
+    toast(`无法启动扫描：${error.message}`, true);
+  }
+}
+
+async function cancelScan() {
+  if (!state.taskId) return;
+  $("cancelBtn").disabled = true;
+  $("cancelBtn").textContent = "取消中…";
+  try {
+    await api(`/api/scan/${encodeURIComponent(state.taskId)}/cancel`, { method: "POST" });
+    $("phaseLabel").textContent = "正在取消…";
+  } catch (error) {
+    $("cancelBtn").disabled = false;
+    $("cancelBtn").textContent = "取消扫描";
+    toast(`取消失败：${error.message}`, true);
+  }
+}
+
+/** 刷新后接管仍在运行的扫描：重建进度条并继续轮询。 */
+export function adoptScanTask(task) {
+  if (!task || task.state !== "running" || state.taskId) return;
+  setScanning(true);
+  $("progress").hidden = false;
+  state.scanStartedAt = task.startedAt ? new Date(task.startedAt).getTime() : Date.now();
+  startElapsed();
+  updateProgress(task);
+  pollScan(task.id);
+}
+
+// ---------- 完成页 ----------
+
+const SKIP_ROWS = [
+  ["nameFilteredOut", "名字不像，未做内容比对", "这些文件和别的文件大小相同，但文件名差太多，按快速模式跳过了内容核对。想更完整可以改用「按内容核对」重扫。"],
+  ["sampleOnly", "只比对了头尾", "头尾采样已经不同，判定不是重复，没有再做全量比对。"],
+  ["contentCompareFailed", "读取失败", "读取文件内容时被拒绝或出错，无法确认是否重复。"],
+  ["shared", "同一个文件的多个名字", "硬链接指向同一份数据，不占额外空间，无需处置。"],
+  ["hashSkipped", "跳过内容校验", "本次选择了跳过内容校验，结论只能是「疑似」。"],
+  ["unprocessed", "未处理", "扫描未完成或中途取消，这些文件没有得出结论。"],
+];
+
+function coverageRows(coverage) {
+  if (!coverage) return [];
+  return SKIP_ROWS.map(([key, label, detail]) => ({
+    key,
+    label,
+    detail,
+    count: Number(coverage[key] || 0),
+  })).filter((row) => row.count > 0);
+}
+
+/** 完成页：先给结果（来自报告视图），再给这次扫描的覆盖账。 */
+export function renderScanDone(view, task) {
+  const card = $("scanDone");
+  card.replaceChildren();
+  card.hidden = false;
+
+  const summary = (view && view.summary) || {};
+  const head = el("div", "done-head");
+  if (task && task.state === "failed") {
+    head.append(el("h3", "error-text", "扫描失败"));
+    head.append(el("p", "hint error-text", task.error || "未知错误"));
+    card.append(head);
+    return;
+  }
+  const cancelled = task && task.state === "cancelled";
+  head.append(el("h3", null, cancelled ? "扫描已取消，已保存不完整结果" : "扫描完成"));
+  const found = el("p", "done-figure");
+  found.append(el("strong", null, String(summary.groups != null ? summary.groups : "—")));
+  found.append(document.createTextNode(" 组重复 · 可清理 "));
+  const save = el("strong", "save", formatBytes(summary.savingsBytes || 0));
+  found.append(save);
+  head.append(found);
+  if (task) {
+    head.append(
+      el(
+        "p",
+        "hint",
+        `共查看 ${task.filesScanned || 0} 个文件 · 用时 ${formatDuration(task.durationMs || 0)} · 开始于 ${formatTime(task.startedAt)}`
+      )
+    );
+  }
+  card.append(head);
+
+  const actions = el("div", "form-actions");
+  const open = el("button", "primary-btn", "查看结果");
+  open.type = "button";
+  open.addEventListener("click", () => document.dispatchEvent(new CustomEvent("dupfind:open-results")));
+  actions.append(open);
+  const rescan = el("button", "secondary-btn", "换个文件夹重扫");
+  rescan.type = "button";
+  rescan.addEventListener("click", () => document.dispatchEvent(new CustomEvent("dupfind:open-scan")));
+  actions.append(rescan);
+  card.append(actions);
+
+  card.append(buildCoverageLedger(view && view.coverage, task));
+}
+
+function buildCoverageLedger(coverage, task) {
+  const block = el("details", "ledger");
+  block.open = true;
+  block.append(el("summary", null, "这次扫描看到了什么"));
+  if (coverage == null) {
+    block.append(el("p", "hint", "旧结果没有覆盖记录（这份报告生成时还没有覆盖账）。"));
+  } else {
+    const total = Number(coverage.sameSizeFiles || 0);
+    const compared = Number(coverage.contentCompared || 0);
+    const grid = el("div", "ledger-grid");
+    const tile = (label, value, hint) => {
+      const node = el("div", "ledger-tile");
+      node.append(el("span", "ledger-label", label));
+      node.append(el("strong", "ledger-value", String(value)));
+      if (hint) node.append(el("span", "ledger-hint", hint));
+      grid.append(node);
+    };
+    tile("同大小的文件", total, "只有大小相同的文件才可能重复");
+    tile("已完整核对", compared, "逐字节比对过，无论是否相同");
+    const rows = coverageRows(coverage);
+    // 只有「同一个文件的多个名字」不算未核对；跳过内容校验本质就是没核对，
+    // 排除它会让 tile 显示 0，而下方跳过面板列着几千个文件。
+    const skippedTotal = rows
+      .filter((row) => row.key !== "shared")
+      .reduce((sum, row) => sum + row.count, 0);
+    tile("未核对", skippedTotal, "见下方「跳过」面板");
+    block.append(grid);
+
+    if (task) {
+      // 排除/无权限/出错来自扫描任务快照：报告里的 scan 字段也有，
+      // 但任务快照是这次运行的直接结果，与进度条上的数字同源
+      block.append(
+        el(
+          "p",
+          "hint",
+          `排除目录 ${task.excludedDirs || 0} 个 · 排除文件 ${task.excludedFiles || 0} 个 · ` +
+            `无权限 ${task.accessDenied || 0} · 读取出错 ${task.errors || 0}`
+        )
+      );
+    }
+    if (task && task.partial) {
+      block.append(el("p", "hint warn-text", "这次扫描没有完成：统计只是已发现的部分，不是全卷。"));
+    }
+    block.append(buildSkipPanel(rows));
+  }
+  return block;
+}
+
+/** 跳过面板：默认只展开影响最大的 3 类，其余折叠成「其他 N 类」。 */
+function buildSkipPanel(rows) {
+  const wrap = el("div", "skip-panel");
+  wrap.append(el("h3", null, "跳过 / 未核对的原因"));
+  const relevant = rows.filter((row) => row.key !== "shared");
+  if (relevant.length === 0) {
+    block(hintText("没有跳过的文件，所有同大小文件都完成了内容核对。"));
+    return wrap;
+  }
+  const sorted = relevant.slice().sort((a, b) => b.count - a.count);
+  const top = sorted.slice(0, 3);
+  const rest = sorted.slice(3);
+  top.forEach((row) => wrap.append(skipRow(row)));
+  if (rest.length > 0) {
+    const more = el("details", "skip-more");
+    more.append(el("summary", null, `其他 ${rest.length} 类`));
+    rest.forEach((row) => more.append(skipRow(row)));
+    wrap.append(more);
+  }
+  return wrap;
+
+  function hintText(text) {
+    return el("p", "hint", text);
+  }
+  function block(node) {
+    wrap.append(node);
+  }
+}
+
+function skipRow(row) {
+  const node = el("div", "skip-row");
+  const head = el("div", "skip-row-head");
+  head.append(el("span", "skip-label", row.label));
+  head.append(el("span", "skip-count", `${row.count} 个文件`));
+  node.append(head);
+  node.append(el("p", "skip-detail", row.detail));
+  return node;
+}
