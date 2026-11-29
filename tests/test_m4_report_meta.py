@@ -79,7 +79,10 @@ def test_meta_marks_protected_and_in_trash_clusters(tmp_path):
     assert meta.recommended_keep == appdata
     assert set(meta.freed_by_keeper) == {appdata}
     assert meta.freed_by_keeper[appdata] == SIZE * 2, "保留受保护簇时另外两簇都移走"
-    assert by_key["0x3"].can_keep is True
+    # 普通簇可移走，但有受保护簇时不能选作 keeper（选了会把程序数据移走）
+    assert by_key["0x3"].movable is True
+    assert by_key["0x3"].can_keep is False
+    assert by_key["0x1"].can_keep is True
 
 
 def test_meta_freed_by_keeper_matches_plan(tmp_path):
@@ -207,3 +210,19 @@ def test_view_exposes_fingerprint_and_freshness(tmp_path):
     assert view["snapshot"]["fingerprint"]["kind"] == "report_fingerprint"
     assert view["snapshot"]["freshness"] == "fresh"
     assert view["snapshot"]["capabilities"]["canApply"] is True
+
+
+def test_can_keep_excludes_ordinary_clusters_when_protected_present(tmp_path):
+    """有受保护簇时，普通簇 canKeep=False —— 前端据此禁用单选。"""
+    from dupfind.web.report_view import build_view
+
+    appdata = r"C:\Users\me\AppData\Local\WeChat\cache.dat"
+    user_copy = r"D:\downloads\cache.dat"
+    policy = ProtectionPolicy(soft=(r"C:\Users\me\AppData\Local",))
+    group = _group([_file(appdata, file_id="0x1"), _file(user_copy, file_id="0x2")])
+    view = build_view(_document(tmp_path, [group]), policy=policy)
+    meta = {row["key"]: row for row in view["groups"][0]["clusterMeta"]}
+    assert meta["0x1"]["canKeep"] is True
+    assert meta["0x2"]["canKeep"] is False
+    assert meta["0x2"]["movable"] is True, "可移走但不能选作保留项"
+    assert view["groups"][0]["recommendedKeep"] == appdata

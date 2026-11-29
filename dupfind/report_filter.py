@@ -113,6 +113,9 @@ class ClusterMeta:
     protected: str | None = None
     in_trash: bool = False
     ignored: bool = False
+    #: 能否被选作保留项。默认由 ``movable`` 推出；组内有受保护簇时，普通簇
+    #: 会被置为 False（选了就等于把程序数据移走，resolver 会整组拒绝）。
+    keepable: bool = True
 
     @property
     def key(self) -> str:
@@ -124,7 +127,7 @@ class ClusterMeta:
 
     @property
     def can_keep(self) -> bool:
-        return not self.in_trash and not self.ignored
+        return self.keepable and not self.in_trash and not self.ignored
 
 
 @dataclass(slots=True)
@@ -204,6 +207,11 @@ def clusters_with_meta(
         if protected_clusters
         else [cluster for cluster in meta.clusters if cluster.can_keep]
     )
+    # 有受保护簇时，普通簇可移走但不能被选作 keeper（resolver 会整组拒绝）；
+    # 前端要据此禁用单选，而不是点下去才报错。
+    keepable_keys = {cluster.key for cluster in keepable}
+    for candidate in meta.clusters:
+        candidate.keepable = candidate.key in keepable_keys
     for candidate in keepable:
         meta.freed_by_keeper[choose_keep(candidate.files, "shortest").path] = (
             total - candidate.occupancy
