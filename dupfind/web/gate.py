@@ -112,7 +112,14 @@ def allowed_hosts_for(bind_host: str) -> frozenset[str]:
 
 @dataclass(slots=True)
 class PreparedPlan:
-    """预览时冻结的执行上下文；执行只认这里的内容，不再回读请求体。"""
+    """预览时冻结的执行上下文；执行只认这里的内容，不再回读请求体。
+
+    计划令牌只绑定「哪些组、保留谁、移走谁、报告是谁、策略是什么」；
+    隔离区、最小可节省、内容复核开关这些执行选项不参与令牌摘要（见
+    ``docs/contracts-v0.2.md`` §14 第 21 条），因此必须由这里绑定，
+    并以 ``plan_id`` 而不是 ``digest`` 定位 —— 两份字段相同但隔离区不同的
+    预览可以有同一个 digest，安全边界是这份存储。
+    """
 
     token: PlanToken
     report_path: str
@@ -122,6 +129,9 @@ class PreparedPlan:
     verify_content: bool
     group_ids: tuple[int, ...]
     ignore_dirs: tuple[str, ...] = ()
+    #: 预览时用的忽略清单快照；执行端按它重建计划，保证「预览=执行」
+    ignore: object = None
+    sample_size: int = 0
     plan_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     created_at: float = 0.0
     expires_at: float = 0.0
@@ -166,6 +176,23 @@ class PreparedPlanStore:
             self._plans[plan.plan_id] = plan
         return plan
 
+    def restore(self, plan: PreparedPlan) -> bool:
+        """把被 ``claim`` 取走、但最终没能起线程的计划放回去，**不重置 TTL**。
+
+        不能复用 :meth:`put`：那会把 ``expires_at`` 重置成「从现在起再
+        TTL」，让一份快过期的计划凭空续命，违反「预览后 TTL 过期」；容量
+        已满时还会按新的 ``created_at`` 参与淘汰，把别人的计划挤掉。这里
+        原样放回；若它已过期或位置被新计划占用，直接丢弃并返回 False。
+        """
+        now = self._clock()
+        if plan.expired(now):
+            return False
+        with self._lock:
+            if len(self._plans) >= self._max:
+                return False
+            self._plans[plan.plan_id] = plan
+        return True
+
     def get(self, plan_id: str) -> PreparedPlan | None:
         now = self._clock()
         with self._lock:
@@ -174,6 +201,24 @@ class PreparedPlanStore:
                 return None
             if plan.expired(now):
                 self._plans.pop(plan_id, None)
+                return None
+            return plan
+
+    def claim(self, plan_id: str) -> PreparedPlan | None:
+        """原子地「占用并作废」计划；同一份计划只能被执行一次。
+
+        双击「移入隔离区」会并发发出两个执行请求。若先 ``get`` 再在成功启动
+        后才 ``drop``，两个请求可能都通过检查，然后两个线程抢同一个隔离区锁 ——
+        后一个报 ``trash_busy``，用户却已经看到两次「已开始」。在锁内取出并
+        删除，保证只有一个请求能拿到。
+
+        只在**所有校验通过、即将起线程**时调用：校验失败（例如缺 ``confirm``）
+        时计划必须还在，用户补上确认后应当能直接重试，而不是被迫重新预览。
+        """
+        now = self._clock()
+        with self._lock:
+            plan = self._plans.pop(plan_id, None)
+            if plan is None or plan.expired(now):
                 return None
             return plan
 

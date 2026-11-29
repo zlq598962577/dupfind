@@ -147,6 +147,23 @@ def test_prepared_plan_store_defaults_match_contract():
     assert GATE_MAX_PLANS >= 1
 
 
+def test_prepared_plan_claim_is_single_use():
+    """同一份计划只能被占用一次；占用后 get 也拿不到。"""
+    store = PreparedPlanStore(ttl_seconds=600, clock=lambda: 0.0)
+    plan = store.put(_plan())
+    assert store.claim(plan.plan_id) is plan
+    assert store.claim(plan.plan_id) is None
+    assert store.get(plan.plan_id) is None
+
+
+def test_prepared_plan_claim_rejects_expired():
+    clock = {"now": 0.0}
+    store = PreparedPlanStore(ttl_seconds=10, clock=lambda: clock["now"])
+    plan = store.put(_plan())
+    clock["now"] = 10.0
+    assert store.claim(plan.plan_id) is None
+
+
 @pytest.mark.parametrize(
     ("bind_host", "expected"),
     [

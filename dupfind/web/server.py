@@ -8,23 +8,27 @@ import threading
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .. import __version__
-from ..apply import ApplyOptions, ExecutionError
+from ..apply import ApplyOptions, ExecutionError, build_plan
 from ..config import ConfigError, load_config
 from ..contracts import (
     FRESHNESS_FRESH,
+    PLAN_TOKEN_TTL_SECONDS,
     ContractError,
     ErrorCode,
+    PlanToken,
 )
 from ..ignore import IgnoreError, IgnoreList, default_ignore_path, update_ignore
 from ..report import ReportError, load_report
 from ..report_state import load_effective_state, set_manual_group_state
 from ..restore import CONFLICT_MODES, EmptyOptions, RestoreError, RestoreOptions
-from ..units import parse_size
+from ..trash import TrashError
+from ..units import format_size, parse_size
 from .disposal import (
     CONFIRM_THRESHOLD_BYTES,
     CONFIRM_THRESHOLD_FILES,
@@ -40,8 +44,23 @@ from .disposal import (
     validate_restore_scope,
     validate_trash_path,
 )
-from .gate import GateRejected, allowed_hosts_for, check_request, gate_error_response
-from .report_snapshot import capabilities_for, snapshot_report
+from .gate import (
+    GateRejected,
+    PreparedPlan,
+    PreparedPlanStore,
+    allowed_hosts_for,
+    check_request,
+    gate_error_response,
+)
+from .plan import (
+    MAX_BATCH_GROUPS,
+    build_plan_token,
+    current_protection_version,
+    plan_from_token,
+    plan_requires_confirmation,
+)
+from .report_index import DEFAULT_REPORT_LIMIT, MAX_REPORT_LIMIT, list_reports
+from .report_snapshot import ReportSnapshot, capabilities_for, load_report_snapshot, snapshot_report
 from .report_view import build_view
 from .tasks import ScanTaskManager
 
@@ -69,9 +88,16 @@ class PreviewPayload(BaseModel):
     verifyContent: bool = True
 
 
-class ApplyPayload(PreviewPayload):
-    """执行请求：在预览的基础上要求 ``confirm`` 明确确认。"""
+class ApplyPayload(BaseModel):
+    """执行请求：只认预览返回的计划令牌，不再接受报告/策略参数。
 
+    执行端拿到 ``reportPath`` 自己重算计划，等于让「预览时看到的保留项」
+    与「真正移动的文件」各算一遍；两次之间磁盘、忽略清单、报告都可能变。
+    这里改成令牌 + 服务端预置上下文，执行端只验证、不推导。
+    """
+
+    planId: str | None = None
+    planToken: dict | None = None
     confirm: bool = False
 
 
@@ -115,13 +141,25 @@ def _validate_root(root: str) -> str:
 
 
 def _validate_report_path(raw: str) -> Path:
+    """校验报告路径；失败用契约错误码，前端才能按机器码给文案。
+
+    §10 要求错误体固定为 ``{detail:{code,message,current}}``。这里原先抛
+    字符串 detail，前端只能显示「请求失败（404）」，无法区分「报告不存在」
+    与「格式非法」。
+    """
     path = Path(os.path.abspath(raw))
     if path.suffix.lower() != ".json":
-        raise HTTPException(status_code=400, detail="报告必须是 .json 文件")
+        raise ContractError(ErrorCode.REPORT_INVALID, "报告必须是 .json 文件", current=str(path))
+    try:
+        info = path.stat()
+    except FileNotFoundError as exc:
+        raise ContractError(ErrorCode.REPORT_MISSING, f"报告不存在: {path}", current=str(path)) from exc
+    except OSError as exc:
+        raise ContractError(ErrorCode.REPORT_INVALID, f"无法读取报告: {exc}", current=str(path)) from exc
     if not path.is_file():
-        raise HTTPException(status_code=404, detail=f"报告不存在: {path}")
-    if path.stat().st_size > MAX_REPORT_BYTES:
-        raise HTTPException(status_code=400, detail="报告超过 256MB，拒绝加载")
+        raise ContractError(ErrorCode.REPORT_MISSING, f"报告不是文件: {path}", current=str(path))
+    if info.st_size > MAX_REPORT_BYTES:
+        raise ContractError(ErrorCode.REPORT_INVALID, "报告超过 256MB，拒绝加载", current=str(path))
     return path
 
 
@@ -129,11 +167,18 @@ def _apply_options(payload: PreviewPayload) -> ApplyOptions:
     """把请求体转成 ApplyOptions，顺便校验参数。"""
     keep = payload.keep.lower()
     if keep not in KEEP_MODES:
-        raise HTTPException(status_code=400, detail=f"保留策略必须是 {', '.join(KEEP_MODES)} 之一")
+        # 这是参数枚举非法，不是「keeper 选错」。invalid_keeper 在契约 §10 的
+        # 语义是「用户选的 keeper 受保护/在隔离区/已变化」，且 §13.1 明确
+        # 留给 M4 逐组改选；用在这里会让 M4 无码可用，前端动作也会错。
+        raise ContractError(
+            ErrorCode.CONFIG_INVALID,
+            f"保留策略必须是 {', '.join(KEEP_MODES)} 之一",
+            current={"keep": payload.keep},
+        )
     try:
         min_savings = parse_size(payload.minSavings or "0")
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=f"min-savings 无法解析: {exc}") from exc
+        raise ContractError(ErrorCode.CONFIG_INVALID, f"min-savings 无法解析: {exc}") from exc
     return ApplyOptions(
         trash_dir=payload.trash or "",
         keep_mode=keep,
@@ -149,27 +194,9 @@ def _resolve_trash(payload: PreviewPayload, document) -> str:
     try:
         return validate_trash_path(trash)
     except RestoreError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-def _require_fresh_report(report_path: Path, document) -> None:
-    """清理前校验报告时效。
-
-    过期报告里的路径可能已经被用户改动过，照着它移动文件等于按旧地图开车。
-    查看与还原不受影响（还原用的是隔离区里的真实记录），所以只挡清理。
-    """
-    started_at = document.raw_scan.get("startedAt")
-    snapshot = snapshot_report(
-        report_path,
-        scan_started_at=started_at if isinstance(started_at, str) else None,
-        with_sha256=False,
-    )
-    if snapshot.freshness != FRESHNESS_FRESH:
-        raise ContractError(
-            ErrorCode.REPORT_EXPIRED,
-            "这份扫描结果已超过 24 小时或时间无法确认，请重新扫描后再清理",
-            current={"freshness": snapshot.freshness},
-        )
+        # 这里是「路径参数非法」（相对路径/非本地盘符），不是「目录不是合法
+        # 隔离区」（marker/schema 不对）—— 后者才是 §10 的 trash_invalid。
+        raise ContractError(ErrorCode.CONFIG_INVALID, str(exc), current={"trash": trash}) from exc
 
 
 def _snapshot_payload(report_path: Path, document) -> dict[str, object]:
@@ -208,6 +235,140 @@ def _snapshot_payload(report_path: Path, document) -> dict[str, object]:
     }
 
 
+def _freshness_error(snapshot: ReportSnapshot) -> ContractError:
+    return ContractError(
+        ErrorCode.REPORT_EXPIRED,
+        "这份扫描结果已超过 24 小时或时间无法确认，请重新扫描后再清理",
+        current={"freshness": snapshot.freshness},
+    )
+
+
+def _require_fresh(snapshot: ReportSnapshot) -> None:
+    if snapshot.freshness != FRESHNESS_FRESH:
+        raise _freshness_error(snapshot)
+
+
+def _require_same_report(expected, current) -> None:
+    """预览时与执行时的报告指纹必须描述同一份内容。
+
+    ``sha256`` 只在报告 ≤64MiB 时计算；两侧都为 ``None`` 时退化为
+    ``size+mtimeNs+scanStartedAt`` 比较 —— 这挡不住「同大小同 mtime 的
+    覆盖」，但报告超过 64MiB 时本就不是靠摘要兜底，而是靠执行前重新解析
+    的这份内容与令牌里的路径逐条对齐（``plan_from_token``）。
+    """
+    if not expected.same_as(current):
+        raise ContractError(
+            ErrorCode.REPORT_CHANGED,
+            "报告内容已变化（可能被重新扫描或覆盖），请重新预览",
+            current=current.to_dict(),
+        )
+
+
+def _prepared_options(prepared: PreparedPlan) -> ApplyOptions:
+    """执行端只从预置上下文取选项，绝不回读请求体。
+
+    ``skip_group_ids`` 显式留空：计划已经由令牌固定为「哪些组要动」，
+    执行时再按当前状态跳过，会让「预览 N 组、执行 N-k 组」而不报错 ——
+    处置状态的变化已由 ``_require_unchanged_scope`` 在取锁前拦成 409。
+    """
+    options = ApplyOptions(
+        trash_dir=prepared.trash_dir,
+        keep_mode=prepared.keep_mode,
+        dry_run=False,
+        assume_yes=True,
+        min_savings=prepared.min_savings,
+        verify_content=prepared.verify_content,
+    )
+    if prepared.sample_size:
+        options.sample_size = prepared.sample_size
+    options.ignore = prepared.ignore  # type: ignore[assignment]
+    options.skip_group_ids = frozenset()
+    return options
+
+
+#: 任务列表里的摘要字段。逐组 id 数组（handledGroupIds 等）在批量处置时
+#: 可以上千项，列表一次返回 20 份会把响应撑大；需要它们时按 id 单独查。
+TASK_SUMMARY_FIELDS = (
+    "id",
+    "kind",
+    "state",
+    "phase",
+    "totalGroups",
+    "processedGroups",
+    "movedFiles",
+    "movedText",
+    "restoredFiles",
+    "restoredText",
+    "emptiedText",
+    "failedFiles",
+    "message",
+    "error",
+    "trash",
+    "reportPath",
+    "root",
+    "durationMs",
+    "startedAt",
+    "finishedAt",
+)
+
+
+def _task_summary(task: dict[str, object]) -> dict[str, object]:
+    return {key: task[key] for key in TASK_SUMMARY_FIELDS if key in task}
+
+
+def _payload_matches(prepared: PreparedPlan, token: PlanToken) -> bool:
+    """请求里的令牌必须与服务端保存的那一份逐字段相同。
+
+    只比 ``digest`` 不够：digest 是公开算法，能访问 loopback 的调用方可以
+    重算；真正授权执行的是「这份令牌就是预览时存下的那份」，所以比完整
+    序列化结果。
+    """
+    if not isinstance(token, PlanToken):
+        return False
+    return token.to_dict() == prepared.token.to_dict()
+
+
+def _ignore_key(path: str) -> str:
+    """忽略清单目录的比较键：Windows 路径大小写不敏感，比较前归一化。"""
+    return os.path.normcase(ntpath.normpath(str(path)))
+
+
+def _require_unchanged_scope(
+    document, prepared: PreparedPlan, token: PlanToken, ignore_path: Path
+) -> None:
+    """预览后忽略清单或处置状态变了，就必须重新预览。
+
+    报告指纹只描述报告文件本身，挡不住「另一个标签页把某目录加入忽略」
+    或「把某组标为已忽略」。这类变化会让令牌里的路径变成用户刚明确排除的
+    文件，执行端若照旧计划移动，等于绕过了用户的最新决定。两条检查都
+    fail-closed，且都在取锁之前。
+    """
+    try:
+        current = IgnoreList.load(ignore_path)
+    except IgnoreError as exc:
+        raise ContractError(ErrorCode.CONFIG_INVALID, f"忽略清单无法读取：{exc}") from exc
+    # 按 normcase+normpath 比较：Windows 路径大小写不敏感，用户把 E:\Games
+    # 改写成 e:\games 不该被当成「清单变了」而强制重新预览。
+    if frozenset(_ignore_key(path) for path in current.directories) != frozenset(
+        _ignore_key(path) for path in prepared.ignore_dirs
+    ):
+        raise ContractError(
+            ErrorCode.PLAN_CHANGED,
+            "忽略清单在预览后发生了变化，请重新预览",
+            current={"ignore": list(current.directories)},
+        )
+    state = load_effective_state(document, trash=prepared.trash_dir)
+    # 只关心「预览时还没处置、现在却已处置/已忽略」的组。预览时本就跳过
+    # 的组不在 items 里，因此直接与令牌里的 groupId 求交即可。
+    handled = state.skip_ids() & frozenset(item.group_id for item in token.items)
+    if handled:
+        raise ContractError(
+            ErrorCode.PLAN_CHANGED,
+            "计划中的组在预览后已被处置或忽略，请重新预览",
+            current={"groupIds": sorted(handled)},
+        )
+
+
 def create_app(
     manager: ScanTaskManager | None = None,
     disposal: DisposalTaskManager | None = None,
@@ -219,6 +380,7 @@ def create_app(
     app = FastAPI(title="dupfind web", version=__version__, docs_url=None, redoc_url=None)
     app.state.manager = manager
     app.state.disposal = disposal
+    app.state.plans = PreparedPlanStore()
     app.state.ignore_path = Path(ignore_path) if ignore_path is not None else default_ignore_path()
     allowed_hosts = allowed_hosts_for(bind_host)
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -238,6 +400,27 @@ def create_app(
     @app.exception_handler(ContractError)
     def _contract_error(_: Request, exc: ContractError) -> JSONResponse:
         return JSONResponse(status_code=exc.http_status, content=exc.body)
+
+    @app.exception_handler(RequestValidationError)
+    def _validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
+        """请求体/查询参数形状不对也走契约错误体（§10）。
+
+        FastAPI 默认返回 ``{"detail":[{loc,msg,type},...]}``，前端 ``api()``
+        取不到 ``detail.message``，只能显示「请求失败（422）」。这里挑第一条
+        错误转成 ``{code,message,current}``，其余字段放 ``current.errors``。
+        """
+        errors = exc.errors()
+        first = errors[0] if errors else {}
+        loc = ".".join(str(part) for part in first.get("loc", ()))
+        message = first.get("msg") or "请求参数不合法"
+        if loc:
+            message = f"{loc}: {message}"
+        error = ContractError(
+            ErrorCode.CONFIG_INVALID,
+            message,
+            current={"errors": [{"loc": list(item.get("loc", ())), "msg": item.get("msg")} for item in errors]},
+        )
+        return JSONResponse(status_code=error.http_status, content=error.body)
 
     def _load_ignore() -> IgnoreList:
         try:
@@ -295,6 +478,28 @@ def create_app(
             raise HTTPException(status_code=404, detail="任务不存在")
         return task.snapshot()
 
+    @app.get("/api/tasks")
+    def read_tasks(limit: int = Query(20, ge=1, le=100)) -> dict[str, object]:
+        """扫描与处置任务的只读快照，供页面刷新后接管仍在跑/刚结束的任务。
+
+        两个任务管理器都只活在本进程内存里：重启后这里会是空列表，前端
+        据此显示「没有正在进行的任务」，而不是假装还有一个进度条。
+        列表只给摘要字段；要逐组结果请按 id 查 ``/api/disposal/{id}``。
+        """
+        return {
+            "scan": [_task_summary(task) for task in manager.snapshots(limit)],
+            "disposal": [_task_summary(task) for task in disposal.snapshots(limit)],
+        }
+
+    @app.get("/api/reports")
+    def read_reports(limit: int = Query(DEFAULT_REPORT_LIMIT, ge=1, le=MAX_REPORT_LIMIT)) -> dict[str, object]:
+        """``reportDir`` 下的报告列表，按修改时间倒序。
+
+        只列文件元数据、不解析内容：首屏要快，而用户此刻只需要知道
+        「哪几份结果还在、什么时候扫的」。解析交给 ``/api/report``。
+        """
+        return list_reports(manager.report_dir, limit=limit)
+
     @app.post("/api/scan/{task_id}/cancel")
     def cancel_scan(task_id: str) -> dict[str, object]:
         task = manager.get(task_id)
@@ -342,40 +547,180 @@ def create_app(
 
     @app.post("/api/apply/preview")
     def apply_preview(payload: PreviewPayload) -> dict[str, object]:
-        """执行前预览：不写任何文件。"""
-        document = _load_document(payload.reportPath)
-        _require_fresh_report(Path(os.path.abspath(payload.reportPath)), document)
+        """执行前预览：不写任何文件，同时冻结一份计划令牌。
+
+        预览是唯一能生成计划的地方：报告内容、忽略清单、隔离区里的已处置
+        状态都在这一刻定下来，并随令牌一起存进服务端。``/api/apply`` 只认
+        这份令牌，不再接受「报告 + 策略」重新推导。
+        """
+        if payload.groupIds is not None and len(payload.groupIds) > MAX_BATCH_GROUPS:
+            raise ContractError(
+                ErrorCode.BATCH_LIMIT_EXCEEDED,
+                f"一次最多处置 {MAX_BATCH_GROUPS} 组，请分批处理",
+                current={"groups": len(payload.groupIds), "limit": MAX_BATCH_GROUPS},
+            )
+        report_path = _validate_report_path(payload.reportPath)
+        try:
+            # 一次读盘同时得到内容与指纹：解析用的字节与 sha256 是同一份，
+            # 不存在「解析到旧内容、摘要算新文件」的窗口。
+            snapshot, document = load_report_snapshot(report_path)
+        except ReportError as exc:
+            raise ContractError(ErrorCode.REPORT_INVALID, f"报告格式非法：{exc}") from exc
+        if document.partial:
+            raise ContractError(
+                ErrorCode.REPORT_PARTIAL,
+                "这次扫描没有完成，只能查看结果，不能清理",
+            )
+        _require_fresh(snapshot)
         options = _prepare_options(payload, document)
         try:
-            preview = build_preview(document, options, payload.groupIds)
+            plan = build_plan(document, options, payload.groupIds)
+            preview = build_preview(document, options, payload.groupIds, plan=plan)
         except ExecutionError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return preview.to_dict()
+            # build_plan 的拒绝原因都是「这份报告/参数不能处置」，
+            # 用稳定机器码让前端按码给文案，而不是解析中文
+            raise ContractError(ErrorCode.REPORT_INVALID, str(exc)) from exc
+        body = preview.to_dict()
+        body["planId"] = None
+        body["planToken"] = None
+        body["planExpiresInSeconds"] = PLAN_TOKEN_TTL_SECONDS
+        if not plan.groups:
+            # 没有可执行组时不签发令牌：空令牌不能构造，执行端也无事可做
+            return body
+        token = build_plan_token(
+            document,
+            plan,
+            report=snapshot.fingerprint,
+            protection=current_protection_version(),
+        )
+        prepared = PreparedPlan(
+            token=token,
+            report_path=str(document.path),
+            trash_dir=options.trash_dir,
+            keep_mode=options.keep_mode,
+            min_savings=options.min_savings,
+            verify_content=options.verify_content,
+            group_ids=tuple(sorted(group.group_id for group in plan.groups)),
+            ignore_dirs=tuple(options.ignore.directories) if options.ignore is not None else (),
+            ignore=options.ignore,
+            sample_size=options.sample_size,
+        )
+        app.state.plans.put(prepared)
+        body["planId"] = prepared.plan_id
+        body["planToken"] = token.to_dict()
+        return body
 
     @app.post("/api/apply")
     def apply_start(payload: ApplyPayload) -> dict[str, object]:
-        document = _load_document(payload.reportPath)
-        _require_fresh_report(Path(os.path.abspath(payload.reportPath)), document)
-        options = _prepare_options(payload, document)
-        options.verify_content = payload.verifyContent
-        options.dry_run = False
+        """执行预览冻结的计划。
 
-        try:
-            preview = build_preview(document, options, payload.groupIds)
-        except ExecutionError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        if preview.fileCount == 0:
-            raise HTTPException(status_code=400, detail="没有可处置的文件")
-        # 规模超过阈值时必须显式确认 —— 与 CLI 的 DELETE 二次确认同等对待
-        if preview.requiresConfirmation and not payload.confirm:
-            raise HTTPException(
-                status_code=409,
-                detail=f"本次将移动 {preview.fileCount} 个文件、释放 {preview.freedText}，需要确认后再执行",
+        校验顺序固定为「先便宜、后昂贵、全部在取锁/起线程之前」：
+        令牌存在 → 令牌自洽 → 与预置上下文一致 → 报告未变 → 仍新鲜 →
+        保护与忽略清单未变 → 计划能按令牌重建 → 规模确认。任何一步失败都
+        保证磁盘零变化。
+        """
+        if not payload.planId or payload.planToken is None:
+            raise ContractError(
+                ErrorCode.PREVIEW_REQUIRED,
+                "请先预览并核对要移动的文件，再执行处置",
+            )
+        prepared = app.state.plans.get(payload.planId)
+        if prepared is None:
+            # 过期与被容量淘汰都走同一个码：契约里没有「计划不存在」，
+            # 用户能做的也只有重新预览。
+            raise ContractError(
+                ErrorCode.PREVIEW_REQUIRED,
+                "预览已过期或已被新的预览替换，请重新预览",
             )
         try:
-            task = disposal.start_apply(document, options, payload.groupIds)
+            token = PlanToken.from_dict(payload.planToken)
+        except ContractError as exc:
+            raise ContractError(ErrorCode.PLAN_CHANGED, f"计划令牌无效：{exc.message}") from exc
+        if not _payload_matches(prepared, token):
+            raise ContractError(
+                ErrorCode.PLAN_CHANGED,
+                "执行请求的计划与预览时保存的不一致，请重新预览",
+            )
+        try:
+            snapshot, document = load_report_snapshot(prepared.report_path)
+        except ContractError as exc:
+            # 报告不存在/格式非法/正在改写都保留原码：它们各有独立文案与
+            # 前端动作（选择其它结果 / 重新扫描 / 稍后重试），统一成
+            # report_changed 会让用户重扫一份其实没变的报告。
+            if exc.code in (ErrorCode.REPORT_MISSING, ErrorCode.REPORT_INVALID, ErrorCode.REPORT_CHANGING):
+                raise
+            raise ContractError(ErrorCode.REPORT_CHANGED, "报告无法读取，请重新预览") from exc
+        except ReportError as exc:
+            raise ContractError(ErrorCode.REPORT_INVALID, f"报告格式非法：{exc}") from exc
+        _require_same_report(token.report, snapshot.fingerprint)
+        _require_fresh(snapshot)
+        if document.partial:
+            raise ContractError(
+                ErrorCode.REPORT_PARTIAL,
+                "这次扫描没有完成，只能查看结果，不能清理",
+            )
+        protection = current_protection_version()
+        if not protection.same_as(token.protection):
+            raise ContractError(
+                ErrorCode.PLAN_CHANGED,
+                "保护策略已变化，请重新预览",
+                current=protection.to_dict(),
+            )
+        # 预览之后，别的标签页/第二个窗口可能改了忽略清单或处置了组。
+        # 这些变化不会体现在报告指纹里，但会让令牌里的路径变成「用户刚
+        # 明确排除的文件」—— 必须重新预览，绝不能照旧计划移动。
+        _require_unchanged_scope(document, prepared, token, app.state.ignore_path)
+        plan = plan_from_token(document, token, trash=prepared.trash_dir, ignore=prepared.ignore)
+        if plan.group_count == 0:
+            # 令牌至少 1 组、plan_from_token 要么 append 要么抛错，这里实际
+            # 不可达；保留是为了不让未来改动悄悄产出空计划去执行
+            raise ContractError(
+                ErrorCode.PLAN_CHANGED,
+                "这份计划没有可处置的文件，请重新选择要清理的组",
+            )
+        # 规模超过阈值时必须显式确认 —— 与 CLI 的 DELETE 二次确认同等对待
+        if plan_requires_confirmation(plan) and not payload.confirm:
+            raise ContractError(
+                ErrorCode.PREVIEW_REQUIRED,
+                f"本次将移动 {plan.file_count} 个文件、释放 {format_size(plan.freed_bytes)}，需要确认后再执行",
+                # 与「令牌过期/缺失」共用 preview_required，靠这个标记让前端
+                # 区分「去预览」和「在预览弹窗里输入 DELETE」。
+                current={"confirmRequired": True},
+            )
+        options = _prepared_options(prepared)
+        # 隔离区被占用时提前返回：这是「稍后再试」，不该让用户的预览作废。
+        # 必须同时探测锁文件（is_busy），否则跨进程占用会在消耗计划之后才
+        # 由 start_apply 报出来，用户被迫重新预览。
+        try:
+            busy = disposal.is_busy(prepared.trash_dir)
+        except TrashError as exc:
+            # 隔离区不可用（无权限/盘符无效/父目录建不了）不是「稍后再试」：
+            # 报 trash_invalid 让用户换目录，而不是等一个永远不会结束的任务。
+            raise ContractError(ErrorCode.TRASH_INVALID, str(exc), current={"trash": prepared.trash_dir}) from exc
+        if busy:
+            raise ContractError(
+                ErrorCode.TRASH_BUSY,
+                f"该隔离区已有任务在执行，请等它结束后再试：{prepared.trash_dir}",
+            )
+        # 所有校验都通过后才原子占用计划：缺 confirm 之类的失败不能让用户
+        # 被迫重新预览；并发双击则只有一个请求能拿到这份计划。
+        if app.state.plans.claim(prepared.plan_id) is None:
+            raise ContractError(
+                ErrorCode.PLAN_CHANGED,
+                "这份计划已被执行或已过期，请重新预览",
+            )
+        try:
+            task = disposal.start_apply(document, options, None, plan=plan)
         except TrashBusy as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+            # 跨进程抢锁失败（CLI 或第二个实例）同样是「稍后再试」：计划放回去。
+            # 用 restore 而非 put：回存不能重置 TTL，否则快过期的计划凭空续命。
+            app.state.plans.restore(prepared)
+            raise ContractError(ErrorCode.TRASH_BUSY, str(exc)) from exc
+        except BaseException:
+            # 起线程前的意外失败：计划已在 claim 时被消耗，必须放回去，
+            # 否则用户被迫重新预览。
+            app.state.plans.restore(prepared)
+            raise
         return task.snapshot()
 
     @app.get("/api/disposal/{task_id}")
