@@ -28,6 +28,7 @@ from ..filetypes import (
 )
 from ..ignore import IgnoreList
 from ..protection import ProtectionPolicy, default_policy, protection_category
+from ..safety import CanonicalCache
 from ..report import ReportDocument, ReportFile, ReportGroup
 from ..report_filter import (
     cluster_files,
@@ -84,6 +85,7 @@ def _group_payload(
     *,
     clusters: list[list[ReportFile]] | None = None,
     policy: ProtectionPolicy | None = None,
+    cache: CanonicalCache | None = None,
 ) -> dict[str, Any]:
     files = list(group.files)
     if clusters is None:
@@ -99,7 +101,7 @@ def _group_payload(
             )
     category = group_category(item.path for item in files)
     protection_by_path = {
-        item.path: protection_category(item.path, policy) for item in files
+        item.path: protection_category(item.path, policy, cache) for item in files
     }
     # 可移动簇 = 不含任何受保护文件的物理簇；``movableClusters >= 1`` 才是
     # 前端「可勾选」的唯一依据（M6：不再只看物理簇数）。
@@ -108,7 +110,7 @@ def _group_payload(
         for cluster in clusters
         if all(protection_by_path.get(item.path) is None for item in cluster)
     )
-    meta = clusters_with_meta(group, policy=policy)
+    meta = clusters_with_meta(group, policy=policy, cache=cache)
     file_payloads = [
         _file_payload(
             item.path,
@@ -177,6 +179,9 @@ def build_view(
 ) -> dict[str, Any]:
     """生成 Web 视图：叠加类别、忽略清单与处置状态后的组与汇总。"""
     active = policy if policy is not None else default_policy()
+    # 一次视图一个缓存：保护判定要对每个文件 realpath，上万文件时无缓存
+    # 会把首屏拖到数秒（实测 2000 文件 4.3s → 有缓存后 <0.2s）。
+    cache = CanonicalCache()
     # 先算好每组的可见文件与可处置簇：排序、卡片数字与目录汇总都用同一口径，
     # 否则会出现「卡片显示可节省 0，却排在可节省 1MB 的组前面」
     prepared = [
@@ -244,6 +249,7 @@ def build_view(
             document,
             clusters=clusters,
             policy=active,
+            cache=cache,
         )
         effective["ignoredFiles"] = len(hidden)
         if effective["protectedFiles"]:

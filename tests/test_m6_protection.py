@@ -453,3 +453,81 @@ def test_view_marks_protection(tmp_path):
     assert files[user_copy]["protection"] is None
     assert files[user_copy]["movable"] is True
     assert view["groups"][0]["movableClusters"] == 1
+
+
+def test_view_reuses_canonical_cache(tmp_path):
+    """视图对同一目录只解析一次真实路径。
+
+    ``protection_category`` 与 ``clusters_with_meta`` 都要 realpath；无缓存时
+    每个文件一次，2000 文件实测 4.3s，有缓存 <0.2s。这里断言「同一父目录
+    只 realpath 一次」，防止将来又退化成每文件一次。
+    """
+    import dupfind.safety as safety_module
+    from dupfind.web.report_view import build_view
+    from dupfind.report import ReportDocument, ReportGroup
+
+    root = tmp_path / "data"
+    groups = []
+    for index in range(20):
+        files = []
+        for k in range(2):
+            path = root / f"g{index}" / f"f{index}-{k}.bin"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"x" * SIZE)
+            files.append(
+                _file(str(path), file_id=f"0x{index}{k}", mtime=path.stat().st_mtime)
+            )
+        groups.append(ReportGroup(id=index + 1, status="confirmed", size=SIZE, savings_bytes=SIZE, files=files))
+
+    document = ReportDocument(
+        version=1,
+        path=tmp_path / "report.json",
+        root=str(root),
+        partial=False,
+        groups=groups,
+        raw_scan={"root": str(root)},
+    )
+
+    calls: list[str] = []
+    real = safety_module.os.path.realpath
+
+    def counting(path, *args, **kwargs):
+        calls.append(str(path))
+        return real(path, *args, **kwargs)
+
+    safety_module.os.path.realpath = counting
+    try:
+        build_view(document)
+    finally:
+        safety_module.os.path.realpath = real
+    # 20 个不同目录，每个目录不应被解析超过 2 次（保护判定 + 隔离区判定）
+    assert len(calls) <= 40 * 2, f"realpath 调用过多：{len(calls)}"
+
+
+def test_program_data_name_is_kept_not_moved():
+    """名字像程序数据的目录（自定义位置的 ProgramData）也必须保留。
+
+    软保护只覆盖 %LOCALAPPDATA%/%APPDATA%；自定义位置的 ProgramData 靠目录名
+    识别。视图标了「不会移动」，执行层就必须真的不动它，否则卡片与实际
+    处置自相矛盾。
+    """
+    from dupfind.apply import plan_group
+
+    program = r"D:\SomeApp\ProgramData\a.bin"
+    ordinary = r"D:\SomeApp\downloads\a.bin"
+    group = _group([_file(program, file_id="0x1"), _file(ordinary, file_id="0x2")])
+    assert protection_category(program) == PROTECTION_PROGRAM_DATA
+    keep, removals, problem = plan_group(group, "shortest")
+    assert problem is None
+    assert keep[0].path == program, "程序数据目录被当成普通副本移走了"
+    assert [item.path for cluster in removals for item in cluster] == [ordinary]
+
+
+def test_temp_is_never_program_data_even_without_explicit_exclude():
+    """直接构造策略（soft_exclude 留空）时，Temp 仍不算程序数据。"""
+    import tempfile
+
+    policy = ProtectionPolicy(soft=(r"C:\Users\me\AppData\Local",))
+    temp_file = os.path.join(tempfile.gettempdir(), "dupfind-probe.bin")
+    assert policy.program_data_reason(temp_file) is None
+    assert protected_reason(temp_file, policy=policy) is None

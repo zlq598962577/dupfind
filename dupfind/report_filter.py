@@ -150,11 +150,15 @@ def clusters_with_meta(
     policy=None,
     trash: str | None = None,
     ignore: IgnoreList | None = None,
+    cache=None,
 ) -> GroupMeta:
     """逐簇标注保护/隔离区/忽略状态，并算出每个 keeper 的可释放量。
 
     这是视图与预览共用的唯一聚簇实现：卡片上的「推荐保留」「可释放」必须
     与 ``build_plan`` 的执行结果同源，不能各算一遍。
+
+    ``cache`` 是 ``safety.CanonicalCache``：批量调用方（一次视图/一次预览）
+    必须传入，否则每个文件都要一次 realpath。
     """
     from .apply import choose_keep, plan_group
     from .protection import default_policy, protected_reason
@@ -163,7 +167,7 @@ def clusters_with_meta(
     meta = GroupMeta(group_id=group.id)
     clusters = cluster_files(group.files)
     for cluster in clusters:
-        reasons = [protected_reason(item.path, policy=active) for item in cluster]
+        reasons = [protected_reason(item.path, cache, active) for item in cluster]
         protected = next((reason for reason in reasons if reason is not None), None)
         in_trash = _cluster_in_trash(cluster, trash)
         ignored = bool(ignore is not None and any(ignore.contains(item.path) for item in cluster))
@@ -181,7 +185,7 @@ def clusters_with_meta(
         return meta
 
     keep, removals, problem = plan_group(
-        group, "shortest", trash=trash, policy=active
+        group, "shortest", trash=trash, policy=active, cache=cache
     )
     if problem is not None:
         meta.block_reason = problem

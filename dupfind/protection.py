@@ -131,6 +131,13 @@ class ProtectionPolicy:
     #: 软保护里要挖掉的子树（默认 Temp）；不算「程序数据」，可正常清理。
     soft_exclude: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        # 直接构造（测试/内部调用）时 soft_exclude 常被留空；但「Temp 不是
+        # 程序数据」是产品语义而非配置，留空会让 %TEMP% 下的文件被判成
+        # 程序数据而永远动不了。这里回落到环境里的 Temp。
+        if not self.soft_exclude:
+            object.__setattr__(self, "soft_exclude", _dedupe(_env_soft_exclude(None)))
+
     def _effective_soft(self) -> tuple[str, ...]:
         if not self.enabled:
             return ()
@@ -171,10 +178,7 @@ class ProtectionPolicy:
         reason = self.soft_reason(path, cache)
         if reason is not None:
             return reason
-        for part in str(path).split(ntpath.sep):
-            if part.lower() in PROGRAM_DATA_DIR_NAMES:
-                return f"程序数据目录({part})"
-        return None
+        return _program_data_name_reason(path)
 
     def scan_skip_reason(self, path: str, cache: CanonicalCache | None = None) -> str | None:
         return _subtree_reason(path, self._effective_scan_skip(), "默认不扫描目录", cache)
@@ -267,13 +271,30 @@ def reset_default_policy() -> None:
     _DEFAULT = None
 
 
+def _program_data_name_reason(path: str) -> str | None:
+    """路径里有 ``AppData``/``ProgramData``/``Program Files`` 这类目录名。
+
+    与软保护的差别：软保护来自环境变量（``%LOCALAPPDATA%``），这条只看名字，
+    因此自定义位置的程序数据目录（``D:\\SomeApp\\ProgramData``）也能识别。
+    """
+    for part in str(path).split(ntpath.sep):
+        if part.lower() in PROGRAM_DATA_DIR_NAMES:
+            return f"程序数据目录({part})"
+    return None
+
+
 def protected_reason(
     path: str, cache: CanonicalCache | None = None, policy: ProtectionPolicy | None = None
 ) -> str | None:
-    """硬保护 + 软保护的合并判定；硬保护优先。
+    """硬保护 + 软保护 + 程序数据目录的合并判定；前者优先。
 
     与 ``safety.protected_reason`` 的分工：那个只看系统目录（不可配置），
-    这个额外叠加软保护。``apply`` 与视图都必须走这里，避免两处判定不一致。
+    这个额外叠加软保护与程序数据。``apply`` 与视图都必须走这里，避免
+    「视图标了不可移动、执行却把它移走」这种自相矛盾。
+
+    程序数据（``AppData``/``ProgramData``/``Program Files`` 目录名）与软保护
+    同样受 ``enabled`` 控制：``enabled=False`` 是 CLI/配置层的排障开关，
+    Web 不提供入口。
     """
     from .safety import protected_reason as hard_reason
 
@@ -281,19 +302,30 @@ def protected_reason(
     if reason is not None:
         return reason
     active = policy if policy is not None else default_policy()
-    return active.soft_reason(path, cache)
+    # 走 program_data_reason 而不是裸的名字匹配：它会先排除 Temp/豁免子树，
+    # 否则 %LOCALAPPDATA%\Temp 下的文件（测试与临时目录的常态）会被误判成
+    # 程序数据而永远动不了。
+    return active.program_data_reason(path, cache)
 
 
-def protection_category(path: str, policy: ProtectionPolicy | None = None) -> str | None:
-    """视图用的保护类别：hard / soft / program_data / None。"""
+def protection_category(
+    path: str,
+    policy: ProtectionPolicy | None = None,
+    cache: CanonicalCache | None = None,
+) -> str | None:
+    """视图用的保护类别：hard / soft / program_data / None。
+
+    ``cache`` 必须由批量调用方传入（例如一次 ``build_view`` 一个实例）：
+    每次判定都要 ``realpath``，上万文件时无缓存会拖到数秒。
+    """
     from .safety import protected_reason as hard_reason
 
-    if hard_reason(path) is not None:
+    if hard_reason(path, cache) is not None:
         return PROTECTION_HARD
     active = policy if policy is not None else default_policy()
-    if active.soft_reason(path) is not None:
+    if active.soft_reason(path, cache) is not None:
         return PROTECTION_SOFT
-    if active.program_data_reason(path) is not None:
+    if active.program_data_reason(path, cache) is not None:
         return PROTECTION_PROGRAM_DATA
     return None
 
