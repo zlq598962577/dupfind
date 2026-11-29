@@ -40,7 +40,7 @@ from ..restore import (
 )
 from ..safety import CanonicalCache, canonical
 from ..trash import TrashBusy, TrashError, TrashLock
-from ..units import format_size
+from ..units import format_size, iso_from_mtime
 from ..win32 import long_path
 
 MAX_TASKS = 20
@@ -188,9 +188,17 @@ def build_preview(
     document: ReportDocument,
     options: ApplyOptions,
     group_ids: list[int] | None = None,
+    *,
+    plan: DisposalPlan | None = None,
 ) -> PreviewPayload:
-    """算出预览；不写任何文件。"""
-    plan = build_plan(document, options, group_ids)
+    """算出预览；不写任何文件。
+
+    ``plan`` 允许调用方传入已经算好的计划：预览端点要同时生成计划令牌，
+    重算一次 ``build_plan`` 不仅慢，还可能因为磁盘状态在两次调用之间变化
+    而让「预览数字」与「令牌内容」不一致。
+    """
+    if plan is None:
+        plan = build_plan(document, options, group_ids)
     buckets, extensions, extension_bytes = _aggregate(document, plan)
     file_count = plan.file_count
     freed = plan.freed_bytes
@@ -299,6 +307,9 @@ class DisposalTask:
             "trash": self.trash,
             "reportPath": self.report_path,
             "durationMs": int(elapsed * 1000),
+            # 与扫描任务一致：刷新后接管时前端需要绝对时间，而不是只相对耗时
+            "startedAt": _iso(self.started_at),
+            "finishedAt": _iso(self.finished_at),
             "handledGroupIds": list(self.handled_group_ids),
             "partialGroupIds": list(self.partial_group_ids),
             "remainingGroupIds": list(self.remaining_group_ids),
@@ -329,6 +340,30 @@ class DisposalTaskManager:
             if not self._tasks:
                 return None
             return max(self._tasks.values(), key=lambda task: task.started_at)
+
+    def snapshots(self, limit: int = MAX_TASKS) -> list[dict[str, Any]]:
+        """最近的任务快照，按开始时间倒序；与 ``ScanTaskManager.snapshots`` 同形。"""
+        with self._lock:
+            tasks = sorted(self._tasks.values(), key=lambda task: task.started_at, reverse=True)
+            tasks = tasks[: max(1, int(limit))]
+        return [task.snapshot() for task in tasks]
+
+    def is_busy(self, trash: str) -> bool:
+        """隔离区是否正被占用。
+
+        同时看两处：本进程里仍有 running 任务，或锁文件被别的进程（CLI /
+        第二个实例）独占。只用 ``running_for`` 会漏掉后者 —— 那样 /api/apply
+        会在消耗掉计划之后才在 start_apply 里报 trash_busy，用户被迫重新预览。
+        """
+        if self.running_for(trash) is not None:
+            return True
+        probe = TrashLock(trash)
+        try:
+            probe.acquire()
+        except TrashBusy:
+            return True
+        probe.release()
+        return False
 
     def running_for(self, trash: str) -> DisposalTask | None:
         """同一隔离区上仍在跑的任务（本进程内）。"""
@@ -382,39 +417,68 @@ class DisposalTaskManager:
         document: ReportDocument,
         options: ApplyOptions,
         group_ids: list[int] | None,
+        *,
+        plan: DisposalPlan | None = None,
     ) -> DisposalTask:
         task, lock = self._claim("apply", options.trash_dir, str(document.path))
-        thread = threading.Thread(
-            target=self._run_apply,
-            args=(task, document, options, group_ids, lock),
-            name=f"dupfind-apply-{task.id[:8]}",
-            daemon=True,
-        )
-        thread.start()
+        try:
+            thread = threading.Thread(
+                target=self._run_apply,
+                args=(task, document, options, group_ids, lock, plan),
+                name=f"dupfind-apply-{task.id[:8]}",
+                daemon=True,
+            )
+            thread.start()
+        except BaseException:
+            # 线程没能起来时锁还握在手里：不释放会让这个隔离区永久 busy，
+            # 任务也会永远停在 running。
+            task.error = "无法启动后台任务"
+            task.phase = "done"
+            task.finished_at = time.time()
+            task.state = "failed"
+            lock.release()
+            raise
         return task
 
     def start_restore(
         self, target: str, options: RestoreOptions, *, report_path: str = ""
     ) -> DisposalTask:
         task, lock = self._claim("restore", target, report_path)
-        thread = threading.Thread(
-            target=self._run_restore,
-            args=(task, target, options, lock),
-            name=f"dupfind-restore-{task.id[:8]}",
-            daemon=True,
-        )
-        thread.start()
+        try:
+            thread = threading.Thread(
+                target=self._run_restore,
+                args=(task, target, options, lock),
+                name=f"dupfind-restore-{task.id[:8]}",
+                daemon=True,
+            )
+            thread.start()
+        except BaseException:
+            # 与 start_apply 一致：线程没能起来时必须放锁，否则该隔离区永久 busy
+            task.error = "无法启动后台任务"
+            task.phase = "done"
+            task.finished_at = time.time()
+            task.state = "failed"
+            lock.release()
+            raise
         return task
 
     def start_empty(self, trash: str, options: EmptyOptions) -> DisposalTask:
         task, lock = self._claim("empty", trash)
-        thread = threading.Thread(
-            target=self._run_empty,
-            args=(task, trash, options, lock),
-            name=f"dupfind-empty-{task.id[:8]}",
-            daemon=True,
-        )
-        thread.start()
+        try:
+            thread = threading.Thread(
+                target=self._run_empty,
+                args=(task, trash, options, lock),
+                name=f"dupfind-empty-{task.id[:8]}",
+                daemon=True,
+            )
+            thread.start()
+        except BaseException:
+            task.error = "无法启动后台任务"
+            task.phase = "done"
+            task.finished_at = time.time()
+            task.state = "failed"
+            lock.release()
+            raise
         return task
 
     # --- 执行 -------------------------------------------------------
@@ -426,6 +490,7 @@ class DisposalTaskManager:
         options: ApplyOptions,
         group_ids: list[int] | None,
         lock: TrashLock,
+        plan: DisposalPlan | None = None,
     ) -> None:
         # execute_plan 会逐组打印处置明细（CLI 需要）；Web 下收进线程局部缓冲区，
         # 避免污染服务端日志，也不会像 redirect_stdout 那样改全局 sys.stdout。
@@ -433,12 +498,14 @@ class DisposalTaskManager:
         # 这个对象里。拿不到它就会向用户报「移动 0 个」，而文件其实在隔离区，
         # 用户既不知道要还原，也可能直接去清空。
         stats = ApplyStats()
-        plan = None
         # 终态（succeeded/failed/cancelled）直到 finally 复制完统计后才发布：
         # 否则轮询可能先看到「成功、移动 0 个」，前端会失去还原入口
         outcome = "failed"
         try:
-            plan = build_plan(document, options, group_ids)
+            # 计划要么来自预览令牌（只认这一份），要么在这里现算（CLI 等价调用）。
+            # 给了计划就绝不重算：否则用户在预览里改的 keeper 会被执行端悄悄覆盖。
+            if plan is None:
+                plan = build_plan(document, options, group_ids)
             task.total_groups = plan.group_count
             task.phase = "applying"
             if plan.group_count == 0:
@@ -459,6 +526,16 @@ class DisposalTaskManager:
                     task.message = f"已停止：完成 {len(stats.processed_group_ids)} / {plan.group_count} 组"
                 elif stats.failed_files:
                     task.error = f"{stats.failed_files} 个文件移动失败"
+                elif stats.moved_files == 0 and stats.skipped_files:
+                    # 预览说「会移动 N 个」，执行却一个都没动：文件在预览后被
+                    # 改过（mtime/大小/内容）、被移走或进了受保护目录，预检把
+                    # 它们全跳过了。必须说清楚，否则用户看到「完成、移动 0 个」
+                    # 会以为工具坏了，或者以为已经清理干净。
+                    outcome = "succeeded"
+                    task.message = (
+                        f"没有移动任何文件：{stats.skipped_files} 个文件在执行前复核时被跳过"
+                        "（可能在预览后已被修改、移动或位于受保护目录），请重新扫描后再处置"
+                    )
                 else:
                     outcome = "succeeded"
         except (ExecutionError, TrashError, RestoreError, OSError) as exc:
@@ -587,6 +664,16 @@ class DisposalTaskManager:
             task.finished_at = time.time()
             task.state = outcome
             lock.release()
+
+
+def _iso(timestamp: float | None) -> str | None:
+    """任务时间戳转本地 ISO；未结束/非法值为 null，绝不让它拖垮整个快照。"""
+    if timestamp is None:
+        return None
+    try:
+        return iso_from_mtime(timestamp)
+    except (OSError, OverflowError, ValueError):
+        return None
 
 
 def _failure_detail(output: str, limit: int = 5) -> str:

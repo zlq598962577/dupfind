@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -132,7 +133,23 @@ def load_report(path: str | Path) -> ReportDocument:
         raise ReportError(f"无法读取报告: {exc}") from exc
     except ValueError as exc:
         raise ReportError(f"报告不是合法 JSON: {exc}") from exc
+    return parse_report(raw, report_path)
 
+
+def load_report_bytes(data: bytes, path: str | Path) -> ReportDocument:
+    """从已读出的字节解析报告。
+
+    报告指纹必须描述「读到的这份内容」，所以调用方一次读盘、一次解析：
+    先解析再单独算摘要会留下「解析到旧内容、摘要算新文件」的窗口。
+    """
+    try:
+        raw = json.loads(data)
+    except ValueError as exc:
+        raise ReportError(f"报告不是合法 JSON: {exc}") from exc
+    return parse_report(raw, Path(path))
+
+
+def parse_report(raw: Any, report_path: Path) -> ReportDocument:
     _require(isinstance(raw, dict), "报告根节点必须是对象")
     version = raw.get("version")
     # 必须是真正的整数：True == 1、1.0 == 1，用 == 比较会放过这两种写法

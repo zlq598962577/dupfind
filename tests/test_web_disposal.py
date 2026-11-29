@@ -324,6 +324,27 @@ def test_task_manager_records_failure(tmp_path, report_path):
 # ---------------------------------------------------------------------------
 
 
+def _preview_apply(client, report_path: Path, trash: Path, **extra):
+    """预览并返回 ``(preview, apply_payload)``。
+
+    执行端只认预览签发的计划令牌，所以测试也必须先预览 —— 这正是本批要
+    保证的链路，绕过去等于没测。
+    """
+    payload = {"reportPath": str(report_path), "keep": "shortest", "trash": str(trash)}
+    payload.update(extra)
+    preview = client.post("/api/apply/preview", json=payload)
+    assert preview.status_code == 200, preview.text
+    body = preview.json()
+    return body, {"planId": body.get("planId"), "planToken": body.get("planToken")}
+
+
+def _start_apply(client, report_path: Path, trash: Path, *, confirm: bool = True, **extra):
+    """预览 + 执行，返回执行请求的响应。"""
+    _, plan = _preview_apply(client, report_path, trash, **extra)
+    plan["confirm"] = confirm
+    return client.post("/api/apply", json=plan)
+
+
 def test_apply_preview_endpoint(client, report_path, tmp_path):
     response = client.post(
         "/api/apply/preview",
@@ -334,14 +355,16 @@ def test_apply_preview_endpoint(client, report_path, tmp_path):
     assert body["fileCount"] == 3
     assert body["keepMode"] == "shortest"
     assert body["dryRun"] is True
+    # 预览必须同时签发计划令牌：执行端只认这一份
+    assert body["planId"]
+    assert body["planToken"]["kind"] == "plan_token"
+    assert body["planToken"]["policy"] == "shortest"
+    assert body["planExpiresInSeconds"] == 1800
 
 
 def test_apply_endpoint_moves_files_and_reports_progress(client, report_path, data, tmp_path):
     trash = tmp_path / "trash"
-    response = client.post(
-        "/api/apply",
-        json={"reportPath": str(report_path), "keep": "shortest", "trash": str(trash), "confirm": True},
-    )
+    response = _start_apply(client, report_path, trash)
     assert response.status_code == 200, response.text
 
     task = _wait(client, response.json()["id"])
@@ -361,22 +384,115 @@ def test_apply_endpoint_requires_confirm_above_threshold(client, tmp_path):
     paths = [_write_file(root / f"dup-{index}.bin") for index in range(22)]
     report = _write_report(tmp_path, [paths])
 
-    response = client.post(
-        "/api/apply",
-        json={"reportPath": str(report), "keep": "shortest", "trash": str(tmp_path / "trash")},
-    )
+    response = _start_apply(client, report, tmp_path / "trash", confirm=False)
     assert response.status_code == 409, response.text
-    assert "需要确认" in response.json()["detail"]
+    assert "需要确认" in response.json()["detail"]["message"]
     assert not (tmp_path / "trash").exists(), "未确认时不得开始移动"
+
+    # 缺 confirm 不该消耗计划：同一份 planId 补上确认后可以直接重试
+    _, plan = _preview_apply(client, report, tmp_path / "trash")
+    refused = client.post("/api/apply", json={**plan, "confirm": False})
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["code"] == "preview_required"
+    assert not (tmp_path / "trash").exists(), "未确认时不得开始移动"
+
+    retried = client.post("/api/apply", json={**plan, "confirm": True})
+    assert retried.status_code == 200, retried.text
+    assert _wait(client, retried.json()["id"])["state"] == "succeeded"
 
 
 def test_apply_endpoint_rejects_empty_selection(client, report_path, tmp_path):
+    body, plan = _preview_apply(client, report_path, tmp_path / "trash", groupIds=[])
+    assert body["planId"] is None, "没有可执行组时不应签发令牌"
+    response = client.post("/api/apply", json={**plan, "confirm": True})
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "preview_required"
+
+
+def test_apply_endpoint_requires_preview(client, report_path, tmp_path):
+    """绕过预览直接执行必须被拒绝 —— 否则执行端又要自己推导计划。"""
     response = client.post(
         "/api/apply",
-        json={"reportPath": str(report_path), "groupIds": [], "trash": str(tmp_path / "trash")},
+        json={"reportPath": str(report_path), "keep": "shortest", "trash": str(tmp_path / "trash"), "confirm": True},
     )
-    assert response.status_code == 400
-    assert "没有可处置的文件" in response.json()["detail"]
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "preview_required"
+    assert not (tmp_path / "trash").exists()
+
+
+def test_apply_endpoint_rejects_unknown_plan(client, report_path, tmp_path):
+    _, plan = _preview_apply(client, report_path, tmp_path / "trash")
+    plan["planId"] = "0" * 32
+    response = client.post("/api/apply", json={**plan, "confirm": True})
+    assert response.status_code == 409, response.text
+    # 计划不存在 / 过期 / 被淘汰都只有「重新预览」这一个动作可做
+    assert response.json()["detail"]["code"] == "preview_required"
+
+
+def test_apply_endpoint_rejects_tampered_token(client, report_path, tmp_path):
+    """改了令牌里的 keeper，摘要就对不上，必须 plan_changed。"""
+    _, plan = _preview_apply(client, report_path, tmp_path / "trash")
+    token = json.loads(json.dumps(plan["planToken"]))
+    token["items"][0]["keepPath"] = str(tmp_path / "elsewhere.bin")
+    response = client.post("/api/apply", json={"planId": plan["planId"], "planToken": token, "confirm": True})
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "plan_changed"
+    assert not (tmp_path / "trash").exists()
+
+
+def test_apply_endpoint_previews_are_independent(client, report_path, tmp_path):
+    """两次预览各自持有一份计划；执行 A 不影响 B，且 A 的令牌只能成功一次。
+
+    多个标签页各自预览是正常场景，服务端不能互相踢掉对方的计划；真正要防的
+    是「同一份计划被执行两次」和「令牌内容被改」。
+    """
+    _, first = _preview_apply(client, report_path, tmp_path / "trash")
+    _, second = _preview_apply(client, report_path, tmp_path / "trash")
+    assert first["planId"] != second["planId"]
+    ok = client.post("/api/apply", json={**first, "confirm": True})
+    assert ok.status_code == 200, ok.text
+    _wait(client, ok.json()["id"])
+    replay = client.post("/api/apply", json={**first, "confirm": True})
+    assert replay.status_code == 409, replay.text
+    assert replay.json()["detail"]["code"] == "preview_required"
+
+
+def test_apply_endpoint_plan_is_single_use(client, report_path, tmp_path):
+    """同一份计划不能执行两次：双击不能把同一批文件移两遍。"""
+    _, plan = _preview_apply(client, report_path, tmp_path / "trash")
+    first = client.post("/api/apply", json={**plan, "confirm": True})
+    assert first.status_code == 200, first.text
+    _wait(client, first.json()["id"])
+    second = client.post("/api/apply", json={**plan, "confirm": True})
+    assert second.status_code == 409, second.text
+    assert second.json()["detail"]["code"] == "preview_required"
+
+
+def test_apply_endpoint_rejects_changed_report(client, report_path, data, tmp_path):
+    """预览后报告被改写，执行必须 report_changed，而不是按旧路径移动。"""
+    _, plan = _preview_apply(client, report_path, tmp_path / "trash")
+    payload = json.loads(report_path.read_text(encoding="utf-8"))
+    payload["scan"]["filesScanned"] += 1
+    report_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    response = client.post("/api/apply", json={**plan, "confirm": True})
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "report_changed"
+    assert (data / "docs" / "报告 - 副本.pdf").exists()
+
+
+def test_apply_endpoint_preserves_specific_error_codes(client, report_path, data, tmp_path):
+    """执行端不能把「报告被删」「格式非法」「正在改写」都归成 report_changed。
+
+    这三种情况各有独立文案与前端动作（选择其它结果 / 重新扫描 / 稍后重试），
+    合并会让用户去重扫一份其实没变的报告。
+    """
+    _, plan = _preview_apply(client, report_path, tmp_path / "trash")
+    report_path.unlink()
+    missing = client.post("/api/apply", json={**plan, "confirm": True})
+    assert missing.status_code == 404, missing.text
+    assert missing.json()["detail"]["code"] == "report_missing"
+    assert not (tmp_path / "trash").exists()
 
 
 def test_apply_endpoint_rejects_bad_keep_mode(client, report_path, tmp_path):
@@ -384,15 +500,13 @@ def test_apply_endpoint_rejects_bad_keep_mode(client, report_path, tmp_path):
         "/api/apply/preview",
         json={"reportPath": str(report_path), "keep": "oldest", "trash": str(tmp_path / "trash")},
     )
-    assert response.status_code == 400
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "invalid_keeper"
 
 
 def test_restore_endpoint_brings_files_back(client, report_path, data, tmp_path):
     trash = tmp_path / "trash"
-    applied = client.post(
-        "/api/apply",
-        json={"reportPath": str(report_path), "keep": "shortest", "trash": str(trash), "confirm": True},
-    )
+    applied = _start_apply(client, report_path, trash)
     assert applied.status_code == 200, applied.text
     assert _wait(client, applied.json()["id"])["state"] == "succeeded"
     assert not (data / "docs" / "报告 - 副本.pdf").exists()
@@ -415,10 +529,7 @@ def test_restore_endpoint_rejects_missing_trash(client, tmp_path):
 
 def test_empty_endpoint_requires_confirm(client, report_path, tmp_path):
     trash = tmp_path / "trash"
-    applied = client.post(
-        "/api/apply",
-        json={"reportPath": str(report_path), "keep": "shortest", "trash": str(trash), "confirm": True},
-    )
+    applied = _start_apply(client, report_path, trash)
     assert applied.status_code == 200, applied.text
     assert _wait(client, applied.json()["id"])["state"] == "succeeded"
 
@@ -446,10 +557,7 @@ def test_empty_endpoint_reports_which_file_failed(client, report_path, tmp_path)
     from dupfind.win32 import close_handle, open_exclusive
 
     trash = tmp_path / "trash"
-    applied = client.post(
-        "/api/apply",
-        json={"reportPath": str(report_path), "keep": "shortest", "trash": str(trash), "confirm": True},
-    )
+    applied = _start_apply(client, report_path, trash)
     assert applied.status_code == 200, applied.text
     assert _wait(client, applied.json()["id"])["state"] == "succeeded"
 
@@ -473,10 +581,7 @@ def test_disposal_state_endpoint_404(client):
 
 def test_meta_exposes_last_disposal(client, report_path, tmp_path):
     trash = tmp_path / "trash"
-    applied = client.post(
-        "/api/apply",
-        json={"reportPath": str(report_path), "keep": "shortest", "trash": str(trash), "confirm": True},
-    )
+    applied = _start_apply(client, report_path, trash)
     assert applied.status_code == 200, applied.text
     _wait(client, applied.json()["id"])
 
@@ -538,6 +643,42 @@ def test_concurrent_manifests_never_share_a_name(tmp_path):
     assert len(list(trash.glob("manifest-*.json"))) == 12
 
 
+def test_manifest_reserve_retries_through_delete_pending(tmp_path, monkeypatch):
+    """Windows 上 ``CREATE_NEW`` 撞上 delete-pending 会抛 PermissionError。
+
+    另一线程刚 ``save()`` 完正在删 journal 时，目标可能既打不开、``exists()``
+    也为 False。占名必须换下一个后缀重试，而不是把整次处置判失败。
+    """
+    import builtins
+
+    from dupfind.trash import Manifest
+
+    trash = tmp_path / "trash"
+    trash.mkdir()
+    calls = {"n": 0}
+    real_os_open = os.open
+
+    def flaky_open(path, flags, mode=0o777, *args, **kwargs):
+        # 前两次占名失败：模拟 Windows delete-pending（exists 也可能为 False）
+        if isinstance(path, str) and path.endswith(".journal") and calls["n"] < 2:
+            calls["n"] += 1
+            raise PermissionError(13, "Access is denied", path)
+        return real_os_open(path, flags, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", flaky_open)
+    try:
+        manifest = Manifest(str(trash), "report.json")
+        manifest.add(group_id=1, source=r"D:\a.txt", target=r"D:\t\a.txt", size=1)
+        manifest.save()
+    finally:
+        monkeypatch.setattr(os, "open", real_os_open)
+
+    assert calls["n"] == 2
+    assert manifest.path.endswith("-3.json"), manifest.path
+    assert Path(manifest.path).is_file()
+    assert builtins.open is not None
+
+
 def test_manifest_with_no_actions_leaves_nothing_behind(tmp_path):
     """占名用的空 journal 必须清掉，否则 restore 会多出一份空 manifest。"""
     from dupfind.trash import Manifest
@@ -553,16 +694,10 @@ def test_manifest_with_no_actions_leaves_nothing_behind(tmp_path):
 def test_trash_lock_blocks_second_task_on_same_trash(client, report_path, tmp_path):
     """同一隔离区不能同时跑两个任务（另一个可能是 CLI 或第二个 web 实例）。"""
     trash = tmp_path / "trash"
-    first = client.post(
-        "/api/apply",
-        json={"reportPath": str(report_path), "keep": "shortest", "trash": str(trash), "confirm": True},
-    )
+    first = _start_apply(client, report_path, trash)
     assert first.status_code == 200, first.text
 
-    second = client.post(
-        "/api/apply",
-        json={"reportPath": str(report_path), "keep": "newest", "trash": str(trash), "confirm": True},
-    )
+    second = _start_apply(client, report_path, trash, keep="newest")
     # 第一个可能已经结束；只有在它仍在跑时才要求 409
     if _wait(client, first.json()["id"])["state"] == "running":
         assert second.status_code == 409
@@ -646,10 +781,7 @@ def test_apply_reports_moved_files_even_when_it_fails_midway(tmp_path, report_pa
 
 
 def _apply_all(client, report_path: Path, trash: Path) -> dict:
-    response = client.post(
-        "/api/apply",
-        json={"reportPath": str(report_path), "keep": "shortest", "trash": str(trash), "confirm": True},
-    )
+    response = _start_apply(client, report_path, trash)
     assert response.status_code == 200, response.text
     task = _wait(client, response.json()["id"])
     assert task["state"] == "succeeded", task
@@ -1194,13 +1326,15 @@ def test_apply_preview_rejects_expired_report(client, report_path, tmp_path):
 
 
 def test_apply_rejects_expired_report_before_moving(client, report_path, data, tmp_path):
+    """过期报告连预览都不该签发令牌，执行端自然也无从开始。"""
     _age_report(report_path, 90000)
     trash = tmp_path / "trash"
     response = client.post(
-        "/api/apply",
-        json={"reportPath": str(report_path), "trash": str(trash), "confirm": True},
+        "/api/apply/preview",
+        json={"reportPath": str(report_path), "trash": str(trash)},
     )
     assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "report_expired"
     assert not trash.exists(), "过期报告不得开始移动文件"
     assert (data / "docs" / "报告 - 副本.pdf").exists()
 
@@ -1221,3 +1355,33 @@ def test_report_view_marks_expired_report_read_only(client, report_path):
     assert capabilities["canApply"] is False
     assert capabilities["canRestore"] is True
     assert capabilities["reason"] == "report_expired"
+
+
+def test_apply_reports_when_every_file_is_skipped_after_preview(client, report_path, data, tmp_path):
+    """预览后文件被改（mtime 变），执行会全部跳过 —— 必须给出说明。
+
+    否则用户看到的是「完成、移动 0 个、跳过 N 个」，既不知道原因，也可能
+    以为清理已经生效。这是「预览说移 N 个、实际 0 个」最容易被误读的形态。
+    """
+    _, plan = _preview_apply(client, report_path, tmp_path / "trash")
+    # 预览后碰一下所有待移动的文件（内容不变，只改 mtime），预检会判「修改时间已变化」
+    targets = [
+        data / "docs" / "报告 - 副本.pdf",
+        data / "docs" / "报告 - 副本(2).pdf",
+        data / "pics" / "照片 - 副本.zip",
+    ]
+    for target in targets:
+        stat = target.stat()
+        os.utime(target, (stat.st_atime + 100, stat.st_mtime + 100))
+
+    plan["confirm"] = True
+    response = client.post("/api/apply", json=plan)
+    assert response.status_code == 200, response.text
+    task = _wait(client, response.json()["id"])
+
+    assert task["state"] == "succeeded"
+    assert task["movedFiles"] == 0
+    assert task["skippedFiles"] > 0
+    assert task["message"], "全部跳过时必须说明原因，不能只报「完成」"
+    assert "没有移动任何文件" in task["message"]
+    assert all(target.exists() for target in targets), "被跳过的文件不能被移动"

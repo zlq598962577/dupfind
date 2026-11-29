@@ -14,6 +14,7 @@ from typing import Any
 from ..config import Config, ConfigError, load_config
 from ..pipeline import ScanOptions, ScanProgress, run_scan
 from ..report import build_report, write_report
+from ..units import iso_from_mtime
 
 MAX_TASKS = 20
 DEFAULT_THREADS = 4
@@ -23,6 +24,16 @@ DRIVE_FIXED = 3
 
 class TaskError(RuntimeError):
     pass
+
+
+def _iso(timestamp: float | None) -> str | None:
+    """任务时间戳转本地 ISO；未结束/非法值为 null，绝不让它拖垮整个快照。"""
+    if timestamp is None:
+        return None
+    try:
+        return iso_from_mtime(timestamp)
+    except (OSError, OverflowError, ValueError):
+        return None
 
 
 @dataclass
@@ -81,6 +92,10 @@ class ScanTask:
             "partial": self.partial,
             "error": self.error,
             "durationMs": int(elapsed * 1000),
+            # 刷新后接管任务时，前端要能显示「开始于几点」并判断是否已经
+            # 结束了很久；只给 durationMs 做不到。finishedAt 未结束时为 null。
+            "startedAt": _iso(self.started_at),
+            "finishedAt": _iso(self.finished_at),
             "minSize": self.min_size,
             "noHash": self.no_hash,
             "contentOnly": self.content_only,
@@ -170,6 +185,19 @@ class ScanTaskManager:
 
     def get(self, task_id: str) -> ScanTask | None:
         return self._tasks.get(task_id)
+
+    def snapshots(self, limit: int = MAX_TASKS) -> list[dict[str, Any]]:
+        """最近的任务快照，按开始时间倒序。
+
+        在锁内只取任务对象，序列化放在锁外：后台线程仍在改这些字段，
+        逐个字段读出来的快照可能新旧混杂，但每个字段本身都是原子的
+        （int/str/float 赋值在 CPython 下不会撕裂），且这里只做展示，
+        不值得为一致性再复制一份任务状态。
+        """
+        with self._lock:
+            tasks = sorted(self._tasks.values(), key=lambda task: task.started_at, reverse=True)
+            tasks = tasks[: max(1, int(limit))]
+        return [task.snapshot() for task in tasks]
 
     def cancel(self, task_id: str) -> bool:
         task = self._tasks.get(task_id)

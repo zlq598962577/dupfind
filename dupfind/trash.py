@@ -199,6 +199,7 @@ class Manifest:
         谁就拿到这个名字，输的那个换下一个后缀重试。
         """
         timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        permission_error: PermissionError | None = None
         for suffix in range(1, 1000):
             name = f"manifest-{timestamp}.json" if suffix == 1 else f"manifest-{timestamp}-{suffix}.json"
             snapshot = ntpath.join(trash_dir, name)
@@ -212,6 +213,14 @@ class Manifest:
                 )
             except FileExistsError:
                 continue
+            except PermissionError as exc:
+                # Windows 上 ``CREATE_NEW`` 在目标处于 delete-pending（另一线程
+                # 刚 save 完正在删 journal）或被杀毒软件短暂持有时会返回
+                # ACCESS_DENIED，而此时 ``exists()`` 也可能为 False。换下一个
+                # 后缀重试；真正的目录权限问题会在所有后缀上都失败，最后
+                # 连同原始异常一起报出来，不会被静默掩盖。
+                permission_error = exc
+                continue
             if os.path.exists(long_path(snapshot)):
                 # journal 建成了但同名快照已存在（旧版遗留），放掉重来
                 os.close(handle)
@@ -221,6 +230,10 @@ class Manifest:
                     pass
                 continue
             return os.fdopen(handle, "a", encoding="utf-8", newline="\n"), snapshot, journal_path
+        if permission_error is not None:
+            raise TrashError(
+                f"无法在隔离区内创建 manifest（权限不足或文件被占用）: {trash_dir}"
+            ) from permission_error
         raise TrashError(f"无法在隔离区内分配 manifest 文件名: {trash_dir}")
 
     @property

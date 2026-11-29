@@ -19,6 +19,7 @@ from ..contracts import (
     report_freshness,
     sha256_digest,
 )
+from ..report import ReportDocument
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +61,58 @@ def _stat_once(path: Path) -> tuple[int, int]:
 def _read_digest(path: Path) -> str:
     with open(path, "rb") as handle:
         return sha256_digest(handle.read())
+
+
+def load_report_snapshot(
+    path: str | Path,
+    *,
+    now: datetime | None = None,
+    with_sha256: bool | None = None,
+) -> tuple[ReportSnapshot, ReportDocument]:
+    """一次读盘同时得到「报告内容」与「描述这份内容的指纹」。
+
+    先读字节、再 stat-read-stat：解析用的字节与摘要用的是同一份内存内容，
+    因此 ``sha256`` 描述的就是这次解析的报告。执行端拿它与预览时的指纹
+    比对，才能真的挡住「预览后同名报告被覆盖」。
+    """
+    from ..report import load_report_bytes
+
+    report_path = Path(os.path.abspath(str(path)))
+    size_before, mtime_before = _stat_once(report_path)
+    try:
+        with open(report_path, "rb") as handle:
+            data = handle.read()
+    except FileNotFoundError as exc:
+        # stat 与 open 之间被删掉：与 _stat_once 保持同一错误码，前端才能
+        # 显示「报告不存在」而不是含糊的「格式非法」
+        raise ContractError(ErrorCode.REPORT_MISSING, f"报告不存在: {report_path}") from exc
+    except OSError as exc:
+        raise ContractError(ErrorCode.REPORT_INVALID, f"无法读取报告: {exc}") from exc
+    size_after, mtime_after = _stat_once(report_path)
+    if (size_before, mtime_before) != (size_after, mtime_after) or len(data) != size_after:
+        raise ContractError(
+            ErrorCode.REPORT_CHANGING,
+            "报告正在被改写，请稍后重试",
+            current={"size": size_after, "mtimeNs": str(mtime_after)},
+        )
+    if with_sha256 is None:
+        with_sha256 = size_after <= REPORT_SHA256_MAX_BYTES
+    sha = sha256_digest(data) if with_sha256 else None
+    document = load_report_bytes(data, report_path)
+    started_at = document.raw_scan.get("startedAt")
+    fingerprint = ReportFingerprint(
+        path=str(report_path),
+        size=size_after,
+        mtime_ns=mtime_after,
+        scan_started_at=started_at if isinstance(started_at, str) else None,
+        sha256=sha,
+    )
+    snapshot = ReportSnapshot(
+        fingerprint=fingerprint,
+        freshness=report_freshness(fingerprint.scan_started_at, now=now),
+        age_seconds=report_age_seconds(fingerprint.scan_started_at, now=now),
+    )
+    return snapshot, document
 
 
 def snapshot_report(

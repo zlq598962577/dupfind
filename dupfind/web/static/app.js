@@ -912,7 +912,8 @@
       toast("请填写报告 JSON 路径", true);
       return;
     }
-    // 切换报告后，旧报告的还原预览/确认框必须失效，否则按钮会对着新报告执行
+    // 切换报告后，旧报告的还原预览/确认框与处置计划必须失效，否则按钮会
+    // 对着新报告执行 —— 服务端会因指纹不符拒绝，但用户看到的是一次莫名失败
     restoreSeq += 1;
     if (!opts.silent && !$("modal").hidden) {
       restoreReturnProgress = false;
@@ -1024,7 +1025,12 @@
           verifyContent: $("verifyContentInput").checked,
         },
       });
-      showPreview(preview, ids);
+      // 计划跟着这次预览走：它只在「确认处置」弹窗里使用，不再放进全局
+      // state —— 用户关掉弹窗去改筛选后，旧计划绝不能被下一次点击复用。
+      const plan = preview.planId && preview.planToken
+        ? { planId: preview.planId, planToken: preview.planToken }
+        : null;
+      showPreview(preview, plan);
     } catch (error) {
       toast(`无法生成预览：${error.message}`, true);
     } finally {
@@ -1032,7 +1038,7 @@
     }
   }
 
-  function showPreview(preview, ids) {
+  function showPreview(preview, plan) {
     const nodes = [];
     const summary = el("div", "preview-summary");
     summary.append(el("strong", null, `${preview.groupCount} 组 · ${preview.fileCount} 个文件`));
@@ -1120,7 +1126,7 @@
           input.addEventListener("input", () => {
             btn.disabled = input.value.trim() !== "DELETE";
           });
-          btn.addEventListener("click", () => startDisposal(ids, true));
+          btn.addEventListener("click", () => startDisposal(plan, true));
           return btn;
         })()
       );
@@ -1131,27 +1137,26 @@
 
     const btn = el("button", "primary-btn danger", "移入隔离区");
     btn.type = "button";
-    btn.addEventListener("click", () => startDisposal(ids, false));
+    btn.addEventListener("click", () => startDisposal(plan, false));
     foot.push(btn);
     openModal("确认处置", nodes, foot);
   }
 
-  async function startDisposal(ids, confirm) {
+  async function startDisposal(plan, confirm) {
     if (!state.view) return;
+    if (!plan) {
+      // 没有可执行计划（预览时没有可处置组）：绝不能退回「按当前参数重算」，
+      // 那正是这次改造要消除的行为。
+      closeModal();
+      toast("没有可执行的计划，请重新预览", true);
+      return;
+    }
     closeModal();
     showProgressModal("apply");
     try {
       const task = await api("/api/apply", {
         method: "POST",
-        body: {
-          reportPath: state.view.reportPath,
-          groupIds: ids,
-          keep: state.keep,
-          trash: trashForView(),
-          minSavings: $("minSavingsInput").value.trim() || "0",
-          verifyContent: $("verifyContentInput").checked,
-          confirm,
-        },
+        body: { planId: plan.planId, planToken: plan.planToken, confirm },
       });
       state.disposalTaskId = task.id;
       renderDisposalProgress(task);

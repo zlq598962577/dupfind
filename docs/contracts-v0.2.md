@@ -647,6 +647,44 @@ sum(七项) == scan.coverage.sameSizeFiles
   `protected_reason`、`safety.canonical` 与报告 `fileId` 判定（失败返回
   `invalid_keeper` 并跳过该组），不得只看令牌就移动文件。
 
+#### 13.1 计划令牌的服务端落地（M2-4，2026-11-29）
+
+`dupfind/web/plan.py` + `dupfind/web/gate.py:PreparedPlan` 实现上述约定：
+
+| 阶段 | 行为 |
+|---|---|
+| `/api/apply/preview` | 一次读盘得到 `(snapshot, document)`；`build_plan` 后用 `build_plan_token` 冻结令牌，连同执行上下文（隔离区、最小可节省、内容复核、忽略清单快照、预览时已处置组）存进 `PreparedPlanStore`，返回 `planId` + `planToken`。可执行组为 0 时不签发令牌。 |
+| `/api/apply` | 只接受 `{planId, planToken, confirm}`。校验顺序：令牌存在 → `PlanToken.from_dict` → 与服务端保存的 `to_dict()` 全等 → 报告指纹 `same_as` → 24h 时效 → `partial` → `ProtectionVersion.same_as` → 忽略清单/处置状态未变 → `plan_from_token` → 规模确认 → 隔离区占用探测（`is_busy`，会短暂 probe 锁文件）→ 原子 `claim(planId)` → 起线程。前 12 步不触碰 `TrashLock`，最后一步由 `start_apply` 同步取锁。 |
+| `plan_from_token` | **重跑唯一 resolver** `plan_group`（受保护路径、隔离区副本、簇完整性），再要求令牌的 `keepPaths` 恰为一簇、`removals` 恰为其余全部簇、`keepPath` 等于策略重算结果。 |
+| 失败语义 | 令牌缺失/过期/被淘汰 → `preview_required`（用户唯一可做的是重新预览）；令牌被改、报告变化、策略变化、忽略清单/处置状态变化、执行层判定变化 → `plan_changed` / `report_changed`。并发双击时第二个请求在 `claim` 处失败，返回 `plan_changed`（计划已被占用），与串行重放（`get` 返回 None）的 `preview_required` 略有不同，前端对两者都提示「重新预览」。 |
+| 一次性 | `claim(planId)` 在锁内取出并删除，双击只有一个请求能执行；缺 `confirm`、隔离区忙（`is_busy` 同时探测本进程任务与跨进程锁文件）等校验失败**不**消耗计划。 |
+| 业务上限 | `MAX_BATCH_GROUPS = 100`：预览时 `groupIds` 超过即 `batch_limit_exceeded`（契约的 1000 只是防滥用硬上限）；路径总数超过 `MAX_TOKEN_PATHS` 同样在签发前返回 `batch_limit_exceeded`，不能留给 `PlanToken.create` 变成 `plan_changed` 死循环。 |
+
+M6 保护策略未落地前，`current_protection_version()` 用空 soft/scanSkip/exempt +
+`BUILTIN_PROTECTION_VERSION` 占位；M6 接入后旧令牌会因 `policySha256` 变化而
+`plan_changed`，这是期望行为。
+
+### M2 只读端点（M2-4）
+
+- `GET /api/tasks?limit=1..100` → `{scan:[...], disposal:[...]}`，按 `startedAt`
+  倒序，只给摘要字段（含 `startedAt/finishedAt` ISO 与 `durationMs`）；逐组
+  id 数组请按任务 id 查 `/api/disposal/{id}`。
+- `GET /api/reports?limit=1..200` → `{reportDir, exists, readable, reason, limit,
+  total, truncated, reports:[{path,name,size,mtimeNs,modifiedAt}]}`。只读
+  `reportDir` 直接子文件、不递归、不跟随重解析点、排除 `*.state.json`；
+  `mtimeNs` 为十进制字符串；`reason` 区分 `not_found` / `not_a_directory` /
+  `permission_denied` / `io_error`，与 `exists`/`readable` 组合表达。两者均为
+  纯 GET，无副作用。
+
+> **错误码归属（§10 的 `invalid_keeper`）**：本批执行层统一返回 `plan_changed`
+> —— 令牌自洽但 keeper/簇与 resolver 重算结果不符时，用户能做的只有重新预览，
+> 与 `plan_changed` 的语义完全一致；`invalid_keeper` 预留给 M4 逐组改选 keeper
+> 的入口（届时「改选后不合法」是参数错误，与「计划过期」不同）。
+
+> 第 1 批只交付端点；前端在**第 2 批（信任 UI）**消费它们：`/api/tasks` 用于刷新后
+> 接管运行中的扫描/处置，`/api/reports` 用于「最近结果」列表。前端当前仍走
+> `/api/meta.lastReport`，两条路径并存不冲突。
+
 ### 所有线共同
 
 - `CONTRACT_VERSION`、`MAX_TOKEN_GROUPS`、`MAX_TOKEN_PATHS`

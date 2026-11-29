@@ -86,6 +86,15 @@ def _preview(client, report_path: Path, tmp_path: Path, **extra) -> dict:
     return response.json()
 
 
+def _start_apply(client, report_path: Path, tmp_path: Path, *, confirm: bool = True, **extra):
+    """预览拿计划令牌，再执行；执行端只认预览签发的那一份。"""
+    preview = _preview(client, report_path, tmp_path, **extra)
+    return client.post(
+        "/api/apply",
+        json={"planId": preview["planId"], "planToken": preview["planToken"], "confirm": confirm},
+    )
+
+
 # ---------------------------------------------------------------------------
 # 视图
 # ---------------------------------------------------------------------------
@@ -232,16 +241,7 @@ def test_report_state_rebuilds_state_file_from_another_scan(client, report_path)
 
 
 def test_apply_marks_handled_and_refreshed_view_keeps_it(client, report_path, tmp_path):
-    started = client.post(
-        "/api/apply",
-        json={
-            "reportPath": str(report_path),
-            "groupIds": [1],
-            "keep": "shortest",
-            "trash": str(tmp_path / "trash"),
-            "confirm": True,
-        },
-    )
+    started = _start_apply(client, report_path, tmp_path, groupIds=[1])
     assert started.status_code == 200, started.text
     task = _wait(client, started.json()["id"])
     assert task["state"] == "succeeded", task
@@ -284,15 +284,7 @@ def test_cancel_endpoint_stops_a_running_apply(client, report_path, tmp_path, mo
 
     monkeypatch.setattr(disposal_module, "execute_plan", blocking_execute)
 
-    response = client.post(
-        "/api/apply",
-        json={
-            "reportPath": str(report_path),
-            "keep": "shortest",
-            "trash": str(tmp_path / "trash"),
-            "confirm": True,
-        },
-    )
+    response = _start_apply(client, report_path, tmp_path)
     assert response.status_code == 200, response.text
     task_id = response.json()["id"]
     assert started.wait(5), "后台任务没有开始"
