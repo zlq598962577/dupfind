@@ -375,6 +375,21 @@ async function cancelDisposal() {
   }
 }
 
+/**
+ * 接管一个已经在后台运行的任务（页面刷新后）。
+ *
+ * 不能只清空进度框的按钮：apply 任务要保留「停止」，否则用户看着进度
+ * 却无法叫停；restore/empty 不需要停止按钮。进度框的骨架与标题都由
+ * showProgressModal 按 kind 建好，这里只补任务 id 与首次渲染。
+ */
+export function adoptDisposalTask(task) {
+  if (!task || task.state !== "running" || state.disposalTaskId) return;
+  showProgressModal(task.kind);
+  state.disposalTaskId = task.id;
+  renderDisposalProgress(task);
+  pollDisposal(task.id);
+}
+
 export function pollDisposal(taskId, attempt) {
   const tries = attempt || 0;
   state.disposalTimer = setTimeout(async () => {

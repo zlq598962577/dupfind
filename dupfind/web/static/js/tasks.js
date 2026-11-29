@@ -4,7 +4,7 @@ import { $, el, formatBytes, formatDuration, formatTime } from "./dom.js";
 import { api } from "./api.js";
 import { PHASE_TEXT, state } from "./state.js";
 import { adoptScanTask } from "./scan.js";
-import { renderDisposalProgress, pollDisposal } from "./disposal.js";
+import { renderDisposalProgress, pollDisposal, adoptDisposalTask } from "./disposal.js";
 
 const SCAN_STATE_TEXT = { running: "进行中", succeeded: "已完成", cancelled: "已取消", failed: "失败" };
 const DISPOSAL_KIND_TEXT = { apply: "移入隔离区", restore: "还原", empty: "清空隔离区" };
@@ -73,13 +73,9 @@ export async function refreshTasks() {
   }
   const runningDisposal = disposals.find((task) => task.state === "running");
   if (runningDisposal && !state.disposalTaskId) {
-    // 接管运行中的处置：打开进度框继续轮询，避免用户重复发起同一隔离区的任务
-    state.disposalTaskId = runningDisposal.id;
-    $("progressTitle").textContent = DISPOSAL_KIND_TEXT[runningDisposal.kind] || "处置中";
-    $("progressModal").hidden = false;
-    $("progressFoot").replaceChildren();
-    renderDisposalProgress(runningDisposal);
-    pollDisposal(runningDisposal.id);
+    // 接管运行中的处置：打开进度框继续轮询，避免用户重复发起同一隔离区的任务。
+    // 停止按钮等控件由 adoptDisposalTask 按 kind 重建，不能在这里清空就算。
+    adoptDisposalTask(runningDisposal);
   }
 
   if (scans.length === 0 && disposals.length === 0) {
