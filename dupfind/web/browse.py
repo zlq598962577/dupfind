@@ -95,10 +95,16 @@ def _volumes() -> list[dict[str, str]]:
 
 
 def _places() -> list[dict[str, str]]:
+    profile = os.environ.get("USERPROFILE", "").strip()
+    if not profile:
+        return []
     result: list[dict[str, str]] = []
     for label, relative in KNOWN_PLACES:
-        raw = os.path.join(os.environ.get("USERPROFILE", ""), *relative.split("\\")[1:])
-        if raw and os.path.isdir(long_path(raw)):
+        parts = relative.split("\\")[1:]
+        if not parts:
+            continue
+        raw = os.path.join(profile, *parts)
+        if os.path.isdir(long_path(raw)):
             result.append({"label": label, "path": ntpath.normpath(raw)})
     return result
 
