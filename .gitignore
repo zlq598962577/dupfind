@@ -14,3 +14,4 @@ dupfind-ignore.json
 *.state.json
 .screenshots/
 dupfind-report.json
+.pytest-tmp-*/
