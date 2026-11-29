@@ -31,6 +31,7 @@ from typing import Any
 
 from .jsonio import read_json, write_json_atomic
 from .report import ReportDocument, ReportError, load_report
+from .restore import MANIFEST_SCAN_LIMIT as MANIFEST_SCAN_LIMIT
 from .units import iso_now
 
 STATE_SUFFIX = ".state.json"
@@ -38,8 +39,10 @@ STATE_VERSION = 1
 #: ``pending`` 是用户显式恢复待处理时留下的墓碑，用来压制 manifest 兜底；
 #: 它在视图里与「从未处理过」完全一样，也不会被 skip_ids 跳过
 GROUP_STATES = ("handled", "partial", "ignored", "pending")
-#: 一次视图最多从多少份 manifest 回填状态；再多也只影响「很早以前」的记录
-MANIFEST_SCAN_LIMIT = 200
+#: 一次视图最多从多少份 manifest 回填状态；与还原预览共用同一上限
+#: （``restore.MANIFEST_SCAN_LIMIT``），避免「预览看到 N 批、状态只认前
+#: 200 批」造成按钮可点却漏批次。这里重新导出给既有调用方。
+MANIFEST_SCAN_LIMIT = MANIFEST_SCAN_LIMIT
 
 _LOCKS: dict[str, threading.RLock] = {}
 _LOCKS_GUARD = threading.Lock()
@@ -105,6 +108,9 @@ class EffectiveState:
     groups: dict[int, GroupState]
     identity_ok: bool = True
     manifest_groups: int = 0
+    #: manifest 回填被上限截断：仍有更早批次的已处置组没被看到。视图据此
+    #: 提示「记录不完整」，报告级还原必须拒绝，避免「以为全还原了」。
+    manifest_truncated: bool = False
 
     def state_of(self, group_id: int) -> str:
         record = self.groups.get(group_id)
@@ -279,17 +285,33 @@ def scan_manifest_states(
     还没移动」（预登记批量落盘时会有一批），把它算成已处置会让用户以为
     文件已经进隔离区，实际还在原地。
     """
+    states, matched, _ = scan_manifest_states_bounded(report_path, trash, limit=limit)
+    return states, matched
+
+
+def scan_manifest_states_bounded(
+    report_path: str | Path,
+    trash: str | None,
+    *,
+    limit: int | None = MANIFEST_SCAN_LIMIT,
+) -> tuple[dict[int, GroupState], int, bool]:
+    """同 :func:`scan_manifest_states`，额外返回「是否被上限截断」。
+
+    报告级「还原全部」必须知道截断：拿截断结果去执行会静默漏掉更早的批次，
+    而用户看到的是「已全部还原」。
+    """
     if not trash or not os.path.isdir(trash):
-        return {}, 0
+        return {}, 0, False
     from .restore import RestoreError, discover_manifests, load_manifest
 
     try:
         manifests = discover_manifests(trash)
     except (RestoreError, ValueError, TypeError, OSError):
-        return {}, 0
+        return {}, 0, False
     target = os.path.normcase(ntpath.normpath(str(report_path)))
     result: dict[int, GroupState] = {}
     matched = 0
+    truncated = limit is not None and len(manifests) > limit
     selected = manifests if limit is None else manifests[:limit]
     for path in selected:
         try:
@@ -311,7 +333,7 @@ def scan_manifest_states(
                 result[action.group_id] = record
             record.moved_files += 1
             record.moved_bytes += action.size
-    return result, matched
+    return result, matched, truncated
 
 
 def load_effective_state(
@@ -331,14 +353,22 @@ def load_effective_state(
     identity_ok = store.load(identity)
     groups = dict(store.groups) if identity_ok else {}
     manifest_count = 0
+    manifest_truncated = False
     # 身份不匹配说明报告已经重新扫描，组号是按新报告重排的；此时旧 manifest
     # 里的 groupId 指向的是另一组文件，绝不能拿来回填
     if include_manifests and identity_ok:
         trash_dir = trash if trash is not None else _default_trash(document.root)
-        manifest_groups, manifest_count = scan_manifest_states(document.path, trash_dir)
+        manifest_groups, manifest_count, manifest_truncated = scan_manifest_states_bounded(
+            document.path, trash_dir, limit=MANIFEST_SCAN_LIMIT
+        )
         for group_id, record in manifest_groups.items():
             groups.setdefault(group_id, record)
-    return EffectiveState(groups=groups, identity_ok=identity_ok, manifest_groups=manifest_count)
+    return EffectiveState(
+        groups=groups,
+        identity_ok=identity_ok,
+        manifest_groups=manifest_count,
+        manifest_truncated=manifest_truncated,
+    )
 
 
 # ---------------------------------------------------------------------------

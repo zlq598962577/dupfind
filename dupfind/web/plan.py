@@ -17,7 +17,6 @@ from datetime import datetime
 
 from ..apply import DisposalPlan, PlannedGroup, choose_keep, plan_group
 from ..contracts import (
-    BUILTIN_PROTECTION_VERSION,
     MAX_TOKEN_PATHS,
     ContractError,
     ErrorCode,
@@ -28,15 +27,12 @@ from ..contracts import (
     ReportFingerprint,
 )
 from ..ignore import IgnoreList
+from ..protection import ProtectionPolicy, default_policy
 from ..report import ReportDocument, ReportFile, ReportGroup
 from ..report_filter import cluster_files, cluster_occupancy, effective_group
 from ..safety import CanonicalCache
 from ..trash import TrashError, validate_source_path
 
-#: 本批尚未实现 M6 保护策略，令牌里只能放「未启用」的占位版本。
-#: M6 落地后这里换成真实策略，旧令牌会因 ``policy_sha256`` 变化而
-#: ``plan_changed`` —— 这正是期望行为：保护范围变了，旧计划不能照用。
-PROTECTION_PLACEHOLDER_ENABLED = False
 #: 一次处置的业务硬上限。契约的 ``MAX_TOKEN_GROUPS=1000`` 只是防滥用；
 #: 「一次最多 100 组」是产品决策（上百组已无法人工核对），由这里执行。
 MAX_BATCH_GROUPS = 100
@@ -47,19 +43,14 @@ def _path_key(path: str) -> str:
     return os.path.normcase(os.path.abspath(path))
 
 
-def current_protection_version() -> ProtectionVersion:
+def current_protection_version(policy: ProtectionPolicy | None = None) -> ProtectionVersion:
     """当前生效的保护策略版本。
 
     只哈希有效策略（软保护 / 扫描跳过 / 豁免 + 内置版本），不含时间戳：
     否则每次重启摘要都变，所有未执行完的预览都会 409。
     """
-    return ProtectionVersion.create(
-        enabled=PROTECTION_PLACEHOLDER_ENABLED,
-        soft=(),
-        scan_skip=(),
-        exempt=(),
-        builtin_version=BUILTIN_PROTECTION_VERSION,
-    )
+    active = policy if policy is not None else default_policy()
+    return active.version()
 
 
 def build_plan_token(
@@ -151,6 +142,7 @@ def plan_from_token(
     *,
     trash: str,
     ignore: IgnoreList | None = None,
+    policy: ProtectionPolicy | None = None,
 ) -> DisposalPlan:
     """按令牌重建可执行的处置计划；任何不一致都 ``plan_changed``。
 
@@ -190,8 +182,16 @@ def plan_from_token(
                 f"第 {token_group.group_id} 组在忽略目录过滤后已无可处置文件，请重新预览",
                 current={"groupId": token_group.group_id},
             )
+        # 令牌里的 keeper 是用户在预览时确认的保留项：resolver 必须按它重算，
+        # 而不是按策略另选一个。用户改选的安全性由 resolver 复核（受保护路径、
+        # 隔离区副本、簇完整性都会让它返回问题）。
         resolved_keep, resolved_removals, problem = plan_group(
-            effective, token.policy, trash=trash, cache=cache
+            effective,
+            token.policy,
+            trash=trash,
+            cache=cache,
+            policy=policy,
+            keep_path=item.keep_path,
         )
         if problem is not None:
             raise ContractError(
@@ -237,7 +237,7 @@ def plan_from_token(
                 f"第 {token_group.group_id} 组的待移动文件在执行层判定中已变化，请重新预览",
                 current={"groupId": token_group.group_id},
             )
-        if _path_key(choose_keep(keep, token.policy).path) != _path_key(item.keep_path):
+        if _path_key(item.keep_path) not in _cluster_keys(keep):
             raise ContractError(
                 ErrorCode.PLAN_CHANGED,
                 f"第 {token_group.group_id} 组的保留项与计划不一致，请重新预览",

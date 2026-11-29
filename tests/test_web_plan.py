@@ -222,38 +222,82 @@ def test_plan_from_token_round_trip(tmp_path, report_path):
         ]
 
 
-def test_plan_from_token_rejects_non_policy_keeper(tmp_path, report_path):
-    """令牌把「非策略选中的簇」写成 keeper，重建时必须拒绝。
+def test_plan_from_token_honours_explicit_keeper(tmp_path, report_path):
+    """M4：令牌里的 keeper 是用户改选的结果，重建时按它重算，不按策略另选。
 
-    这是执行层的二次判定：即便令牌自洽（keepPath ∈ keepPaths、摘要正确），
-    resolver 按策略重算出的 keeper 不同，就说明计划不再代表预览时的决定。
+    M2-4 时这里要求「keeper 必须等于策略重算结果」；M4 逐组改选后，用户明确
+    选的簇就是计划本身。安全性不靠「与策略一致」，而靠 resolver 对 keeper
+    重跑受保护/隔离区/簇完整性判定。
     """
-    from dupfind.contracts import ContractError, ErrorCode, PlanGroup, PlanItem, PlanToken
     from dupfind.web.plan import plan_from_token
 
     document, _, token = _token_for(report_path, _options(tmp_path / "trash"))
     first = token.groups[0]
-    # shortest 策略下，含最长名称的那一簇不是 keeper；把它写成 keeper
+    # 改选「最长名称的那一簇」作保留项
     other = max(first.removals, key=lambda path: len(os.path.basename(path)))
-    tampered_group = PlanGroup(
-        group_id=first.group_id,
-        keep_paths=(other,),
-        removals=tuple(path for path in first.keep_paths) + tuple(
-            path for path in first.removals if path != other
-        ),
-        skipped=None,
+    rebuilt = plan_from_token(
+        document,
+        _retoken(token, first.group_id, other),
+        trash=str(tmp_path / "trash"),
     )
-    tampered = PlanToken.create(
+    planned = next(group for group in rebuilt.groups if group.group_id == first.group_id)
+    assert [item.path for item in planned.keep] == [other]
+    assert other not in [item.path for cluster in planned.removals for item in cluster]
+
+
+def test_plan_from_token_rejects_protected_explicit_keeper(tmp_path, report_path):
+    """改选成受保护路径时必须拒绝：令牌自洽也不代表能移走程序数据。"""
+    import dupfind.web.plan as plan_module
+    from dupfind.contracts import ContractError, ErrorCode
+
+    document, _, token = _token_for(report_path, _options(tmp_path / "trash"))
+    first = token.groups[0]
+    other = max(first.removals, key=lambda path: len(os.path.basename(path)))
+    real = plan_module.plan_group
+
+    def fake(group, mode="shortest", trash=None, cache=None, *, keep_path=None, policy=None):
+        if keep_path == other:
+            return [], [], "拒绝处置受保护路径：测试"
+        return real(group, mode, trash=trash, cache=cache, keep_path=keep_path, policy=policy)
+
+    plan_module.plan_group = fake
+    try:
+        with pytest.raises(ContractError) as caught:
+            plan_module.plan_from_token(
+                document,
+                _retoken(token, first.group_id, other),
+                trash=str(tmp_path / "trash"),
+            )
+    finally:
+        plan_module.plan_group = real
+    assert caught.value.code is ErrorCode.PLAN_CHANGED
+
+
+def _retoken(token, group_id: int, keep_path: str):
+    """把某组的 keeper 换成 keep_path（keepPaths 换成该簇，removals 为其余）。"""
+    from dupfind.contracts import PlanGroup, PlanItem, PlanToken
+
+    target = next(group for group in token.groups if group.group_id == group_id)
+    keep_paths = (keep_path,)
+    removals = tuple(path for path in (*target.keep_paths, *target.removals) if path != keep_path)
+    groups = tuple(
+        PlanGroup(group_id=group.group_id, keep_paths=group.keep_paths, removals=group.removals, skipped=None)
+        if group.group_id != group_id
+        else PlanGroup(group_id=group_id, keep_paths=keep_paths, removals=removals, skipped=None)
+        for group in token.groups
+    )
+    items = tuple(
+        PlanItem(group_id=item.group_id, keep_path=keep_path) if item.group_id == group_id else item
+        for item in token.items
+    )
+    return PlanToken.create(
         report=token.report,
         protection=token.protection,
         policy=token.policy,
-        items=(PlanItem(group_id=first.group_id, keep_path=other), *token.items[1:]),
-        groups=(tampered_group, *token.groups[1:]),
+        items=items,
+        groups=groups,
         previewed_at=token.previewed_at,
     )
-    with pytest.raises(ContractError) as caught:
-        plan_from_token(document, tampered, trash=str(tmp_path / "trash"))
-    assert caught.value.code is ErrorCode.PLAN_CHANGED
 
 
 def test_plan_from_token_rejects_partial_cluster(tmp_path, report_path):
@@ -324,11 +368,11 @@ def test_plan_from_token_rejects_protected_removal(tmp_path, monkeypatch):
 
     real = apply_module.protected_reason
 
-    def fake(path, cache=None):
+    def fake(path, cache=None, policy=None):
         # 保护「待移动」那一簇：resolver 会改选它当 keeper，与令牌不符
         if os.path.normcase(str(path)) == os.path.normcase(str(move)):
             return "测试保护"
-        return real(path, cache)
+        return real(path, cache, policy)
 
     monkeypatch.setattr(apply_module, "protected_reason", fake)
     with pytest.raises(ContractError) as caught:

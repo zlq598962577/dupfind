@@ -14,10 +14,11 @@ from dataclasses import dataclass, field
 
 from .console import say
 from .ignore import IgnoreList
+from .protection import ProtectionPolicy, default_policy, protected_reason
 from .report import ReportDocument, ReportFile, ReportGroup
 from .report_filter import cluster_files, cluster_occupancy, effective_group
 from .report_state import record_apply_result
-from .safety import DEFAULT_SAMPLE_SIZE, CanonicalCache, canonical, content_matches, protected_reason
+from .safety import DEFAULT_SAMPLE_SIZE, CanonicalCache, canonical, content_matches
 from .trash import Manifest, TrashError, TrashManager, validate_source_path
 from .units import format_size
 from .win32 import long_path, move_file
@@ -40,6 +41,11 @@ class ApplyOptions:
     ignore: IgnoreList | None = None
     #: 已处置 / 已忽略的组，直接跳过，避免重复扫描已不存在的文件
     skip_group_ids: frozenset[int] = frozenset()
+    #: 生效的保护策略（内置软保护 + 用户配置）；None 用进程默认
+    protection: ProtectionPolicy | None = None
+    #: 逐组显式保留项（M4）：groupId -> 保留文件路径。必须属于报告里的完整
+    #: 物理簇，且仍要通过全部安全判定，否则该组被跳过并给出原因。
+    keep_paths: dict[int, str] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -179,8 +185,12 @@ def _validate_live_file(group: ReportGroup, item: ReportFile) -> str | None:
     return None
 
 
-def _is_protected_cluster(cluster: list[ReportFile], cache: CanonicalCache | None = None) -> bool:
-    return any(protected_reason(item.path, cache) is not None for item in cluster)
+def _is_protected_cluster(
+    cluster: list[ReportFile],
+    cache: CanonicalCache | None = None,
+    policy: ProtectionPolicy | None = None,
+) -> bool:
+    return any(protected_reason(item.path, cache, policy) is not None for item in cluster)
 
 
 def _is_in_trash(path: str, trash: str | None, cache: CanonicalCache | None = None) -> bool:
@@ -207,30 +217,45 @@ def plan_group(
     mode: str = "shortest",
     trash: str | None = None,
     cache: CanonicalCache | None = None,
+    *,
+    keep_path: str | None = None,
+    policy: ProtectionPolicy | None = None,
 ) -> tuple[list[ReportFile], list[list[ReportFile]], str | None]:
     """返回 (保留簇, 待删簇列表, 问题)。
 
     处置以物理簇为单位：保留一簇，其余簇整体移走。
 
-    受保护路径的优先级高于 ``--keep`` 策略 —— 系统目录里的文件绝不能被移走，
-    因此**只要有一簇含受保护路径，就强制保留它**，改删用户目录里的副本。这比
-    「命中受保护路径就整组放弃」更符合实际：原件在 Program Files、副本在下载
-    目录时，应当清理下载目录那份。
+    受保护路径的优先级高于 ``--keep`` 策略 —— 系统目录与程序数据目录里的
+    文件绝不能被移走，因此**只要有一簇含受保护路径，就强制保留它**，改删
+    用户目录里的副本。这比「命中受保护路径就整组放弃」更符合实际：原件在
+    Program Files、副本在下载目录时，应当清理下载目录那份。
 
     ``trash`` 给出时，已在隔离区里的簇永不作为保留项：否则「活文件」会被移进
     隔离区、而保留项本身就在隔离区，用户随后执行 ``empty`` 就把唯一的数据删光。
+
+    ``keep_path`` 是用户显式选择的保留项（M4 逐组改选）。它**不是**「从
+    removals 里减掉这个文件」：选中的路径必须属于报告里的一个完整物理簇，
+    且该簇仍要通过受保护/隔离区/忽略等全部校验，否则返回问题让调用方跳过
+    该组（契约 §13 要求执行层重跑判定）。
     """
+    active = policy if policy is not None else default_policy()
     clusters = physical_clusters(group)
     if len(clusters) < 2:
         if not clusters:
             return [], [], "组内没有可处置文件"
         return [], [], "组内只有一份物理数据（硬链接），无可节省空间"
 
-    protected = [cluster for cluster in clusters if _is_protected_cluster(cluster, cache)]
+    protected = [cluster for cluster in clusters if _is_protected_cluster(cluster, cache, active)]
     if len(protected) >= 2:
         return [], [], "组内有多份位于受保护目录的数据，无法安全处置"
 
-    if protected:
+    if keep_path is not None:
+        keep, problem = _resolve_explicit_keeper(
+            group, clusters, keep_path, protected, trash, cache, active
+        )
+        if problem is not None:
+            return [], [], problem
+    elif protected:
         keep = protected[0]
     else:
         outside = [cluster for cluster in clusters if not _trash_cluster(cluster, trash, cache)]
@@ -246,10 +271,46 @@ def plan_group(
             except TrashError as exc:
                 return [], [], str(exc)
             # 受保护簇已作为 keep 排除；这里命中说明 keep 选错或数据异常
-            reason = protected_reason(item.path, cache)
+            reason = protected_reason(item.path, cache, active)
             if reason is not None:
                 return [], [], f"拒绝处置受保护路径：{reason}"
     return keep, removals, None
+
+
+def _resolve_explicit_keeper(
+    group: ReportGroup,
+    clusters: list[list[ReportFile]],
+    keep_path: str,
+    protected: list[list[ReportFile]],
+    trash: str | None,
+    cache: CanonicalCache | None,
+    policy: ProtectionPolicy,
+) -> tuple[list[ReportFile], str | None]:
+    """把用户选的路径解析成一个完整物理簇，并重跑全部安全判定。
+
+    失败返回 ``([], 原因)``；原因文本直接进预览的 ``skipped``，用户能看懂
+    为什么这一组没被接受（改选受保护文件 / 隔离区副本 / 报告里不存在的路径）。
+    """
+    target_key = os.path.normcase(os.path.abspath(keep_path))
+    matched = [
+        cluster
+        for cluster in clusters
+        if any(os.path.normcase(os.path.abspath(item.path)) == target_key for item in cluster)
+    ]
+    if len(matched) != 1:
+        return [], f"保留项不在该组的物理簇中：{keep_path}"
+    keep = matched[0]
+    # 1) 用户选的簇本身不能受保护/在隔离区：否则等于把唯一活副本移走
+    for item in keep:
+        reason = protected_reason(item.path, cache, policy)
+        if reason is not None:
+            return [], f"不能保留受保护路径作为保留项：{reason}"
+    if _trash_cluster(keep, trash, cache):
+        return [], "不能保留隔离区里的副本作为保留项"
+    # 2) 其余簇必须全部可移动；有受保护簇时它必须被保留，用户的选择无效
+    if protected and keep is not protected[0]:
+        return [], "组内有受保护路径，必须保留它"
+    return keep, None
 
 
 def _validate_report_paths(document: ReportDocument) -> None:
@@ -271,10 +332,13 @@ def build_plan(
     document: ReportDocument,
     options: ApplyOptions,
     group_ids: Iterable[int] | None = None,
+    *,
+    keep_paths: dict[int, str] | None = None,
 ) -> DisposalPlan:
     """把报告算成一份可预览、可执行的处置计划。
 
     ``group_ids`` 给出时只处理这些组（Web 的勾选），否则处理全部符合条件的组。
+    ``keep_paths`` 是逐组显式保留项（M4）；未给出的组按策略选保留项。
     这里不写任何文件，因此可以安全地用于「执行前预览」。
     """
     if document.partial:
@@ -283,8 +347,10 @@ def build_plan(
 
     selected = set(group_ids) if group_ids is not None else None
     mode = options.keep_mode if options.keep_mode != "ask" else "shortest"
+    chosen = dict(keep_paths or {})
     plan = DisposalPlan(mode=mode)
     cache = CanonicalCache()
+    policy = options.protection if options.protection is not None else default_policy()
 
     for group in document.groups:
         if selected is not None and group.id not in selected:
@@ -304,7 +370,14 @@ def build_plan(
         if effective.savings_bytes < options.min_savings:
             plan.skipped.append((group.id, "低于最小可节省阈值"))
             continue
-        keep, removals, problem = plan_group(effective, mode, trash=options.trash_dir, cache=cache)
+        keep, removals, problem = plan_group(
+            effective,
+            mode,
+            trash=options.trash_dir,
+            cache=cache,
+            keep_path=chosen.get(group.id),
+            policy=policy,
+        )
         if problem is not None:
             plan.skipped.append((group.id, problem))
             continue
@@ -517,7 +590,7 @@ class _Executor:
 
     def _precheck(self, group: ReportGroup, item: ReportFile, keeper: ReportFile) -> str | None:
         # 最后一道防线：无论上层如何规划，受保护路径一律不移动
-        protected = protected_reason(item.path, self._cache)
+        protected = protected_reason(item.path, self._cache, self._options.protection)
         if protected is not None:
             return f"受保护路径（{protected}）"
         problem = _validate_live_file(group, item)
@@ -621,7 +694,9 @@ def _apply_with_strategy(group: ReportGroup, options: ApplyOptions, executor: _E
     if effective is None:
         say(f"[跳过组 #{group.id}] 组内文件位于忽略目录")
         return
-    keep, removals, problem = plan_group(effective, mode, trash=options.trash_dir)
+    keep, removals, problem = plan_group(
+        effective, mode, trash=options.trash_dir, policy=options.protection
+    )
     if problem is not None:
         say(f"[跳过组 #{group.id}] {problem}")
         return
@@ -752,7 +827,9 @@ def _choose_group_files(
     if len(clusters) < 2:
         say(f"[跳过组 #{group.id}] 组内只有一份物理数据，无可节省空间")
         return "skip"
-    protected = [cluster for cluster in clusters if _is_protected_cluster(cluster)]
+    protected = [
+        cluster for cluster in clusters if _is_protected_cluster(cluster, policy=options.protection)
+    ]
     if len(protected) >= 2:
         say(f"[跳过组 #{group.id}] 组内有多份位于受保护目录的数据，无法安全处置")
         return "skip"

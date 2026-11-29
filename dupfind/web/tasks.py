@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import Config, ConfigError, load_config
+from ..exclude import exclusion_kind
 from ..pipeline import ScanOptions, ScanProgress, run_scan
 from ..report import build_report, write_report
 from ..units import iso_from_mtime
@@ -60,6 +61,12 @@ class ScanTask:
     partial: bool = False
     error: str | None = None
     coverage: dict[str, int] | None = None
+    #: 本次扫描的生效参数快照（与报告 scan.options 同源）
+    options: dict[str, Any] | None = None
+    #: 当前正在遍历的目录
+    current_dir: str = ""
+    #: 排除命中按分类码聚合
+    exclusions: dict[str, object] = field(default_factory=dict)
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
 
     def apply_progress(self, progress: ScanProgress) -> None:
@@ -73,6 +80,15 @@ class ScanTask:
         self.processed_groups = progress.processed_groups
         self.confirmed_groups = progress.confirmed_groups
         self.partial = progress.partial
+        self.current_dir = progress.current_dir
+        self.exclusions = {
+            code: {
+                "dirs": stat.dirs,
+                "files": stat.files,
+                "filesKnown": exclusion_kind(code) == "file",
+            }
+            for code, stat in progress.exclusions.items()
+        }
 
     def snapshot(self) -> dict[str, Any]:
         elapsed = (self.finished_at or time.time()) - self.started_at
@@ -93,6 +109,9 @@ class ScanTask:
             "partial": self.partial,
             "error": self.error,
             "coverage": self.coverage,
+            "options": self.options,
+            "currentDir": self.current_dir,
+            "exclusions": self.exclusions,
             "durationMs": int(elapsed * 1000),
             # 刷新后接管任务时，前端要能显示「开始于几点」并判断是否已经
             # 结束了很久；只给 durationMs 做不到。finishedAt 未结束时为 null。
@@ -161,6 +180,7 @@ class ScanTaskManager:
         content_only: bool,
         max_depth: int | None,
         ignore_dirs: list[str] | tuple[str, ...] = (),
+        protection: object = None,
     ) -> ScanTask:
         task_id = str(uuid.uuid4())
         report_path = self.report_dir / f"scan-{time.strftime('%Y%m%d-%H%M%S')}-{task_id[:8]}.json"
@@ -178,7 +198,7 @@ class ScanTaskManager:
             self._tasks[task_id] = task
         thread = threading.Thread(
             target=self._run,
-            args=(task, tuple(ignore_dirs)),
+            args=(task, tuple(ignore_dirs), protection),
             name=f"dupfind-scan-{task_id[:8]}",
             daemon=True,
         )
@@ -208,7 +228,7 @@ class ScanTaskManager:
         task.cancel_event.set()
         return True
 
-    def _run(self, task: ScanTask, ignore_dirs: tuple[str, ...] = ()) -> None:
+    def _run(self, task: ScanTask, ignore_dirs: tuple[str, ...] = (), protection: object = None) -> None:
         try:
             self.report_dir.mkdir(parents=True, exist_ok=True)
             options = ScanOptions(
@@ -222,11 +242,15 @@ class ScanTaskManager:
                 content_only=task.content_only,
                 ignore_dirs=list(ignore_dirs),
                 cache_path=self._cache_path,
+                protection=protection,  # type: ignore[arg-type]
                 on_progress=task.apply_progress,
                 should_stop=task.cancel_event.is_set,
             )
+            # 报告里的参数快照必须与真正执行的那份 options 同源，
+            # 否则「界面显示按内容核对、报告却写快速模式」这类不一致会误导用户。
+            task.options = options.snapshot()
             result = run_scan(options)
-            payload = build_report(result.stats, result.groups)
+            payload = build_report(result.stats, result.groups, options=task.options)
             write_report(task.report_path, payload)
             task.partial = result.stats.partial
             task.coverage = result.stats.coverage

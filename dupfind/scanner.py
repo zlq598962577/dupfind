@@ -7,13 +7,27 @@ import time
 from collections.abc import Callable
 from datetime import datetime
 
-from .exclude import Excluder
-from .models import FileEntry, ScanResult, ScanStats
+from .exclude import (
+    EXCLUSION_MAX_DEPTH,
+    EXCLUSION_REPARSE,
+    EXCLUSION_TOO_SMALL,
+    Excluder,
+)
+from .models import ExclusionStat, FileEntry, ScanResult, ScanStats
 from .win32 import is_reparse_point, scandir, strip_long_prefix
 
 ExcludeReporter = Callable[[str, str], None]
 ProgressReporter = Callable[[ScanStats], None]
 StopCheck = Callable[[], bool]
+
+
+def _count(stats: ScanStats, code: str, *, dirs: int = 0, files: int = 0) -> None:
+    bucket = stats.exclusions.get(code)
+    if bucket is None:
+        bucket = ExclusionStat()
+        stats.exclusions[code] = bucket
+    bucket.dirs += dirs
+    bucket.files += files
 
 
 class Scanner:
@@ -55,6 +69,7 @@ class Scanner:
                     stats.partial = True
                     break
                 current, depth = stack.pop()
+                stats.current_dir = current
                 try:
                     entries = scandir(current)
                 except PermissionError:
@@ -81,7 +96,10 @@ class Scanner:
         except KeyboardInterrupt:
             stats.partial = True
         stats.duration_ms = int((time.perf_counter() - started) * 1000)
+        # 先发最后一条进度（带最后检查的目录），再清空：小目录扫描可能一次
+        # 中间回调都没有，用户至少能看到「最后检查到哪」。
         self._notify(stats)
+        stats.current_dir = ""
         return ScanResult(files=files, stats=stats)
 
     def _notify(self, stats: ScanStats) -> None:
@@ -113,30 +131,41 @@ class Scanner:
             stats.reparse_skipped += 1
             if is_directory:
                 stats.excluded_dirs += 1
+                _count(stats, EXCLUSION_REPARSE, dirs=1)
             else:
                 stats.excluded_files += 1
+                _count(stats, EXCLUSION_REPARSE, files=1)
             self._excluded("符号链接/重解析点", path)
             return
 
         if is_directory:
-            reason = self._excluder.dir_reason(path, name)
-            if reason is not None:
+            exclusion = self._excluder.dir_exclusion(path, name)
+            if exclusion is not None:
                 stats.excluded_dirs += 1
-                self._excluded(reason, path)
+                _count(stats, exclusion.code, dirs=1)
+                self._excluded(exclusion.message, path)
                 return
             if self._max_depth is None or depth < self._max_depth:
                 stack.append((path, depth + 1))
+            else:
+                # 超过递归深度时用户看到的目录里明明有文件，却一个都没进报告。
+                # 必须计入分类，否则「覆盖账」会声称已完整扫描。
+                stats.excluded_dirs += 1
+                _count(stats, EXCLUSION_MAX_DEPTH, dirs=1)
+                self._excluded("超过递归深度", path)
             return
 
-        reason = self._excluder.file_reason(path, name, attributes, depth)
-        if reason is not None:
+        exclusion = self._excluder.file_exclusion(path, name, attributes, depth)
+        if exclusion is not None:
             stats.excluded_files += 1
-            self._excluded(reason, path)
+            _count(stats, exclusion.code, files=1)
+            self._excluded(exclusion.message, path)
             return
 
         size = int(file_stat.st_size)
         if size <= 0 or size < self._min_size:
             stats.excluded_files += 1
+            _count(stats, EXCLUSION_TOO_SMALL, files=1)
             self._excluded("大小过滤", path)
             return
 

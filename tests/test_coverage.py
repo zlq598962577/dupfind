@@ -490,7 +490,7 @@ def test_cli_scan_maps_coverage_error_to_report_exit_code(tmp_path: Path, monkey
     make_copy_pair(tmp_path, stem="文件", ext=".pdf", size=SIZE, seed=40)
     out = tmp_path / "report.json"
 
-    def boom(stats, groups):
+    def boom(stats, groups, **kwargs):
         raise ReportError("模拟覆盖账自检失败")
 
     monkeypatch.setattr(cli_module, "build_report", boom)

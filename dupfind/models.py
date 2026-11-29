@@ -36,6 +36,18 @@ class FileEntry:
 
 
 @dataclass(slots=True)
+class ExclusionStat:
+    """按排除分类码聚合的命中数。
+
+    目录级跳过不枚举子树，所以 ``dirs > 0`` 时文件数只是「已知部分」；
+    报告里必须带 ``filesKnown=false``，前端显示「另有未知数量」而不是 0。
+    """
+
+    dirs: int = 0
+    files: int = 0
+
+
+@dataclass(slots=True)
 class ScanStats:
     root: str
     started_at: datetime
@@ -48,6 +60,10 @@ class ScanStats:
     duration_ms: int = 0
     # 仅为摘要展示，不写入报告
     reparse_skipped: int = 0
+    #: 当前正在遍历的目录；进度回调读取，不写入报告
+    current_dir: str = ""
+    #: 排除命中按分类码聚合；键是 ``exclude.EXCLUSION_*``，写入报告 scan.exclusions
+    exclusions: dict[str, ExclusionStat] = field(default_factory=dict)
     #: 覆盖账七分区（含 sameSizeFiles）；None 表示这次扫描没有生成覆盖记录。
     #: 写入报告时由 build_report 自检，读取时缺失的旧报告保持 None，绝不补 0。
     coverage: dict[str, int] | None = None

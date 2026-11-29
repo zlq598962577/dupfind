@@ -1,0 +1,455 @@
+"""M6 程序数据保护：策略、配置、扫描跳过与处置判定（S8/S9/S10）。
+
+核心承诺：
+* 硬保护（系统目录）不可配置、不可豁免；
+* 软保护（AppData）默认开启，本期没有放行入口；
+* Temp 是临时目录而非程序数据：默认不扫描，强制扫描时可清理；
+* 组内有程序数据时保留它、只移走普通副本，而不是整组放弃。
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+from dupfind.config import Config, ConfigError, load_config
+from dupfind.contracts import ProtectionVersion
+from dupfind.protection import (
+    PROTECTION_HARD,
+    PROTECTION_PROGRAM_DATA,
+    PROTECTION_SOFT,
+    ProtectionPolicy,
+    default_policy,
+    protected_reason,
+    protection_category,
+    reset_default_policy,
+)
+
+from dupfind.exclude import EXCLUSION_PROTECTED_SKIP
+
+pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="dupfind 仅支持 Windows")
+
+SIZE = 4096
+
+#: 固定的一套「用户环境」：不读真实 %LOCALAPPDATA%，否则测试机不同就漂移。
+ENV = {
+    "LOCALAPPDATA": r"C:\Users\me\AppData\Local",
+    "APPDATA": r"C:\Users\me\AppData\Roaming",
+    "TEMP": r"C:\Users\me\AppData\Local\Temp",
+    "TMP": r"C:\Users\me\AppData\Local\Temp",
+}
+
+
+@pytest.fixture(autouse=True)
+def _reset_policy():
+    reset_default_policy()
+    yield
+    reset_default_policy()
+
+
+def _policy(**overrides) -> ProtectionPolicy:
+    return ProtectionPolicy.from_config(overrides.pop("config", None), env=ENV, **overrides)
+
+
+# ---------------------------------------------------------------------------
+# S8：策略本身
+# ---------------------------------------------------------------------------
+
+
+def test_builtin_soft_covers_localappdata_and_roaming():
+    policy = _policy()
+    assert policy.soft_reason(r"C:\Users\me\AppData\Local\WeChat\config.dat") is not None
+    assert policy.soft_reason(r"C:\Users\me\AppData\Roaming\Steam\a.bin") is not None
+    assert policy.soft_reason(r"C:\Users\me\Documents\报告.pdf") is None
+
+
+def test_temp_is_not_program_data():
+    """Temp 是临时目录：默认不扫描，但它不是程序数据，强制扫描时可清理。"""
+    policy = _policy()
+    assert policy.soft_reason(r"C:\Users\me\AppData\Local\Temp\build\a.bin") is None
+    assert policy.scan_skip_reason(r"C:\Users\me\AppData\Local\Temp\build") is not None
+    assert policy.program_data_reason(r"C:\Users\me\AppData\Local\Temp\a.bin") is None
+
+
+def test_hard_protection_beats_soft_and_cannot_be_disabled():
+    policy = _policy(config=Config(protect_enabled=False))
+    assert policy.soft_reason(r"C:\Users\me\AppData\Local\x") is None
+    assert policy.scan_skip_reason(r"C:\Users\me\AppData\Local\Temp") is None
+    # 硬保护不受 enabled 影响
+    assert protected_reason(r"C:\Windows\System32\a.dll", policy=policy) is not None
+    assert protected_reason(r"C:\Program Files\app\a.dll", policy=policy) is not None
+
+
+def test_config_can_only_add_protection():
+    config = Config(protect_soft=[r"D:\PortableApps"])
+    policy = _policy(config=config)
+    assert r"D:\PortableApps" in policy.soft
+    # 内置项仍在
+    assert policy.soft_reason(r"C:\Users\me\AppData\Local\x") is not None
+    assert policy.soft_reason(r"D:\PortableApps\x\a.bin") is not None
+
+
+def test_exempt_removes_soft_protection():
+    config = Config(protect_exempt=[r"C:\Users\me\AppData\Local\TempCache"])
+    policy = _policy(config=config)
+    assert policy.soft_reason(r"C:\Users\me\AppData\Local\TempCache\a.bin") is None
+    assert policy.soft_reason(r"C:\Users\me\AppData\Local\WeChat\a.bin") is not None
+
+
+def test_protection_version_tracks_policy_content():
+    base = _policy().version()
+    assert isinstance(base, ProtectionVersion)
+    # 同一策略两次调用摘要相同（不含时间戳）
+    assert base.same_as(_policy().version())
+    changed = _policy(config=Config(protect_soft=[r"D:\Apps"])).version()
+    assert not base.same_as(changed)
+    assert base.policy_sha256 != changed.policy_sha256
+
+
+def test_protection_version_changes_when_disabled():
+    enabled = _policy().version()
+    disabled = _policy(config=Config(protect_enabled=False)).version()
+    assert not enabled.same_as(disabled)
+
+
+def test_summary_is_read_only_and_has_no_override():
+    summary = _policy().summary()
+    assert summary["allowOverride"] is False
+    assert any(path.endswith("AppData\\Local") for path in summary["soft"])
+    assert any(path.endswith("Temp") for path in summary["scanSkip"])
+
+
+def test_protection_category_classification():
+    policy = _policy()
+    assert protection_category(r"C:\Windows\a.dll", policy) == PROTECTION_HARD
+    assert protection_category(r"C:\Users\me\AppData\Local\a.bin", policy) == PROTECTION_SOFT
+    # 盘符根的 ProgramData 同时是硬保护目录：硬保护优先，类别是 hard
+    assert protection_category(r"C:\ProgramData\a.bin", policy) == PROTECTION_HARD
+    # 非盘符根的 ProgramData 只算程序数据（不是系统保护目录）
+    assert protection_category(r"D:\SomeApp\ProgramData\a.bin", policy) == PROTECTION_PROGRAM_DATA
+    assert protection_category(r"D:\Projects\a.bin", policy) is None
+
+
+def test_default_policy_uses_process_environment(monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", r"D:\Local")
+    monkeypatch.setenv("APPDATA", r"D:\Roaming")
+    monkeypatch.setenv("TEMP", r"D:\Local\Temp")
+    monkeypatch.setenv("TMP", r"D:\Local\Temp")
+    reset_default_policy()
+    policy = default_policy()
+    assert policy.soft_reason(r"D:\Local\App\a.bin") is not None
+    assert policy.soft_reason(r"C:\Users\me\AppData\Local\App\a.bin") is None
+
+
+# ---------------------------------------------------------------------------
+# 配置解析
+# ---------------------------------------------------------------------------
+
+
+def _write_config(tmp_path: Path, body: str) -> Path:
+    path = tmp_path / "dupfind.toml"
+    path.write_text(body, encoding="utf-8")
+    return path
+
+
+def test_config_parses_protect_table(tmp_path):
+    path = _write_config(
+        tmp_path,
+        """
+[protect]
+soft = ["D:\\\\Apps"]
+scanSkip = ["D:\\\\Cache"]
+exempt = ["D:\\\\Apps\\\\Keep"]
+enabled = false
+builtinVersion = 2
+""",
+    )
+    config = load_config(path)
+    assert config.protect_soft == [r"D:\Apps"]
+    assert config.protect_scan_skip == [r"D:\Cache"]
+    assert config.protect_exempt == [r"D:\Apps\Keep"]
+    assert config.protect_enabled is False
+    assert config.protect_builtin_version == 2
+
+
+@pytest.mark.parametrize(
+    "entry",
+    ['soft = ["relative\\\\dir"]', 'soft = ["D:\\\\"]', 'soft = ["\\\\server\\\\share"]', 'soft = ["D:\\\\a/../b"]'],
+)
+def test_config_rejects_invalid_protection_paths(tmp_path, entry):
+    path = _write_config(tmp_path, f"[protect]\n{entry}\n")
+    # '..' 会被 normpath 折叠而不是拒绝：只断言真正非法的几类
+    if ".." in entry:
+        config = load_config(path)
+        assert config.protect_soft == [r"D:\b"]
+        return
+    with pytest.raises(ConfigError):
+        load_config(path)
+
+
+def test_config_rejects_non_boolean_enabled(tmp_path):
+    path = _write_config(tmp_path, '[protect]\nenabled = "yes"\n')
+    with pytest.raises(ConfigError):
+        load_config(path)
+
+
+# ---------------------------------------------------------------------------
+# S10：扫描注入
+# ---------------------------------------------------------------------------
+
+
+def _scan(root: Path, policy: ProtectionPolicy | None = None, **overrides):
+    from dupfind.pipeline import ScanOptions, run_scan
+
+    options = ScanOptions(
+        root=str(root),
+        config=Config(),
+        min_size=1024,
+        sample_size=4096,
+        threads=1,
+        cache_path=None,
+        protection=policy,
+        **overrides,
+    )
+    return run_scan(options)
+
+
+def test_scan_skips_builtin_temp_directory(tmp_path):
+    """Temp 默认不扫描：这是「不产生噪声」的承诺，且必须计入排除分类。"""
+    from fixture_builder import write_file
+
+    # 把扫描根指向「AppData\Local」，Temp 在其下
+    local = tmp_path / "AppData" / "Local"
+    write_file(local, r"Temp\noise.bin")
+    write_file(local, r"App\data.bin")
+    policy = ProtectionPolicy(
+        soft=(str(local),),
+        scan_skip=(str(local / "Temp"),),
+        soft_exclude=(str(local / "Temp"),),
+    )
+    result = _scan(local, policy=policy)
+    scanned = {entry.path for entry in result.files}
+    # 只比较相对扫描根的路径：临时目录本身就叫 ...\Temp\pytest-of-...
+    assert all("\\Temp\\" not in os.path.relpath(path, local) for path in scanned), "Temp 里的文件被扫描了"
+    assert any("data.bin" in path for path in scanned)
+    assert result.stats.exclusions[EXCLUSION_PROTECTED_SKIP].dirs >= 1
+
+
+def test_scan_skip_can_be_disabled_with_no_exclude(tmp_path):
+    from fixture_builder import write_file
+
+    local = tmp_path / "AppData" / "Local"
+    write_file(local, r"Temp\noise.bin")
+    policy = ProtectionPolicy(
+        soft=(str(local),),
+        scan_skip=(str(local / "Temp"),),
+        soft_exclude=(str(local / "Temp"),),
+    )
+    result = _scan(local, policy=policy, no_exclude=True)
+    assert any("noise.bin" in entry.path for entry in result.files)
+
+
+def test_scan_records_protection_in_report_options(tmp_path):
+    from fixture_builder import make_copy_pair
+    from dupfind.report import build_report
+
+    make_copy_pair(tmp_path, stem="报告", ext=".pdf")
+    policy = ProtectionPolicy(soft=(str(tmp_path / "App"),))
+    from dupfind.pipeline import ScanOptions
+
+    options = ScanOptions(
+        root=str(tmp_path),
+        config=Config(),
+        min_size=1024,
+        sample_size=4096,
+        threads=1,
+        cache_path=None,
+        protection=policy,
+    )
+    result = run_scan_result(options)
+    payload = build_report(result.stats, result.groups, options=options.snapshot())
+    # 保护策略版本写进 options：报告能回答「当时哪些目录不会被移动」
+    assert payload["scan"]["options"]["protection"]["policySha256"]
+    assert payload["scan"]["options"]["protection"]["enabled"] is True
+
+
+def run_scan_result(options):
+    from dupfind.pipeline import run_scan
+
+    return run_scan(options)
+
+
+# ---------------------------------------------------------------------------
+# S9：处置判定
+# ---------------------------------------------------------------------------
+
+
+def _file(path: str, *, file_id: str, size: int = SIZE, mtime: float | None = 1_700_000_000.0):
+    from dupfind.report import ReportFile
+
+    return ReportFile(
+        path=path,
+        size_on_disk=size,
+        normalized_name=os.path.basename(path),
+        mtime=mtime,
+        file_id=file_id,
+        shared=False,
+        unstable=False,
+    )
+
+
+def _group(files, *, size: int = SIZE):
+    from dupfind.report import ReportGroup
+
+    return ReportGroup(id=1, status="confirmed", size=size, savings_bytes=size, files=files)
+
+
+def test_program_data_cluster_is_kept_not_abandoned(tmp_path):
+    """组内有一份在 AppData：保留它，只移走普通副本（不是整组放弃）。"""
+    from dupfind.apply import plan_group
+
+    appdata = r"C:\Users\me\AppData\Local\WeChat\cache.dat"
+    user_copy = str(tmp_path / "downloads" / "cache.dat")
+    policy = ProtectionPolicy(soft=(r"C:\Users\me\AppData\Local",))
+    group = _group([_file(appdata, file_id="0x1"), _file(user_copy, file_id="0x2")])
+    keep, removals, problem = plan_group(group, "shortest", policy=policy)
+    assert problem is None
+    assert keep[0].path == appdata
+    assert [item.path for cluster in removals for item in cluster] == [user_copy]
+
+
+def test_two_program_data_clusters_cannot_be_disposed(tmp_path):
+    from dupfind.apply import plan_group
+
+    policy = ProtectionPolicy(soft=(r"C:\Users\me\AppData\Local",))
+    group = _group(
+        [
+            _file(r"C:\Users\me\AppData\Local\a\x.dat", file_id="0x1"),
+            _file(r"C:\Users\me\AppData\Local\b\x.dat", file_id="0x2"),
+        ]
+    )
+    keep, removals, problem = plan_group(group, "shortest", policy=policy)
+    assert problem is not None and "受保护" in problem
+    assert not keep and not removals
+
+
+def test_explicit_keeper_rejects_protected_choice(tmp_path):
+    """逐组改选不能把程序数据副本移走（M4 keep_path 的安全边界）。"""
+    from dupfind.apply import plan_group
+
+    appdata = r"C:\Users\me\AppData\Local\WeChat\cache.dat"
+    user_copy = str(tmp_path / "downloads" / "cache.dat")
+    policy = ProtectionPolicy(soft=(r"C:\Users\me\AppData\Local",))
+    group = _group([_file(appdata, file_id="0x1"), _file(user_copy, file_id="0x2")])
+    keep, removals, problem = plan_group(group, "shortest", policy=policy, keep_path=user_copy)
+    assert problem is not None and "受保护" in problem
+    assert not keep
+
+
+def test_explicit_keeper_selects_user_cluster(tmp_path):
+    """用户改选普通副本作保留项：受保护簇仍然不能被移走，那一组因此被跳过。
+
+    这是契约 §13 的语义：keeper 由用户选，但「受保护路径不移动」优先；
+    两者冲突时整组不执行（返回问题），绝不悄悄移走程序数据。
+    """
+    from dupfind.apply import plan_group
+
+    appdata = r"C:\Users\me\AppData\Local\WeChat\cache.dat"
+    user_a = str(tmp_path / "a" / "cache.dat")
+    user_b = str(tmp_path / "b" / "cache.dat")
+    policy = ProtectionPolicy(soft=(r"C:\Users\me\AppData\Local",))
+    group = _group(
+        [_file(appdata, file_id="0x1"), _file(user_a, file_id="0x2"), _file(user_b, file_id="0x3")]
+    )
+    keep, removals, problem = plan_group(group, "shortest", policy=policy, keep_path=user_b)
+    assert problem is not None and "受保护" in problem
+    assert not keep and not removals, "冲突时整组不执行"
+
+    # 没有受保护簇的组，显式 keeper 正常生效
+    plain = _group([_file(user_a, file_id="0x2"), _file(user_b, file_id="0x3")])
+    keep, removals, problem = plan_group(plain, "shortest", keep_path=user_b)
+    assert problem is None
+    assert keep[0].path == user_b
+    assert {item.path for cluster in removals for item in cluster} == {user_a}
+
+
+def test_explicit_keeper_must_be_a_report_cluster(tmp_path):
+    from dupfind.apply import plan_group
+
+    group = _group(
+        [_file(str(tmp_path / "a.bin"), file_id="0x1"), _file(str(tmp_path / "b.bin"), file_id="0x2")]
+    )
+    keep, removals, problem = plan_group(
+        group, "shortest", keep_path=str(tmp_path / "not-in-report.bin")
+    )
+    assert problem is not None and "不在该组" in problem
+
+
+def test_build_plan_applies_keep_paths(tmp_path):
+    """build_plan 的 keep_paths 逐组生效，未给出的组按策略。"""
+    from dupfind.apply import ApplyOptions, build_plan
+    from dupfind.report import ReportDocument
+
+    a = _file(str(tmp_path / "a.bin"), file_id="0x1")
+    b = _file(str(tmp_path / "b.bin"), file_id="0x2")
+    c = _file(str(tmp_path / "c.bin"), file_id="0x3")
+    d = _file(str(tmp_path / "d.bin"), file_id="0x4")
+    from dupfind.report import ReportGroup
+
+    document = ReportDocument(
+        version=1,
+        path=tmp_path / "report.json",
+        root=str(tmp_path),
+        partial=False,
+        groups=[
+            ReportGroup(id=1, status="confirmed", size=SIZE, savings_bytes=SIZE, files=[a, b]),
+            ReportGroup(id=2, status="confirmed", size=SIZE, savings_bytes=SIZE, files=[c, d]),
+        ],
+        raw_scan={"root": str(tmp_path)},
+    )
+    options = ApplyOptions(trash_dir=str(tmp_path / "trash"), keep_mode="shortest", dry_run=True)
+    plan = build_plan(document, options, keep_paths={1: str(tmp_path / "b.bin")})
+    assert plan.group_count == 2
+    kept = {group.group_id: group.keep[0].path for group in plan.groups}
+    assert kept[1] == str(tmp_path / "b.bin")
+    assert kept[2] == str(tmp_path / "c.bin"), "未显式指定的组仍按 shortest"
+
+
+def test_view_marks_protection(tmp_path):
+    """视图必须标出受保护文件，用户才知道为什么它不可移走（M6-S11 的数据基础）。"""
+    from dupfind.web.report_view import build_view
+    from dupfind.report import ReportDocument, ReportGroup
+
+    appdata = r"C:\Users\me\AppData\Local\WeChat\cache.dat"
+    # 视图不访问磁盘；用不含 AppData 的路径，避免被 program-data 分类干扰
+    user_copy = r"D:\downloads\cache.dat"
+    document = ReportDocument(
+        version=1,
+        path=tmp_path / "report.json",
+        root=str(tmp_path),
+        partial=False,
+        groups=[
+            ReportGroup(
+                id=1,
+                status="confirmed",
+                size=SIZE,
+                savings_bytes=SIZE,
+                files=[
+                    _file(appdata, file_id="0x1"),
+                    _file(user_copy, file_id="0x2"),
+                ],
+            )
+        ],
+        raw_scan={"root": str(tmp_path)},
+    )
+    policy = ProtectionPolicy(soft=(r"C:\Users\me\AppData\Local",))
+    view = build_view(document, policy=policy)
+    files = {item["path"]: item for item in view["groups"][0]["files"]}
+    assert files[appdata]["protection"] == PROTECTION_SOFT
+    assert files[appdata]["movable"] is False
+    assert files[user_copy]["protection"] is None
+    assert files[user_copy]["movable"] is True
+    assert view["groups"][0]["movableClusters"] == 1

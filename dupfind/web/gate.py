@@ -144,8 +144,39 @@ class PreparedPlan:
         return now >= self.expires_at
 
 
-class PreparedPlanStore:
-    """进程内计划存储：TTL 与容量双重上限，满了淘汰最早的一份。"""
+@dataclass(slots=True)
+class PreparedRestore:
+    """预览时冻结的还原上下文。
+
+    ``RestoreToken`` 绑定报告身份、隔离区指纹、所选 manifest 签名与组集合；
+    这里再绑定「用哪个冲突策略、是否 dry-run、执行范围属于哪份报告」，
+    执行端只验证与执行，不再从请求体推导。
+    """
+
+    token: object  # RestoreToken（避免 gate 反向依赖 restore 的运行时导入）
+    trash: str
+    report_path: str
+    on_conflict: str
+    group_ids: tuple[int, ...]
+    dry_run: bool = False
+    restore_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    created_at: float = 0.0
+    expires_at: float = 0.0
+
+    @property
+    def digest(self) -> str:
+        return self.token.digest  # type: ignore[attr-defined]
+
+    def expired(self, now: float) -> bool:
+        return now >= self.expires_at
+
+
+class _ExpiringStore:
+    """进程内「预览令牌」存储：TTL 与容量双重上限，满了淘汰最早的一份。
+
+    apply 与 restore 共用同一套生命周期语义（``claim`` 原子作废、``restore``
+    回存不续期），只有载荷类型不同。
+    """
 
     def __init__(
         self,
@@ -157,32 +188,36 @@ class PreparedPlanStore:
         self._ttl = int(ttl_seconds)
         self._max = int(max_entries)
         self._clock = clock
-        self._plans: dict[str, PreparedPlan] = {}
+        self._plans: dict[str, object] = {}
         self._lock = threading.Lock()
+
+    @staticmethod
+    def _key(item: object) -> str:
+        raise NotImplementedError
 
     def __len__(self) -> int:
         with self._lock:
             return len(self._plans)
 
-    def put(self, plan: PreparedPlan) -> PreparedPlan:
+    def put(self, plan):
         now = self._clock()
         plan.created_at = now
         plan.expires_at = now + self._ttl
         with self._lock:
             self._prune(now)
             while len(self._plans) >= self._max:
-                oldest = min(self._plans.values(), key=lambda item: item.created_at)
-                self._plans.pop(oldest.plan_id, None)
-            self._plans[plan.plan_id] = plan
+                oldest = min(self._plans.values(), key=lambda item: item.created_at)  # type: ignore[attr-defined]
+                self._plans.pop(self._key(oldest), None)
+            self._plans[self._key(plan)] = plan
         return plan
 
-    def restore(self, plan: PreparedPlan) -> bool:
-        """把被 ``claim`` 取走、但最终没能起线程的计划放回去，**不重置 TTL**。
+    def restore(self, plan) -> bool:
+        """把被 ``claim`` 取走、但最终没能起线程的令牌放回去，**不重置 TTL**。
 
         不能复用 :meth:`put`：那会把 ``expires_at`` 重置成「从现在起再
-        TTL」，让一份快过期的计划凭空续命，违反「预览后 TTL 过期」；容量
-        已满时还会按新的 ``created_at`` 参与淘汰，把别人的计划挤掉。这里
-        原样放回；若它已过期或位置被新计划占用，直接丢弃并返回 False。
+        TTL」，让一份快过期的令牌凭空续命，违反「预览后 TTL 过期」；容量
+        已满时还会按新的 ``created_at`` 参与淘汰，把别人的令牌挤掉。这里
+        原样放回；若它已过期或位置被新令牌占用，直接丢弃并返回 False。
         """
         now = self._clock()
         if plan.expired(now):
@@ -190,22 +225,22 @@ class PreparedPlanStore:
         with self._lock:
             if len(self._plans) >= self._max:
                 return False
-            self._plans[plan.plan_id] = plan
+            self._plans[self._key(plan)] = plan
         return True
 
-    def get(self, plan_id: str) -> PreparedPlan | None:
+    def get(self, plan_id: str):
         now = self._clock()
         with self._lock:
             plan = self._plans.get(plan_id)
             if plan is None:
                 return None
-            if plan.expired(now):
+            if plan.expired(now):  # type: ignore[attr-defined]
                 self._plans.pop(plan_id, None)
                 return None
             return plan
 
-    def claim(self, plan_id: str) -> PreparedPlan | None:
-        """原子地「占用并作废」计划；同一份计划只能被执行一次。
+    def claim(self, plan_id: str):
+        """原子地「占用并作废」令牌；同一份令牌只能被执行一次。
 
         双击「移入隔离区」会并发发出两个执行请求。若先 ``get`` 再在成功启动
         后才 ``drop``，两个请求可能都通过检查，然后两个线程抢同一个隔离区锁 ——
@@ -213,12 +248,12 @@ class PreparedPlanStore:
         删除，保证只有一个请求能拿到。
 
         只在**所有校验通过、即将起线程**时调用：校验失败（例如缺 ``confirm``）
-        时计划必须还在，用户补上确认后应当能直接重试，而不是被迫重新预览。
+        时令牌必须还在，用户补上确认后应当能直接重试，而不是被迫重新预览。
         """
         now = self._clock()
         with self._lock:
             plan = self._plans.pop(plan_id, None)
-            if plan is None or plan.expired(now):
+            if plan is None or plan.expired(now):  # type: ignore[attr-defined]
                 return None
             return plan
 
@@ -231,5 +266,17 @@ class PreparedPlanStore:
             self._plans.clear()
 
     def _prune(self, now: float) -> None:
-        for plan_id in [key for key, item in self._plans.items() if item.expired(now)]:
+        for plan_id in [key for key, item in self._plans.items() if item.expired(now)]:  # type: ignore[attr-defined]
             self._plans.pop(plan_id, None)
+
+
+class PreparedPlanStore(_ExpiringStore):
+    @staticmethod
+    def _key(item: object) -> str:
+        return item.plan_id  # type: ignore[attr-defined]
+
+
+class PreparedRestoreStore(_ExpiringStore):
+    @staticmethod
+    def _key(item: object) -> str:
+        return item.restore_id  # type: ignore[attr-defined]

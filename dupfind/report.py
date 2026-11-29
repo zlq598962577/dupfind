@@ -13,8 +13,9 @@ from .contracts import (
     ContractError,
     validate_coverage,
 )
+from .exclude import EXCLUSION_LABELS
 from .jsonio import read_json, write_json_atomic
-from .models import FileEntry, GroupRecord, ScanStats
+from .models import ExclusionStat, FileEntry, GroupRecord, ScanStats
 from .units import iso_from_mtime, parse_iso
 
 REPORT_VERSION = 1
@@ -33,7 +34,35 @@ def _format_file_id(entry: FileEntry) -> str | None:
     return f"0x{volume:08X}{index:016X}"
 
 
-def build_report(stats: ScanStats, groups: list[GroupRecord]) -> dict[str, Any]:
+def _exclusion_rows(exclusions: dict[str, ExclusionStat]) -> list[dict[str, Any]]:
+    """排除分类 -> 报告行；按「影响最大」排序，前端可直接取前 3 类展示。
+
+    目录级跳过不枚举子树，``files`` 只是已知部分：带 ``filesKnown=false``，
+    前端显示「另有未知数量」，绝不把未知显示成 0。
+    """
+    rows: list[dict[str, Any]] = []
+    for code, stat in exclusions.items():
+        label, kind = EXCLUSION_LABELS.get(code, (code, "file"))
+        rows.append(
+            {
+                "code": code,
+                "label": label,
+                "kind": kind,
+                "dirs": stat.dirs,
+                "files": stat.files,
+                "filesKnown": kind == "file",
+            }
+        )
+    rows.sort(key=lambda row: (-(row["dirs"] + row["files"]), row["code"]))
+    return rows
+
+
+def build_report(
+    stats: ScanStats,
+    groups: list[GroupRecord],
+    *,
+    options: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     ordered = sorted(groups, key=lambda group: (-group.savings_bytes, -group.size, group.id))
     scan_payload: dict[str, Any] = {
         "root": stats.root,
@@ -46,6 +75,12 @@ def build_report(stats: ScanStats, groups: list[GroupRecord]) -> dict[str, Any]:
         "errors": stats.errors,
         "partial": stats.partial,
     }
+    if options is not None:
+        # 生效参数快照：用户事后判断「这份结果是怎么来的」的唯一依据。
+        # 只加可选字段，旧读取端按报告 v1 规则忽略。
+        scan_payload["options"] = dict(options)
+    if stats.exclusions:
+        scan_payload["exclusions"] = _exclusion_rows(stats.exclusions)
     if stats.coverage is not None:
         # 写入前自检：七分区一旦漏项或与总数不符，立刻在生成报告时暴露，
         # 而不是写出坏报告让用户拿去处置。失败抛 ReportError（退出码 3）。
@@ -118,6 +153,10 @@ class ReportDocument:
     raw_scan: dict[str, Any]
     #: 覆盖账七分区；旧报告没有 scan.coverage 时为 None（绝不补 0）。
     coverage: dict[str, int] | None = None
+    #: 生效扫描参数；旧报告没有 scan.options 时为 None（不伪造默认值）。
+    options: dict[str, Any] | None = None
+    #: 排除分类聚合；旧报告没有 scan.exclusions 时为 None（不补 0）。
+    exclusions: list[dict[str, Any]] | None = None
 
 
 def _require(condition: bool, message: str) -> None:
@@ -239,7 +278,59 @@ def parse_report(raw: Any, report_path: Path) -> ReportDocument:
         groups=groups,
         raw_scan=scan,
         coverage=_parse_coverage(scan),
+        options=_parse_options(scan),
+        exclusions=_parse_exclusions(scan),
     )
+
+
+def _parse_options(scan: dict[str, Any]) -> dict[str, Any] | None:
+    """读取 scan.options；缺失返回 None，存在但不是对象则报格式错误。
+
+    报告是长期用户数据：旧报告没有这个字段是正常的，前端显示「旧结果
+    没有记录本次设置」，绝不补一份看起来像真的默认值。
+    """
+    if "options" not in scan:
+        return None
+    raw = scan["options"]
+    if not isinstance(raw, dict):
+        raise ReportError("scan.options 必须是对象")
+    return dict(raw)
+
+
+def _parse_exclusions(scan: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """读取 scan.exclusions（排除分类聚合）；缺失返回 None。
+
+    行结构由本模块写出；读取端只做形状校验，未知字段容忍（报告 v1 规则）。
+    损坏的排除账不该让整份报告不可读 —— 它只影响「跳过了什么」的展示。
+    """
+    if "exclusions" not in scan:
+        return None
+    raw = scan["exclusions"]
+    if not isinstance(raw, list):
+        raise ReportError("scan.exclusions 必须是数组")
+    rows: list[dict[str, Any]] = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ReportError(f"scan.exclusions[{index}] 必须是对象")
+        code = item.get("code")
+        if not isinstance(code, str) or not code:
+            raise ReportError(f"scan.exclusions[{index}].code 非法")
+        dirs = item.get("dirs", 0)
+        files = item.get("files", 0)
+        if not _is_count(dirs) or not _is_count(files):
+            raise ReportError(f"scan.exclusions[{index}] 的 dirs/files 必须是整数")
+        label, kind = EXCLUSION_LABELS.get(code, (code, "file"))
+        rows.append(
+            {
+                "code": code,
+                "label": item.get("label") if isinstance(item.get("label"), str) else label,
+                "kind": item.get("kind") if item.get("kind") in ("dir", "file") else kind,
+                "dirs": dirs,
+                "files": files,
+                "filesKnown": bool(item.get("filesKnown", kind == "file")),
+            }
+        )
+    return rows
 
 
 def _parse_coverage(scan: dict[str, Any]) -> dict[str, int] | None:

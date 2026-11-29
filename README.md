@@ -207,6 +207,47 @@ dupfind empty E:\_dupfind_trash --no-dry-run
 
 `sameSizeFiles` 只统计「所在大小桶成员数 ≥ 2」的文件；`partial` 报告里它只是「已发现部分」。
 
+### 生效参数（`scan.options`）
+
+可选字段，同样不递增报告版本。它记录「这份结果是怎么来的」，用户看到漏检时不必猜：
+
+```json
+"options": {
+  "mode": "name",
+  "minSize": 1024,
+  "maxDepth": null,
+  "sampleSize": 4096,
+  "threads": 4,
+  "excludeAdd": [],
+  "ignoreDirs": ["E:\\Games"],
+  "noExclude": false,
+  "hashAlgorithm": "blake3",
+  "toolVersion": "0.1.0",
+  "configSource": null,
+  "protection": {
+    "schemaVersion": 1,
+    "enabled": true,
+    "policySha256": "…",
+    "builtinVersion": 1
+  }
+}
+```
+
+`mode` 是引擎实际执行的口径：`name`（名字筛候选 + 全量内容比对）、`content`（忽略名字规则，所有同大小文件比对）、`no_hash`（只做名字+大小）。`protection` 是本次扫描生效的保护策略版本，处置时用它比对「保护范围是否变了」。
+
+### 跳过明细（`scan.exclusions`）
+
+可选字段：按**稳定分类码**聚合的排除命中，前端据此给一句人话。
+
+```json
+"exclusions": [
+  {"code": "system_dir", "label": "系统目录", "kind": "dir", "dirs": 2, "files": 0, "filesKnown": false},
+  {"code": "extension", "label": "扩展名黑名单", "kind": "file", "dirs": 0, "files": 25064, "filesKnown": true}
+]
+```
+
+`kind=dir` 的条目没有枚举子树，文件数**不可知**，因此 `filesKnown=false`，界面显示「另有未知数量」而不是 0。分类码：`system_dir`、`dir_name`、`glob`、`ignore_dir`、`hidden_system`、`extension`、`root_file`、`reparse_point`、`too_small`、`max_depth`、`protected_skip`（默认不扫描的临时目录）。
+
 ## 排除规则
 
 三层，均可配置：

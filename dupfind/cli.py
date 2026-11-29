@@ -19,6 +19,7 @@ from .contracts import ContractError
 from .ignore import IgnoreError, IgnoreList
 from .models import GroupRecord, ScanStats
 from .pipeline import ScanOptions, run_scan
+from .protection import ProtectionPolicy
 from .report import REPORT_VERSION, ReportError, build_report, load_report, write_report
 from .report_state import load_effective_state
 from .restore import (
@@ -172,6 +173,7 @@ def scan(
         content_only=content_only,
         cache_path=None if no_cache else Path(os.path.abspath(cache)),
         exclusions_only=exclude_dry_run,
+        protection=ProtectionPolicy.from_config(settings),
         on_excluded=report_excluded,
     )
 
@@ -199,7 +201,7 @@ def scan(
         print(f"[verbose] 分组/校验: {len(groups)} 组，总计 {elapsed} ms", file=sys.stderr)
 
     try:
-        payload = build_report(stats, groups)
+        payload = build_report(stats, groups, options=excluder_options.snapshot())
     except ReportError as exc:
         # 覆盖账写入前自检失败：同样按报告内容错误（退出码 3）而不是崩栈。
         _fail(str(exc), EXIT_REPORT)
@@ -289,6 +291,7 @@ def apply(
         verify_content=not no_verify,
         ignore=ignore_list,
         skip_group_ids=skip_group_ids,
+        protection=ProtectionPolicy.from_config(settings),
     )
     try:
         if dry_run:

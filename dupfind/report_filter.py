@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import ntpath
+from dataclasses import dataclass, field
 
 from .ignore import IgnoreList
 from .report import ReportFile, ReportGroup
@@ -92,3 +93,125 @@ def effective_group(group: ReportGroup, ignore: IgnoreList | None) -> ReportGrou
         savings_bytes=savings_of_clusters(clusters, group.size),
         files=files,
     )
+
+
+@dataclass(slots=True)
+class ClusterMeta:
+    """一个物理簇在「当前 keeper 选择」下的视图信息。
+
+    ``freed_bytes`` 是**如果保留别的簇**时这一簇能释放的占用：卡片上的
+    「保留 A（推荐）· 可释放 24MB」与预览/执行的 ``freed`` 同源，避免
+    「卡片说 24MB、预览说 12MB」。
+
+    ``movable`` 与 ``can_keep`` 是两件事：受保护簇**不能移走**但**必须保留**；
+    组内存在受保护簇时，普通簇可以移走却不能选作 keeper（那会把程序数据移走，
+    resolver 会拒绝整组）。前端据此禁用单选，而不是点下去才报错。
+    """
+
+    files: list[ReportFile]
+    occupancy: int
+    protected: str | None = None
+    in_trash: bool = False
+    ignored: bool = False
+
+    @property
+    def key(self) -> str:
+        return cluster_key(self.files[0]) if self.files else ""
+
+    @property
+    def movable(self) -> bool:
+        return self.protected is None and not self.in_trash and not self.ignored
+
+    @property
+    def can_keep(self) -> bool:
+        return not self.in_trash and not self.ignored
+
+
+@dataclass(slots=True)
+class GroupMeta:
+    """一组在当前策略下的完整判定结果（M4 视图/预览共用）。"""
+
+    group_id: int
+    clusters: list[ClusterMeta] = field(default_factory=list)
+    recommended_keep: str | None = None
+    keep_paths: list[str] = field(default_factory=list)
+    freed_by_keeper: dict[str, int] = field(default_factory=dict)
+    actionable: bool = False
+    block_reason: str | None = None
+
+    @property
+    def movable_clusters(self) -> int:
+        return sum(1 for cluster in self.clusters if cluster.movable)
+
+
+def clusters_with_meta(
+    group: ReportGroup,
+    *,
+    policy=None,
+    trash: str | None = None,
+    ignore: IgnoreList | None = None,
+) -> GroupMeta:
+    """逐簇标注保护/隔离区/忽略状态，并算出每个 keeper 的可释放量。
+
+    这是视图与预览共用的唯一聚簇实现：卡片上的「推荐保留」「可释放」必须
+    与 ``build_plan`` 的执行结果同源，不能各算一遍。
+    """
+    from .apply import choose_keep, plan_group
+    from .protection import default_policy, protected_reason
+
+    active = policy if policy is not None else default_policy()
+    meta = GroupMeta(group_id=group.id)
+    clusters = cluster_files(group.files)
+    for cluster in clusters:
+        reasons = [protected_reason(item.path, policy=active) for item in cluster]
+        protected = next((reason for reason in reasons if reason is not None), None)
+        in_trash = _cluster_in_trash(cluster, trash)
+        ignored = bool(ignore is not None and any(ignore.contains(item.path) for item in cluster))
+        meta.clusters.append(
+            ClusterMeta(
+                files=cluster,
+                occupancy=cluster_occupancy(cluster, group.size),
+                protected=protected,
+                in_trash=in_trash,
+                ignored=ignored,
+            )
+        )
+    if len(clusters) < 2:
+        meta.block_reason = "组内只有一份物理数据（硬链接），无可节省空间"
+        return meta
+
+    keep, removals, problem = plan_group(
+        group, "shortest", trash=trash, policy=active
+    )
+    if problem is not None:
+        meta.block_reason = problem
+        return meta
+    meta.recommended_keep = choose_keep(keep, "shortest").path
+    meta.keep_paths = [item.path for item in keep]
+    meta.actionable = True
+    total = sum(cluster.occupancy for cluster in meta.clusters)
+    # 每个簇作为 keeper 时的可释放量。``can_keep`` 是「能不能被用户选作保留项」：
+    # 隔离区副本与忽略目录里的簇不能选（选了就等于把活文件移进隔离区）；
+    # 受保护簇必须保留，所以只有它自己可作 keeper。数字与可选性分开给，
+    # 前端禁用单选时仍能显示「保留它 · 可释放 X」。
+    protected_clusters = [cluster for cluster in meta.clusters if cluster.protected is not None]
+    keepable = (
+        protected_clusters
+        if protected_clusters
+        else [cluster for cluster in meta.clusters if cluster.can_keep]
+    )
+    for candidate in keepable:
+        meta.freed_by_keeper[choose_keep(candidate.files, "shortest").path] = (
+            total - candidate.occupancy
+        )
+    if meta.recommended_keep not in meta.freed_by_keeper and meta.freed_by_keeper:
+        meta.recommended_keep = next(iter(meta.freed_by_keeper))
+    return meta
+
+
+def _cluster_in_trash(cluster: list[ReportFile], trash: str | None) -> bool:
+    if not trash:
+        return False
+    from .apply import _is_in_trash
+
+    return any(_is_in_trash(item.path, trash) for item in cluster)

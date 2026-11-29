@@ -130,6 +130,9 @@ def protected_reason(path: str, cache: CanonicalCache | None = None) -> str | No
 
     判定基于 :func:`canonical`，因此尾随空格、8.3 短名、扩展长度前缀都绕不过去。
     ``cache`` 只用于批量处置时加速，不改变判定结果。
+
+    这里**只有硬保护**：M6 的软保护（AppData 等）在 ``protection.py`` 叠加，
+    因为它是可配置的，而本模块的约定是「永远生效、不受配置影响」。
     """
     drive, rest = ntpath.splitdrive(_resolve(path, cache))
     if not drive:

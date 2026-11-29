@@ -18,24 +18,37 @@ import threading
 import time
 import uuid
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from ..apply import ApplyOptions, ApplyStats, DisposalPlan, ExecutionError, build_plan, execute_plan
 from ..console import capture
-from ..report import ReportDocument
+from ..contracts import (
+    ManifestEntry,
+    ReportFingerprint,
+    RestoreToken,
+    digest_json,
+    manifests_digest,
+    ns_to_json,
+)
+from ..report import ReportDocument, load_report
 from ..report_state import EffectiveState, record_apply_result
 from ..restore import (
     JOURNAL_SUFFIX,
+    MANIFEST_SCAN_LIMIT,
     EmptyOptions,
     EmptyStats,
     RestoreError,
     RestoreOptions,
     RestoreStats,
     discover_manifests,
+    inspect_trash,
     load_manifest,
     run_empty,
     run_restore,
+    trash_fingerprint,
     validate_action,
 )
 from ..safety import CanonicalCache, canonical
@@ -51,7 +64,9 @@ CONFIRM_THRESHOLD_BYTES = 1 << 30
 #: 但涉及上千个目录、几乎无法人工复核的批量操作。
 CONFIRM_THRESHOLD_GROUPS = 100
 #: 还原预览的读取边界：拒绝静默截断，超出部分会在结果里标记 truncated。
-MAX_PREVIEW_MANIFESTS = 500
+#: 与状态回填共用 ``restore.MANIFEST_SCAN_LIMIT``：两处上限不一致会让
+#: 「预览看到 N 批、执行只认前 200 批」的批次静默丢失。
+MAX_PREVIEW_MANIFESTS = MANIFEST_SCAN_LIMIT
 MAX_PREVIEW_MANIFEST_BYTES = 64 * 1024 * 1024
 #: 单个预览最多逐动作校验多少个动作；超出时结果标记 truncated，前端禁用还原。
 MAX_PREVIEW_ACTIONS = 5000
@@ -86,6 +101,9 @@ class PreviewPayload:
     keepMode: str
     trash: str
     dryRun: bool
+    #: 逐组明细（M4-B3）：keeper、removals、freed、skipped code。前端抽屉
+    #: 直接渲染这份，不再自己推导「保留谁、移走谁」。
+    groups: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -103,6 +121,7 @@ class PreviewPayload:
             "keepMode": self.keepMode,
             "trash": self.trash,
             "dryRun": self.dryRun,
+            "groups": self.groups,
         }
 
 
@@ -235,7 +254,87 @@ def build_preview(
         keepMode=plan.mode,
         trash=options.trash_dir,
         dryRun=options.dry_run,
+        groups=_planned_groups_payload(document, plan),
     )
+
+
+def _planned_groups_payload(document: ReportDocument, plan: DisposalPlan) -> list[dict[str, Any]]:
+    """逐组明细：保留谁、移走谁、释放多少、被跳过时的稳定码。
+
+    ``keepPath`` 用 ``choose_keep`` 在保留簇里选代表路径 —— 与 ``build_plan_token``
+    写入令牌的 ``items[].keepPath`` 完全同一个函数，抽屉里看到的就是执行时
+    会保留的那一份。
+    """
+    from ..apply import choose_keep
+
+    by_id = {group.id: group for group in document.groups}
+    rows: list[dict[str, Any]] = []
+    for planned in plan.groups:
+        group = by_id.get(planned.group_id)
+        size = group.size if group is not None else 0
+        keeper = choose_keep(planned.keep, plan.mode)
+        rows.append(
+            {
+                "groupId": planned.group_id,
+                "keepPath": keeper.path,
+                "keepPaths": [item.path for item in planned.keep],
+                "removals": [
+                    {
+                        "path": item.path,
+                        "size": item.size_on_disk if item.size_on_disk is not None else size,
+                    }
+                    for cluster in planned.removals
+                    for item in cluster
+                ],
+                "filesToMove": planned.files_to_move,
+                "freedBytes": planned.freed_bytes,
+                "freedText": format_size(planned.freed_bytes),
+                "skipped": None,
+            }
+        )
+    for group_id, reason in plan.skipped:
+        rows.append(
+            {
+                "groupId": group_id,
+                "keepPath": None,
+                "keepPaths": [],
+                "removals": [],
+                "filesToMove": 0,
+                "freedBytes": 0,
+                "freedText": format_size(0),
+                # 稳定码：前端按码给文案，不解析中文
+                "skipped": _skip_code(reason),
+                "skippedReason": reason,
+            }
+        )
+    rows.sort(key=lambda row: row["groupId"])
+    return rows
+
+
+def _skip_code(reason: str) -> str:
+    """把内部跳过原因映射成稳定机器码（预览的 ``skipped`` 字段）。
+
+    只有 ``report_changed``/``plan_changed`` 这类变化才是 409；逐组跳过是
+    预览结果的一部分，用 ``skipped_reason`` 之外的短码即可。契约 §5.2 的
+    ``groups[].skipped`` 是人话，这里给前端的是可 switch 的标识。
+    """
+    if "已处置" in reason or "已忽略" in reason:
+        return "already_handled"
+    if "非确认组" in reason:
+        return "not_confirmed"
+    if "忽略目录" in reason:
+        return "ignored"
+    if "阈值" in reason:
+        return "below_min_savings"
+    if "受保护" in reason:
+        return "protected"
+    if "隔离区" in reason:
+        return "in_trash"
+    if "硬链接" in reason or "只有一份物理数据" in reason:
+        return "single_cluster"
+    if "保留项" in reason:
+        return "invalid_keeper"
+    return "not_actionable"
 
 
 @dataclass
@@ -449,9 +548,27 @@ class DisposalTaskManager:
         return task
 
     def start_restore(
-        self, target: str, options: RestoreOptions, *, report_path: str = ""
+        self,
+        target: str,
+        options: RestoreOptions,
+        *,
+        report_path: str = "",
+        before_run: Callable[[], None] | None = None,
     ) -> DisposalTask:
+        """启动还原任务；``before_run`` 在**拿到锁之后、动任何文件之前**执行。
+
+        M3-S6 的锁内复核（重算隔离区指纹与 manifest 签名、比对令牌）必须
+        在这里跑：预览校验与取锁之间的窗口里，另一个标签页可能已经清空或
+        还原了隔离区。复核失败时任务不启动、锁立即释放，磁盘零变化。
+        """
         task, lock = self._claim("restore", target, report_path)
+        try:
+            if before_run is not None:
+                before_run()
+        except BaseException:
+            lock.release()
+            self._discard(task)
+            raise
         try:
             thread = threading.Thread(
                 target=self._run_restore,
@@ -470,8 +587,22 @@ class DisposalTaskManager:
             raise
         return task
 
-    def start_empty(self, trash: str, options: EmptyOptions) -> DisposalTask:
+    def start_empty(
+        self,
+        trash: str,
+        options: EmptyOptions,
+        *,
+        before_run: Callable[[], None] | None = None,
+    ) -> DisposalTask:
+        """启动清空任务；``before_run`` 在锁内、删除任何文件之前执行。"""
         task, lock = self._claim("empty", trash)
+        try:
+            if before_run is not None:
+                before_run()
+        except BaseException:
+            lock.release()
+            self._discard(task)
+            raise
         try:
             thread = threading.Thread(
                 target=self._run_empty,
@@ -488,6 +619,11 @@ class DisposalTaskManager:
             lock.release()
             raise
         return task
+
+    def _discard(self, task: DisposalTask) -> None:
+        """启动前校验失败：任务从未运行，不该留在任务列表里冒充一次处置。"""
+        with self._lock:
+            self._tasks.pop(task.id, None)
 
     # --- 执行 -------------------------------------------------------
 
@@ -852,6 +988,10 @@ def build_restore_preview(
     group_bytes = {group_id: 0 for group_id in targets}
     group_trashes: dict[int, set[str]] = {group_id: set() for group_id in targets}
     collected: list[tuple[int, str, Any, dict[str, Any]]] = []
+    #: 真正计入「将还原」的组 -> 承载它们的隔离区集合；用于判定跨区与选指纹
+    restorable_trashes: dict[int, set[str]] = {group_id: set() for group_id in targets}
+    #: 本次预览实际选中的 manifest（快照绝对路径）与它所在的隔离区
+    selected_manifests: dict[str, set[str]] = {}
     unsafe: set[int] = set()
     trashes: list[dict[str, Any]] = []
     unscoped = 0
@@ -921,6 +1061,9 @@ def build_restore_preview(
                         truncated = True
                         break
                     collected.append((action.group_id, trash, action, bucket))
+                    # manifest.path 是快照路径；journal-only 记录的快照不存在，
+                    # 令牌签名仍用同一逻辑批次路径（契约 §4.3）。
+                    selected_manifests.setdefault(str(manifest.path), set()).add(trash)
         if len(collected) >= MAX_PREVIEW_ACTIONS:
             break
 
@@ -941,6 +1084,7 @@ def build_restore_preview(
             group_files[group_id] += 1
             group_bytes[group_id] += action.size
             group_trashes[group_id].add(trash)
+            restorable_trashes[group_id].add(trash)
             bucket["files"] += 1
             bucket["bytes"] += action.size
             continue
@@ -979,9 +1123,23 @@ def build_restore_preview(
     ]
     total_files = sum(group_files.values())
     total_bytes = sum(group_bytes.values())
+    # 隔离区指纹：预览与执行共用同一份，执行端锁内重算比对。
+    # 拿不到指纹（marker 缺失/损坏、目录不存在）不影响「查看」，只是不能还原。
+    fingerprint, fingerprint_error = _trash_fingerprint_payload(
+        trashes, report_level=group_ids is None
+    )
+    trash_path = fingerprint["path"] if fingerprint else None
+    manifest_signature = None
+    if trash_path is not None:
+        try:
+            entries = _selected_manifest_entries(trash_path, report_key, target_set)
+        except RestoreError:
+            entries = []
+        manifest_signature = manifests_digest(entries)
     return {
         "reportPath": str(document.path),
         "identityOk": state.identity_ok,
+        "manifestTruncated": state.manifest_truncated,
         "groupIds": targets,
         "groups": groups_payload,
         "trashes": trashes,
@@ -993,14 +1151,187 @@ def build_restore_preview(
         "totalOtherReportManifests": sum(
             bucket["otherReportManifests"] for bucket in trashes
         ),
-        "truncated": truncated,
+        # 状态回填被截断同样算「预览不完整」：仍有更早批次的组没被看到，
+        # 前端必须禁用「还原全部」，否则用户会以为已经全还原。
+        "truncated": truncated or state.manifest_truncated,
         "totalFiles": total_files,
         "totalBytes": total_bytes,
         "totalText": format_size(total_bytes),
         "totalAlready": sum(bucket["alreadyRestored"] for bucket in trashes),
         "totalRejected": sum(bucket["rejected"] for bucket in trashes),
         "totalUnreadable": sum(bucket["unreadable"] for bucket in trashes),
+        "trashFingerprint": fingerprint,
+        "trashFingerprintError": fingerprint_error,
+        "manifestSignature": manifest_signature,
     }
+
+
+def _manifest_pair_stats(path) -> tuple[int, int]:
+    """(快照 + journal 的字节和, 两者较新的 mtimeNs)；缺失的一侧按 0。"""
+    total = 0
+    latest = 0
+    for candidate in (str(path), str(path) + JOURNAL_SUFFIX):
+        try:
+            info = os.stat(long_path(candidate), follow_symlinks=False)
+        except OSError:
+            continue
+        total += int(info.st_size)
+        latest = max(latest, int(info.st_mtime_ns))
+    return total, latest
+
+
+def _selected_manifest_entries(trash: str, report_key: str, group_ids) -> list[ManifestEntry]:
+    """本次预览/还原实际选中的 manifest 子集（快照+journal 合并为一行）。
+
+    契约 §4.3：``RestoreToken.manifestSignature`` 只覆盖选中的 manifest 子集，
+    而不是整个隔离区 —— 无关批次新增文件不应阻止恢复已选批次。选择规则必须
+    在预览与执行两端完全一致：同一份报告、且至少有一个可还原动作落在目标组。
+    """
+    targets = set(group_ids)
+    try:
+        manifests = discover_manifests(trash)
+    except RestoreError:
+        return []
+    entries: list[ManifestEntry] = []
+    for path in manifests:
+        if _manifest_file_size(path) > MAX_PREVIEW_MANIFEST_BYTES:
+            continue
+        try:
+            document = load_manifest(path)
+        except (OSError, RestoreError):
+            continue
+        if _manifest_report_key(document) != report_key:
+            continue
+        if not any(action.group_id in targets for action in document.restorable):
+            continue
+        size, mtime_ns = _manifest_pair_stats(path)
+        entries.append(ManifestEntry(path=str(document.path), size=size, mtime_ns=mtime_ns))
+    return entries
+
+
+def build_restore_token(
+    document: ReportDocument,
+    preview: dict[str, Any],
+    *,
+    on_conflict: str,
+    group_ids: list[int],
+    report_fingerprint: ReportFingerprint,
+) -> RestoreToken:
+    """把还原预览固化成 ``RestoreToken``；预览不可还原时拒绝签发。
+
+    ``previewDigest`` 只覆盖决定「会动哪些文件」的稳定字段，剔除耗时、任务
+    进度等易变项 —— 否则同一个预览刷新两次就会 digest 不同。
+    """
+    from ..contracts import ContractError, ErrorCode, TrashFingerprint
+
+    fingerprint_raw = preview.get("trashFingerprint")
+    signature = preview.get("manifestSignature")
+    if fingerprint_raw is None or signature is None:
+        raise ContractError(
+            ErrorCode.TRASH_INVALID,
+            preview.get("trashFingerprintError") or "隔离区指纹不可用，无法签发还原计划",
+            current={"trash": preview.get("trashFingerprintError")},
+        )
+    trash = TrashFingerprint.from_dict(fingerprint_raw)
+    if trash.truncated:
+        raise ContractError(
+            ErrorCode.TRASH_INVALID,
+            "隔离区枚举被截断，无法签发还原计划；请用 CLI 处理",
+        )
+    if preview.get("truncated"):
+        raise ContractError(
+            ErrorCode.RESTORE_CHANGED,
+            "还原预览不完整（manifest 或动作超出上限），请缩小范围或使用 CLI",
+        )
+    preview_digest = digest_json(
+        {
+            "report": report_fingerprint.to_dict(),
+            "trash": trash.to_dict(),
+            "manifestSignature": signature,
+            "onConflict": on_conflict,
+            "groupIds": sorted(int(group_id) for group_id in group_ids),
+            "totalFiles": int(preview.get("totalFiles") or 0),
+            "totalBytes": int(preview.get("totalBytes") or 0),
+        }
+    )
+    return RestoreToken.create(
+        report=report_fingerprint,
+        trash=trash,
+        manifest_signature=signature,
+        on_conflict=on_conflict,
+        effective_group_ids=group_ids,
+        preview_digest=preview_digest,
+        issued_at=datetime.now().astimezone(),
+    )
+
+
+def verify_restore_token(
+    token: RestoreToken,
+    *,
+    trash: str,
+    report_key: str,
+    group_ids: list[int] | None = None,
+) -> None:
+    """锁内复核：重算隔离区指纹与 manifest 签名，与令牌比对。
+
+    必须在持有 ``TrashLock`` 时调用。任何变化 → ``restore_changed``：
+    用户能做的只有重新预览，与「预览后隔离区被清空/还原」的语义一致。
+    """
+    from ..contracts import ContractError, ErrorCode
+
+    if group_ids is not None and sorted(int(item) for item in group_ids) != list(
+        token.effective_group_ids
+    ):
+        raise ContractError(
+            ErrorCode.GROUP_IDS_REQUIRED,
+            "执行请求的 groupIds 与预览时不一致，请重新预览",
+            current={"expected": list(token.effective_group_ids)},
+        )
+    try:
+        inspection = inspect_trash(trash)
+        current = trash_fingerprint(inspection)
+    except (RestoreError, OSError) as exc:
+        raise ContractError(ErrorCode.TRASH_INVALID, str(exc)) from exc
+    if not token.trash.same_identity(current):
+        raise ContractError(
+            ErrorCode.RESTORE_CHANGED,
+            "隔离区状态已变化（可能被清空或替换），请重新预览还原",
+            current=current.to_dict(),
+        )
+    entries = _selected_manifest_entries(trash, report_key, token.effective_group_ids)
+    if manifests_digest(entries) != token.manifest_signature:
+        raise ContractError(
+            ErrorCode.RESTORE_CHANGED,
+            "还原记录在预览后发生了变化，请重新预览",
+        )
+
+
+def _trash_fingerprint_payload(
+    trashes: list[dict[str, Any]], *, report_level: bool
+) -> tuple[dict[str, Any] | None, str | None]:
+    """预览返回的隔离区指纹（还原令牌绑定它）。
+
+    * 组级还原：可能跨多个隔离区，逐个给出，前端执行时必须选一个（契约
+      ``RestoreToken.trash`` 只有一个）；这里取第一个有内容的隔离区。
+    * 报告级：同样只取第一个；``crossTrashGroupIds`` 已单独提示跨区组。
+
+    返回 ``(fingerprint, error)``：指纹不可得时 ``fingerprint=None`` 并给出
+    机器可读原因（``trash_invalid``/``truncated``），前端据此禁用还原按钮。
+    """
+    for bucket in trashes:
+        if not bucket["exists"]:
+            continue
+        if not bucket["files"] and not bucket["alreadyRestored"]:
+            continue
+        try:
+            inspection = inspect_trash(bucket["path"])
+            fingerprint = trash_fingerprint(inspection)
+        except (RestoreError, OSError) as exc:
+            return None, str(exc)
+        if fingerprint.truncated:
+            return fingerprint.to_dict(), "truncated"
+        return fingerprint.to_dict(), None
+    return None, None
 
 
 def scan_restore_scope(
@@ -1093,6 +1424,176 @@ def default_trash_for(root: str) -> str:
         raise RestoreError(str(exc)) from exc
 
 
+# ---------------------------------------------------------------------------
+# 隔离区中心（M3-S6）
+# ---------------------------------------------------------------------------
+
+
+def trash_center(trash: str | None = None, *, report_path: str | None = None) -> dict[str, Any]:
+    """隔离区中心的只读快照：汇总三数 + 逻辑批次 + 指纹。
+
+    ``trash`` 省略时按 ``report_path`` 的盘符派生默认隔离区；两者都缺时
+    直接报错 —— 「猜一个隔离区给用户看」正是清空误伤的开端。
+
+    数字口径（每个屏幕只出现一个主数字）：
+    * ``reclaimableBytes``：链接闭合的物理占用，是「清空后可释放」；
+    * ``bytes``：全部 payload 的物理占用，进技术详情。
+    """
+    if trash:
+        root = validate_trash_path(trash)
+    elif report_path:
+        try:
+            document = load_report(ntpath.abspath(report_path))
+        except (OSError, ValueError, RestoreError) as exc:
+            raise RestoreError(f"无法读取报告以确定默认隔离区: {exc}") from exc
+        root = default_trash_for(document.root)
+    else:
+        raise RestoreError("需要隔离区路径或报告路径")
+    exists = os.path.isdir(root)
+    payload: dict[str, Any] = {
+        "trash": root,
+        "exists": exists,
+        "fileCount": 0,
+        "bytes": 0,
+        "reclaimableBytes": 0,
+        "logicalBytes": 0,
+        "allocatedUnknownFiles": 0,
+        "manifestCount": 0,
+        "skippedLinks": 0,
+        "truncated": False,
+        "batches": [],
+        "fingerprint": None,
+        "fingerprintError": None,
+    }
+    if not exists:
+        payload["reason"] = "not_found"
+        return payload
+    try:
+        inspection = inspect_trash(root)
+    except RestoreError as exc:
+        # 目录存在但不是合法隔离区（marker/manifest 不合法）
+        payload["reason"] = "trash_invalid"
+        payload["message"] = str(exc)
+        return payload
+    payload.update(
+        {
+            "fileCount": inspection.files,
+            "bytes": inspection.allocated_bytes,
+            "reclaimableBytes": inspection.reclaimable_bytes,
+            "logicalBytes": inspection.logical_bytes,
+            "allocatedUnknownFiles": inspection.unmeasured
+            + sum(1 for record in inspection.groups.values() if record["unknown"]),
+            "manifestCount": inspection.manifest_count,
+            "skippedLinks": inspection.skipped_links,
+            "truncated": inspection.truncated,
+            "batches": [
+                {
+                    "path": batch.path,
+                    "size": batch.size,
+                    # 与契约一致：mtimeNs 一律十进制字符串（超过 2^53 的纳秒
+                    # 以 JSON 数字进浏览器会丢位）
+                    "mtimeNs": ns_to_json(batch.mtime_ns),
+                    "modifiedAt": _iso_mtime_ns(batch.mtime_ns),
+                    "journalOnly": batch.journal_only,
+                    "actions": batch.actions,
+                    "report": batch.report,
+                }
+                for batch in reversed(inspection.batches)
+            ],
+        }
+    )
+    try:
+        fingerprint = trash_fingerprint(inspection)
+    except RestoreError as exc:
+        payload["fingerprintError"] = str(exc)
+    else:
+        payload["fingerprint"] = fingerprint.to_dict()
+        if fingerprint.truncated:
+            payload["fingerprintError"] = "truncated"
+    return payload
+
+
+def _iso_mtime_ns(mtime_ns: int) -> str | None:
+    try:
+        return iso_from_mtime(mtime_ns / 1_000_000_000)
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
+def build_empty_preview(
+    trash: str, *, keep_manifests: bool = True, limit: int = 20
+) -> dict[str, Any]:
+    """清空预览：文件数、可释放、批次、未登记文件与指纹。
+
+    「未登记文件」= 枚举到的 payload 里，没有出现在任何 manifest 动作 ``dst``
+    中的文件。清空会连它们一起删除，用户必须提前看到这个数字。
+    """
+    root = validate_trash_path(trash)
+    if not os.path.isdir(root):
+        raise RestoreError(f"隔离区不存在: {root}")
+    inspection = inspect_trash(root, keep_manifests=keep_manifests)
+    registered = _registered_payload(root, inspection.manifests)
+    unregistered = [
+        path
+        for path in inspection.payload
+        if os.path.normcase(ntpath.abspath(str(path))) not in registered
+    ]
+    fingerprint_error: str | None = None
+    fingerprint: dict[str, Any] | None = None
+    try:
+        fingerprint = trash_fingerprint(inspection, keep_manifests=keep_manifests).to_dict()
+    except RestoreError as exc:
+        fingerprint_error = str(exc)
+    if inspection.truncated:
+        fingerprint_error = "truncated"
+    return {
+        "trash": root,
+        "fileCount": inspection.files,
+        "bytes": inspection.allocated_bytes,
+        "reclaimableBytes": inspection.reclaimable_bytes,
+        "logicalBytes": inspection.logical_bytes,
+        "reclaimableText": format_size(inspection.reclaimable_bytes),
+        "allocatedUnknownFiles": inspection.unmeasured
+        + sum(1 for record in inspection.groups.values() if record["unknown"]),
+        "manifestCount": inspection.manifest_count,
+        "keepManifests": keep_manifests,
+        "skippedLinks": inspection.skipped_links,
+        "truncated": inspection.truncated,
+        "unregisteredFiles": len(unregistered),
+        "unregisteredBytes": sum(_safe_size(path) for path in unregistered),
+        "sample": [str(path) for path in inspection.payload[: max(1, int(limit))]],
+        "fingerprint": fingerprint,
+        "fingerprintError": fingerprint_error,
+    }
+
+
+def _safe_size(path) -> int:
+    try:
+        return int(os.stat(long_path(str(path)), follow_symlinks=False).st_size)
+    except OSError:
+        return 0
+
+
+def _registered_payload(root: str, manifests: list) -> set[str]:
+    """manifest 动作登记过的 dst（规范化绝对路径）。
+
+    只用于区分「未登记文件」，不参与任何安全判定：真正的还原校验仍是
+    ``validate_action``（镜像路径 + 重解析点）。
+    """
+    registered: set[str] = set()
+    for path in manifests:
+        try:
+            document = load_manifest(path)
+        except (OSError, RestoreError):
+            continue
+        for action in document.actions:
+            try:
+                registered.add(os.path.normcase(ntpath.abspath(action.dst)))
+            except (OSError, ValueError):
+                continue
+    return registered
+
+
 __all__ = [
     "CONFIRM_THRESHOLD_BYTES",
     "CONFIRM_THRESHOLD_FILES",
@@ -1102,12 +1603,16 @@ __all__ = [
     "RestoreScopeError",
     "TrashBusy",
     "TrashLock",
+    "build_empty_preview",
     "build_preview",
     "build_restore_preview",
+    "build_restore_token",
     "default_trash_for",
     "restore_target_groups",
     "restore_trash_candidates",
     "scan_restore_scope",
+    "trash_center",
     "validate_restore_scope",
     "validate_trash_path",
+    "verify_restore_token",
 ]

@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from .console import say
+from .contracts import ManifestEntry, PayloadEntry, TrashFingerprint, sha256_digest
 from .jsonio import read_json, write_json_atomic
 from .models import FILE_ATTRIBUTE_REPARSE_POINT
 from .safety import CanonicalCache, canonical, protected_reason
@@ -47,6 +48,11 @@ MANIFEST_GLOB = "manifest-*.json"
 JOURNAL_SUFFIX = ".journal"
 CONFLICT_MODES = ("skip", "rename", "overwrite")
 MANIFEST_VERSION = 1
+#: 一次还原预览 / 状态回填最多读取多少份 manifest。超过即 truncated：报告级
+#: 「还原全部」不能静默漏掉更早的批次 —— 用户会以为已经全部还原。
+#: 预览与状态回填必须用**同一个**上限，否则「预览看到 N 批、状态只认 200 批」
+#: 会让按钮可点却漏批次。
+MANIFEST_SCAN_LIMIT = 500
 # dupfind 自己产出的 manifest 命名：manifest-YYYYMMDD-HHMMSS[-N].json
 # 必须严格匹配，不能只认 "manifest-" 前缀 —— 否则 `assets/manifest-assets.json`
 # 这类无关文件会被当成「这是隔离区」的证据，让 empty 删掉真实目录。
@@ -164,6 +170,68 @@ class EmptyStats:
     allocated_unknown_files: int = 0
     kept_manifests: int = 0
     failed: int = 0
+
+
+@dataclass(slots=True)
+class TrashBatch:
+    """隔离区里的一个**逻辑批次**：快照 + journal 合并成一行。
+
+    ``size`` 是快照 + journal 的字节和（journal 是崩溃恢复的权威动作来源，
+    必须一起算）；``mtime_ns`` 取两者较新值。``journal_only`` 表示快照尚未
+    落盘（apply 中途被强杀），这种批次同样必须被列出与还原。
+    """
+
+    path: str
+    size: int
+    mtime_ns: int
+    journal_only: bool = False
+    actions: int = 0
+    report: str | None = None
+
+
+@dataclass(slots=True)
+class TrashInspection:
+    """一次完整的隔离区枚举结果（文件系统口径，不按 manifest 汇总）。
+
+    预览、清空、还原、指纹全部从这一个对象派生，保证「看到的」与「算出来的」
+    是同一批文件。``truncated`` 表示枚举被上限截断：此时**不允许**签发还原
+    令牌或执行清空 —— 未枚举到的文件同样会被 empty 删除。
+    """
+
+    root: str
+    payload: list[Path]
+    manifests: list[Path]
+    batches: list[TrashBatch]
+    skipped_links: int
+    truncated: bool
+    #: 每个物理文件的聚合：paths/size/nlink/allocated/unknown/identity
+    groups: dict[object, dict[str, Any]]
+    unmeasured: int
+
+    @property
+    def files(self) -> int:
+        return len(self.payload)
+
+    @property
+    def allocated_bytes(self) -> int:
+        return sum(int(record["allocated"]) for record in self.groups.values())
+
+    @property
+    def logical_bytes(self) -> int:
+        return sum(int(record["size"]) for record in self.groups.values())
+
+    @property
+    def reclaimable_bytes(self) -> int:
+        return sum(
+            int(record["allocated"])
+            for record in self.groups.values()
+            if _links_closed(record) and not record["unknown"]
+        )
+
+    @property
+    def manifest_count(self) -> int:
+        return len(self.batches)
+
 
 
 # ---------------------------------------------------------------------------
@@ -876,6 +944,216 @@ def _links_closed(record: dict[str, Any]) -> bool:
     return nlink == 1
 
 
+#: 一次 inspect 最多枚举多少个 payload 文件。超过即 ``truncated``，预览仍可看，
+#: 但不允许签发还原令牌或清空 —— 未枚举到的文件同样会被 empty 删除。
+MAX_INSPECT_FILES = 200_000
+
+
+def _stat_batch(path: Path) -> tuple[int, int] | None:
+    """(字节数, mtime_ns)；快照与 journal 合并时取和与较新值。"""
+    try:
+        info = os.stat(long_path(str(path)), follow_symlinks=False)
+    except OSError:
+        return None
+    return int(info.st_size), int(info.st_mtime_ns)
+
+
+def _logical_batches(manifests: list[Path]) -> list[TrashBatch]:
+    """把快照与 journal 合并成逻辑批次，一行一批。
+
+    journal 是崩溃恢复的权威动作来源：只写了 journal、快照还没落盘的批次
+    也必须出现（``journal_only=True``），否则崩溃后用户既看不到这批文件，
+    也无从还原。
+    """
+    snapshots: dict[str, tuple[int, int]] = {}
+    journals: dict[str, tuple[int, int]] = {}
+    for path in manifests:
+        text = str(path)
+        if _is_journal_name(path.name):
+            key = ntpath.normcase(ntpath.abspath(text[: -len(JOURNAL_SUFFIX)]))
+            target = journals
+        else:
+            key = ntpath.normcase(ntpath.abspath(text))
+            target = snapshots
+        stat = _stat_batch(path)
+        if stat is not None:
+            target[key] = stat
+
+    batches: list[TrashBatch] = []
+    for key in sorted(set(snapshots) | set(journals)):
+        snapshot = snapshots.get(key)
+        journal = journals.get(key)
+        size = (snapshot[0] if snapshot else 0) + (journal[0] if journal else 0)
+        mtimes = [item[1] for item in (snapshot, journal) if item is not None]
+        if not mtimes:
+            continue
+        batches.append(
+            TrashBatch(
+                path=key,
+                size=size,
+                mtime_ns=max(mtimes),
+                journal_only=snapshot is None,
+            )
+        )
+    batches.sort(key=lambda batch: (batch.mtime_ns, batch.path))
+    return batches
+
+
+def inspect_trash(
+    trash: str | Path,
+    *,
+    keep_manifests: bool = True,
+    max_files: int | None = None,
+) -> TrashInspection:
+    """统一枚举隔离区：payload、manifest、逻辑批次与物理文件聚合。
+
+    预览、清空、还原与指纹都从这里派生，保证口径一致。``truncated`` 为真时
+    调用方**必须**拒绝签发还原令牌或执行清空。
+
+    ``keep_manifests`` 只影响指纹里的 ``keepManifests`` 标志（镜像
+    ``EmptyOptions.keep_manifests``），不改变枚举结果。
+    """
+    root = _validate_trash(str(trash))
+    if not os.path.isdir(long_path(root)):
+        raise RestoreError(f"隔离区不存在: {root}")
+    limit = MAX_INSPECT_FILES if max_files is None else int(max_files)
+    files, manifests, skipped_links = _collect_trash(root)
+    truncated = len(files) > limit
+    if truncated:
+        files = files[:limit]
+    # 没有 manifest 也没有 marker 的目录不是隔离区：多半是把资料目录写错了，
+    # empty 是不可逆的，必须拒绝而不是照删。
+    if not manifests and not os.path.exists(long_path(trash_marker_path(root))):
+        raise RestoreError(
+            f"目录根下没有 dupfind 的 manifest-<时间戳>.json，看起来不是隔离区，拒绝处理: {root}"
+        )
+    _check_trash_identity(root, manifests)
+
+    groups: dict[object, dict[str, Any]] = {}
+    unmeasured = 0
+    for path in files:
+        meta = _empty_file_metrics(path)
+        if meta is None:
+            # 仍会被删除，但计不进任何字节口径；不计数会静默漏掉它。
+            unmeasured += 1
+            continue
+        size, nlink, allocated, identity = meta
+        key: object = identity if identity is not None else ("path", _norm(str(path)))
+        record = groups.get(key)
+        if record is None:
+            groups[key] = {
+                "paths": [path],
+                "size": size,
+                "nlink": nlink,
+                "allocated": allocated if allocated is not None else size,
+                "unknown": allocated is None,
+                "identity": identity,
+            }
+            continue
+        paths = record["paths"]
+        assert isinstance(paths, list)
+        paths.append(path)
+        if allocated is not None and record["unknown"]:
+            record["allocated"] = allocated
+            record["unknown"] = False
+
+    batches = _logical_batches(manifests)
+    for batch in batches:
+        try:
+            document = load_manifest(batch.path)
+        except (RestoreError, OSError, ValueError):
+            continue
+        batch.actions = len(document.actions)
+        batch.report = document.report
+
+    return TrashInspection(
+        root=root,
+        payload=files,
+        manifests=manifests,
+        batches=batches,
+        skipped_links=skipped_links,
+        truncated=truncated,
+        groups=groups,
+        unmeasured=unmeasured,
+    )
+
+
+def trash_fingerprint(
+    inspection: TrashInspection,
+    *,
+    keep_manifests: bool = True,
+    marker_sha256: str | None = None,
+) -> TrashFingerprint:
+    """从 inspect 结果构造契约指纹；marker 缺失/不可读时 ``trash_invalid``。
+
+    ``truncated`` 会原样进入指纹：契约规定截断的指纹 ``same_as`` 恒为 false、
+    ``RestoreToken`` 拒绝构造，因此调用方据此拒绝执行。展示层仍可拿到它，
+    用来告诉用户「隔离区很大，请用 CLI」。
+
+    ``marker_sha256`` 由调用方传入时直接使用（例如已读过一次 marker），否则
+    读取原始字节计算 —— 契约要求对原始字节做 SHA-256，不解析、不重排。
+    """
+    if marker_sha256 is None:
+        marker_path = trash_marker_path(inspection.root)
+        try:
+            with open(long_path(marker_path), "rb") as handle:
+                marker_sha256 = sha256_digest(handle.read())
+        except FileNotFoundError as exc:
+            raise RestoreError(
+                f"隔离区缺少身份标记，请先用 CLI --adopt 认领: {marker_path}"
+            ) from exc
+        except OSError as exc:
+            raise RestoreError(f"隔离区身份标记无法读取: {marker_path}") from exc
+    # 物理身份按路径反查 inspect 已聚合的簇：同一硬链接簇的多条路径必须得到
+    # 同一个 identity，否则指纹会把它们算成不同物理文件。
+    identity_by_path = {
+        str(path): record["identity"]
+        for record in inspection.groups.values()
+        for path in record["paths"]
+    }
+    payload: list[PayloadEntry] = []
+    for path in inspection.payload:
+        try:
+            info = os.stat(long_path(str(path)), follow_symlinks=False)
+        except OSError as exc:
+            raise RestoreError(f"payload 无法读取: {path}") from exc
+        identity = identity_by_path.get(str(path))
+        payload.append(
+            PayloadEntry(
+                relpath=_payload_relpath(path, inspection.root),
+                size=int(info.st_size),
+                mtime_ns=int(info.st_mtime_ns),
+                nlink=max(1, int(info.st_nlink)),
+                identity=":".join(str(part) for part in identity)
+                if identity is not None
+                else ntpath.normcase(ntpath.abspath(str(path))),
+            )
+        )
+    manifests = [
+        ManifestEntry(path=batch.path, size=batch.size, mtime_ns=batch.mtime_ns)
+        for batch in inspection.batches
+    ]
+    return TrashFingerprint.create(
+        path=inspection.root,
+        payload=payload,
+        manifests=manifests,
+        marker_sha256=marker_sha256,
+        allocated_bytes=inspection.allocated_bytes,
+        skipped_links=inspection.skipped_links,
+        keep_manifests=keep_manifests,
+        truncated=inspection.truncated,
+    )
+
+
+def _payload_relpath(path: Path, root: str) -> str:
+    try:
+        relative = ntpath.relpath(ntpath.abspath(str(path)), ntpath.abspath(root))
+    except ValueError as exc:
+        raise RestoreError(f"payload 路径无法相对隔离区: {path}") from exc
+    return relative.replace("/", "\\")
+
+
+
 def _check_trash_identity(root: str, manifests: list[Path]) -> None:
     """确认 ``root`` 真的是 dupfind 隔离区，而不是「根下恰好有个同名文件」。
 
@@ -958,61 +1236,30 @@ def run_empty(trash: str, options: EmptyOptions, stats: EmptyStats | None = None
         return 1
 
     stats = stats if stats is not None else EmptyStats()
-    files, manifests, skipped_links = _collect_trash(root)
-    # manifests 里还混着 .json.journal（与快照同生共死），计数时只算快照
-    snapshot_count = sum(1 for path in manifests if not _is_journal_name(path.name))
+    # 预览与执行共用同一个枚举：预览数字小于实际删除，比没有预览更危险。
+    inspection = inspect_trash(root, keep_manifests=options.keep_manifests)
+    if inspection.truncated:
+        # 截断的枚举不能用来清空：未枚举到的文件同样会被删除，而用户看到的
+        # 数字小于实际，等于给了虚假的「只有这么多」。
+        raise RestoreError(
+            f"隔离区文件数超过 {MAX_INSPECT_FILES}，无法安全清空；请先用 CLI 分批处理: {root}"
+        )
+    files = inspection.payload
+    manifests = inspection.manifests
+    skipped_links = inspection.skipped_links
+    groups = inspection.groups
+    # manifests 里还混着 .json.journal（与快照同生共死），计数时只算逻辑批次
+    snapshot_count = inspection.manifest_count
     if options.keep_manifests:
         stats.kept_manifests = snapshot_count
     if skipped_links:
         say(f"跳过 {skipped_links} 个符号链接/junction（不跟随，避免越界删除）")
 
-    # 真正的隔离区一定有 manifest。没有 manifest 的目录不是隔离区 —— 多半是
-    # 用户把路径写错成了资料目录（dupfind empty D:\照片），这是不可逆操作，
-    # 必须拒绝而不是照删。
-    if not manifests and not os.path.exists(long_path(trash_marker_path(root))):
-        raise RestoreError(
-            f"目录根下没有 dupfind 的 manifest-<时间戳>.json，看起来不是隔离区，拒绝清空: {root}"
-        )
-    _check_trash_identity(root, manifests)
-
-    # 按物理文件（FileId）聚合，才能在清空时区分「真正释放」与「仍有外部硬链接」。
-    groups: dict[object, dict[str, Any]] = {}
-    unmeasured = 0
-    for path in files:
-        meta = _empty_file_metrics(path)
-        if meta is None:
-            # 仍会被删除，但计不进任何字节口径；不计数会静默漏掉它。
-            unmeasured += 1
-            continue
-        size, nlink, allocated, identity = meta
-        key: object = identity if identity is not None else ("path", _norm(str(path)))
-        record = groups.get(key)
-        if record is None:
-            groups[key] = {
-                "paths": [path],
-                "size": size,
-                "nlink": nlink,
-                "allocated": allocated if allocated is not None else size,
-                "unknown": allocated is None,
-                "identity": identity,
-            }
-            continue
-        paths = record["paths"]
-        assert isinstance(paths, list)
-        paths.append(path)
-        if allocated is not None and record["unknown"]:
-            record["allocated"] = allocated
-            record["unknown"] = False
-
     stats.scanned_files = len(files)
-    stats.scanned_logical_bytes = sum(int(record["size"]) for record in groups.values())
-    stats.scanned_allocated_bytes = sum(int(record["allocated"]) for record in groups.values())
-    stats.reclaimable_bytes = sum(
-        int(record["allocated"])
-        for record in groups.values()
-        if _links_closed(record) and not record["unknown"]
-    )
-    stats.allocated_unknown_files = unmeasured + sum(
+    stats.scanned_logical_bytes = inspection.logical_bytes
+    stats.scanned_allocated_bytes = inspection.allocated_bytes
+    stats.reclaimable_bytes = inspection.reclaimable_bytes
+    stats.allocated_unknown_files = inspection.unmeasured + sum(
         1 for record in groups.values() if record["unknown"]
     )
 

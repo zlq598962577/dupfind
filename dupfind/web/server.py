@@ -15,18 +15,20 @@ from pydantic import BaseModel, Field
 
 from .. import __version__
 from ..apply import ApplyOptions, ExecutionError, build_plan
-from ..config import ConfigError, load_config
 from ..contracts import (
     FRESHNESS_FRESH,
     PLAN_TOKEN_TTL_SECONDS,
     ContractError,
     ErrorCode,
     PlanToken,
+    RestoreToken,
+    TrashFingerprint,
 )
 from ..ignore import IgnoreError, IgnoreList, default_ignore_path, update_ignore
+from ..protection import ProtectionPolicy
 from ..report import ReportError, load_report
 from ..report_state import load_effective_state, set_manual_group_state
-from ..restore import CONFLICT_MODES, EmptyOptions, RestoreError, RestoreOptions
+from ..restore import CONFLICT_MODES, EmptyOptions, RestoreError, RestoreOptions, inspect_trash, trash_fingerprint
 from ..trash import TrashError
 from ..units import format_size, parse_size
 from .disposal import (
@@ -36,18 +38,24 @@ from .disposal import (
     DisposalTaskManager,
     RestoreScopeError,
     TrashBusy,
+    build_empty_preview,
     build_preview,
     build_restore_preview,
+    build_restore_token,
     default_trash_for,
     restore_target_groups,
     scan_restore_scope,
+    trash_center,
     validate_restore_scope,
     validate_trash_path,
+    verify_restore_token,
 )
 from .gate import (
     GateRejected,
     PreparedPlan,
     PreparedPlanStore,
+    PreparedRestore,
+    PreparedRestoreStore,
     allowed_hosts_for,
     check_request,
     gate_error_response,
@@ -62,6 +70,7 @@ from .plan import (
 from .report_index import DEFAULT_REPORT_LIMIT, MAX_REPORT_LIMIT, list_reports
 from .report_snapshot import ReportSnapshot, capabilities_for, load_report_snapshot, snapshot_report
 from .report_view import build_view
+from .reveal import RevealError, reveal
 from .tasks import ScanTaskManager
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -77,11 +86,23 @@ class ScanPayload(BaseModel):
     maxDepth: int | None = None
 
 
+class PreviewItem(BaseModel):
+    """一组处置选择：组号 + 可选显式 keeper（M4 逐组改选）。"""
+
+    groupId: int
+    keepPath: str | None = None
+
+
 class PreviewPayload(BaseModel):
-    """预览请求：勾选的组 + 保留策略 + 隔离区。"""
+    """预览请求：勾选的组 + 保留策略 + 隔离区。
+
+    ``items`` 是 M4 的逐组选择（可带 keeper）；``groupIds`` 是旧形状，
+    仍然接受，二者同时给出时以 ``items`` 为准（否则两套选择会打架）。
+    """
 
     reportPath: str = Field(..., min_length=1)
     groupIds: list[int] | None = None
+    items: list[PreviewItem] | None = None
     keep: str = "shortest"
     trash: str = ""
     minSavings: str = "0"
@@ -102,12 +123,27 @@ class ApplyPayload(BaseModel):
 
 
 class RestorePayload(BaseModel):
+    """执行还原：只认预览签发的还原令牌，不再接受报告/组/策略重推。
+
+    旧字段（reportPath/groupIds/onConflict/dryRun）保留解析是为了给旧调用方
+    一个明确的 409，而不是 422 形状错误 —— 前端与脚本都应按提示重新预览。
+    """
+
     trash: str = Field(..., min_length=1)
-    #: 报告级 / 组级还原的作用域。两者都省略时保持旧的整区还原语义
-    #: （CLI 等价行为，现有脚本与测试仍可用）；Web 前端始终带 reportPath。
-    #: min_length=1 防止空串被当成「未提供」而静默退化成整区还原。
     reportPath: str | None = Field(None, min_length=1)
     groupIds: list[int] | None = None
+    onConflict: str = "skip"
+    dryRun: bool = False
+    restoreId: str | None = None
+    restoreToken: dict | None = None
+
+
+class RestorePreviewPayload(BaseModel):
+    """还原预览：显式组集合 + 冲突策略，服务端据此冻结令牌。"""
+
+    reportPath: str = Field(..., min_length=1)
+    groupIds: list[int] | None = None
+    trash: str | None = None
     onConflict: str = "skip"
     dryRun: bool = False
 
@@ -116,6 +152,9 @@ class EmptyPayload(BaseModel):
     trash: str = Field(..., min_length=1)
     purgeManifests: bool = False
     confirm: bool = False
+    #: 清空预览返回的隔离区指纹。给了就必须与锁内重算结果一致，
+    #: 否则 ``trash_changed`` —— 预览之后别的窗口可能又移入了文件。
+    fingerprint: dict | None = None
 
 
 class IgnorePayload(BaseModel):
@@ -130,6 +169,13 @@ class GroupStatePayload(BaseModel):
     reportPath: str = Field(..., min_length=1)
     groupId: int
     state: str = "ignored"
+
+
+class RevealPayload(BaseModel):
+    """在资源管理器中定位文件；路径必须属于该报告的结果。"""
+
+    reportPath: str = Field(..., min_length=1)
+    path: str = Field(..., min_length=1)
 
 
 def _validate_root(root: str) -> str:
@@ -328,6 +374,50 @@ def _payload_matches(prepared: PreparedPlan, token: PlanToken) -> bool:
     return token.to_dict() == prepared.token.to_dict()
 
 
+def _restore_matches(prepared: PreparedRestore, token: RestoreToken) -> bool:
+    """请求里的还原令牌必须与服务端保存的那一份逐字段相同。
+
+    只比 ``digest`` 不够：digest 是公开算法，能访问 loopback 的调用方可以
+    重算；真正授权执行的是「这份令牌就是预览时存下的那份」。
+    """
+    if not isinstance(token, RestoreToken):
+        return False
+    return token.to_dict() == prepared.token.to_dict()  # type: ignore[attr-defined]
+
+
+def _selection(payload: PreviewPayload) -> tuple[list[int] | None, dict[int, str]]:
+    """从请求里取出（组集合, 显式 keeper 映射）。
+
+    ``items`` 优先于 ``groupIds``：两者同时给出时只认更明确的逐组选择，
+    否则「组集合来自 items、keeper 来自 items」与「组集合来自 groupIds」会
+    互相矛盾。``items`` 为空列表是合法选择（= 什么都不清理），必须与
+    「没有提供」区分开 —— 后者表示按策略处理全部组。
+    """
+    if payload.items is not None:
+        group_ids = [item.groupId for item in payload.items]
+        if len(set(group_ids)) != len(group_ids):
+            raise ContractError(
+                ErrorCode.CONFIG_INVALID,
+                "items 中同一组不能出现多次",
+                current={"groupIds": group_ids},
+            )
+        if len(group_ids) > MAX_BATCH_GROUPS:
+            raise ContractError(
+                ErrorCode.BATCH_LIMIT_EXCEEDED,
+                f"一次最多处置 {MAX_BATCH_GROUPS} 组，请分批处理",
+                current={"groups": len(group_ids), "limit": MAX_BATCH_GROUPS},
+            )
+        keep_paths = {item.groupId: item.keepPath for item in payload.items if item.keepPath}
+        return group_ids, keep_paths
+    if payload.groupIds is not None and len(payload.groupIds) > MAX_BATCH_GROUPS:
+        raise ContractError(
+            ErrorCode.BATCH_LIMIT_EXCEEDED,
+            f"一次最多处置 {MAX_BATCH_GROUPS} 组，请分批处理",
+            current={"groups": len(payload.groupIds), "limit": MAX_BATCH_GROUPS},
+        )
+    return payload.groupIds, {}
+
+
 def _ignore_key(path: str) -> str:
     """忽略清单目录的比较键：Windows 路径大小写不敏感，比较前归一化。"""
     return os.path.normcase(ntpath.normpath(str(path)))
@@ -381,6 +471,7 @@ def create_app(
     app.state.manager = manager
     app.state.disposal = disposal
     app.state.plans = PreparedPlanStore()
+    app.state.restores = PreparedRestoreStore()
     app.state.ignore_path = Path(ignore_path) if ignore_path is not None else default_ignore_path()
     allowed_hosts = allowed_hosts_for(bind_host)
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -428,6 +519,14 @@ def create_app(
         except IgnoreError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    def _protection_policy() -> ProtectionPolicy:
+        """本次请求生效的保护策略：扫描任务管理器里的同一份 Config。
+
+        不每次 ``load_config(None)``：那样界面显示的规则与扫描/处置实际用的
+        规则可能不同（M1 的「同一份 Config 快照」要求）。
+        """
+        return ProtectionPolicy.from_config(manager.config)
+
     @app.get("/", include_in_schema=False)
     def index() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
@@ -447,6 +546,7 @@ def create_app(
                 "groups": CONFIRM_THRESHOLD_GROUPS,
             },
             "ignorePath": str(app.state.ignore_path),
+            "protection": _protection_policy().summary(),
             "lastDisposal": disposal.last().snapshot() if disposal.last() else None,
         }
 
@@ -468,6 +568,7 @@ def create_app(
             content_only=payload.contentOnly,
             max_depth=payload.maxDepth,
             ignore_dirs=_load_ignore().directories,
+            protection=_protection_policy(),
         )
         return task.snapshot()
 
@@ -517,7 +618,7 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         ignore = _load_ignore()
         state = load_effective_state(document)
-        view = build_view(document, ignore=ignore, state=state)
+        view = build_view(document, ignore=ignore, state=state, policy=_protection_policy())
         view["snapshot"] = _snapshot_payload(report_path, document)
         return view
 
@@ -540,6 +641,7 @@ def create_app(
         options = _apply_options(payload)
         options.trash_dir = _resolve_trash(payload, document)
         options.ignore = _load_ignore()
+        options.protection = _protection_policy()
         options.skip_group_ids = load_effective_state(
             document, trash=options.trash_dir
         ).skip_ids()
@@ -553,12 +655,6 @@ def create_app(
         状态都在这一刻定下来，并随令牌一起存进服务端。``/api/apply`` 只认
         这份令牌，不再接受「报告 + 策略」重新推导。
         """
-        if payload.groupIds is not None and len(payload.groupIds) > MAX_BATCH_GROUPS:
-            raise ContractError(
-                ErrorCode.BATCH_LIMIT_EXCEEDED,
-                f"一次最多处置 {MAX_BATCH_GROUPS} 组，请分批处理",
-                current={"groups": len(payload.groupIds), "limit": MAX_BATCH_GROUPS},
-            )
         report_path = _validate_report_path(payload.reportPath)
         try:
             # 一次读盘同时得到内容与指纹：解析用的字节与 sha256 是同一份，
@@ -572,10 +668,11 @@ def create_app(
                 "这次扫描没有完成，只能查看结果，不能清理",
             )
         _require_fresh(snapshot)
+        group_ids, keep_paths = _selection(payload)
         options = _prepare_options(payload, document)
         try:
-            plan = build_plan(document, options, payload.groupIds)
-            preview = build_preview(document, options, payload.groupIds, plan=plan)
+            plan = build_plan(document, options, group_ids, keep_paths=keep_paths)
+            preview = build_preview(document, options, group_ids, plan=plan)
         except ExecutionError as exc:
             # build_plan 的拒绝原因都是「这份报告/参数不能处置」，
             # 用稳定机器码让前端按码给文案，而不是解析中文
@@ -587,11 +684,13 @@ def create_app(
         if not plan.groups:
             # 没有可执行组时不签发令牌：空令牌不能构造，执行端也无事可做
             return body
+        policy = _protection_policy()
+        options.protection = policy
         token = build_plan_token(
             document,
             plan,
             report=snapshot.fingerprint,
-            protection=current_protection_version(),
+            protection=current_protection_version(policy),
         )
         prepared = PreparedPlan(
             token=token,
@@ -659,7 +758,8 @@ def create_app(
                 ErrorCode.REPORT_PARTIAL,
                 "这次扫描没有完成，只能查看结果，不能清理",
             )
-        protection = current_protection_version()
+        policy = _protection_policy()
+        protection = current_protection_version(policy)
         if not protection.same_as(token.protection):
             raise ContractError(
                 ErrorCode.PLAN_CHANGED,
@@ -670,7 +770,9 @@ def create_app(
         # 这些变化不会体现在报告指纹里，但会让令牌里的路径变成「用户刚
         # 明确排除的文件」—— 必须重新预览，绝不能照旧计划移动。
         _require_unchanged_scope(document, prepared, token, app.state.ignore_path)
-        plan = plan_from_token(document, token, trash=prepared.trash_dir, ignore=prepared.ignore)
+        plan = plan_from_token(
+            document, token, trash=prepared.trash_dir, ignore=prepared.ignore, policy=policy
+        )
         if plan.group_count == 0:
             # 令牌至少 1 组、plan_from_token 要么 append 要么抛错，这里实际
             # 不可达；保留是为了不让未来改动悄悄产出空计划去执行
@@ -750,36 +852,158 @@ def create_app(
         reportPath: str = Query(..., min_length=1),
         groupIds: list[int] | None = Query(None),
         trash: str | None = Query(None),
+        onConflict: str = Query("skip"),
     ) -> dict[str, object]:
         """只读预览：不写文件、不拿隔离区锁。
 
         ``trash`` 可选：状态文件丢失时，manifest 回填需要一个实际隔离区；
         不传就只查默认隔离区。前端在常规路径会传当前报告的默认隔离区。
+
+        预览同时签发 ``RestoreToken``：执行端只认它，锁内重算隔离区指纹与
+        manifest 签名比对。预览不完整（截断/指纹不可得）时 ``restoreToken``
+        为 ``null``，并给出 ``restoreTokenError`` 说明原因。
         """
+        mode = onConflict.lower()
+        if mode not in CONFLICT_MODES:
+            raise ContractError(
+                ErrorCode.CONFIG_INVALID,
+                f"冲突策略必须是 {', '.join(CONFLICT_MODES)} 之一",
+                current={"onConflict": onConflict},
+            )
         report_path = _validate_report_path(reportPath)
         try:
-            document = load_report(report_path)
+            snapshot, document = load_report_snapshot(report_path)
         except ReportError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            raise ContractError(ErrorCode.REPORT_INVALID, f"报告格式非法：{exc}") from exc
         state_trash: str | None = None
         if trash:
             try:
                 state_trash = validate_trash_path(trash)
             except RestoreError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
+                raise ContractError(ErrorCode.CONFIG_INVALID, str(exc)) from exc
         state = load_effective_state(document, trash=state_trash)
         if not state.identity_ok:
+            # 旧行为保留（409 + 字符串 detail）：前端 api() 两种形状都认，
+            # 但旧脚本/既有用例按字符串读取，不必为统一形状改动它们。
             raise HTTPException(
                 status_code=409,
                 detail="报告已重新扫描，旧的处置记录不再适用；请重新加载报告后再操作",
             )
         try:
-            return build_restore_preview(document, state, groupIds)
+            preview = build_restore_preview(document, state, groupIds)
         except RestoreScopeError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise ContractError(ErrorCode.CONFIG_INVALID, str(exc)) from exc
+        token, error = None, None
+        if preview["groupIds"]:
+            try:
+                token = build_restore_token(
+                    document,
+                    preview,
+                    on_conflict=mode,
+                    group_ids=preview["groupIds"],
+                    report_fingerprint=snapshot.fingerprint,
+                )
+            except ContractError as exc:
+                error = exc.message
+        if token is not None:
+            prepared = PreparedRestore(
+                token=token,
+                trash=preview["trashFingerprint"]["path"],
+                report_path=str(document.path),
+                on_conflict=mode,
+                group_ids=tuple(sorted(preview["groupIds"])),
+                dry_run=False,
+            )
+            app.state.restores.put(prepared)
+            preview["restoreId"] = prepared.restore_id
+        preview["restoreToken"] = token.to_dict() if token is not None else None
+        preview["restoreTokenError"] = error
+        preview["restoreExpiresInSeconds"] = PLAN_TOKEN_TTL_SECONDS
+        return preview
 
     @app.post("/api/restore")
     def restore_start(payload: RestorePayload) -> dict[str, object]:
+        """执行还原：优先走预览令牌，锁内复核后再动文件。
+
+        令牌路径（新前端）：``restoreToken`` + 可选 ``restoreId``。校验顺序
+        「先便宜、后昂贵、全部在取锁之前」，真正的指纹/签名重算放在
+        ``start_restore`` 的 ``before_run`` 里（已持锁、尚未移动任何文件）。
+
+        无令牌路径保留给旧脚本与 CLI 等价调用：仍做报告/组/范围校验，并在
+        锁内重跑一次组归属校验 —— 预览与取锁之间的窗口不能成为绕过点。
+        """
+        if payload.restoreToken is not None:
+            return _start_token_restore(payload)
+        return _start_legacy_restore(payload)
+
+    def _start_token_restore(payload: RestorePayload) -> dict[str, object]:
+        try:
+            token = RestoreToken.from_dict(payload.restoreToken)
+        except ContractError as exc:
+            raise ContractError(ErrorCode.RESTORE_CHANGED, f"还原令牌无效：{exc.message}") from exc
+        # 与 /api/apply 同一套顺序：先便宜的校验、再 claim（原子作废）、最后起线程。
+        # get 不删除令牌，所以篡改/报告变化等失败不会消耗用户的预览。
+        prepared = app.state.restores.get(payload.restoreId or token.digest)
+        if prepared is None or not _restore_matches(prepared, token):
+            raise ContractError(
+                ErrorCode.PREVIEW_REQUIRED,
+                "还原预览已过期或不存在，请重新预览",
+            )
+        target = validate_trash_path(prepared.trash)
+        if not os.path.isdir(target):
+            raise ContractError(ErrorCode.TRASH_INVALID, f"隔离区不存在或不是目录: {target}")
+        report_path = prepared.report_path
+        document = _load_document(report_path)
+        snapshot, _ = load_report_snapshot(report_path)
+        _require_same_report(token.report, snapshot.fingerprint)
+        group_ids = frozenset(token.effective_group_ids)
+        options = RestoreOptions(
+            dry_run=prepared.dry_run,
+            on_conflict=token.on_conflict,
+            report=report_path,
+            group_ids=group_ids,
+        )
+        report_key = os.path.normcase(os.path.abspath(report_path))
+
+        def before_run() -> None:
+            # 锁内复核：预览与取锁之间，另一个窗口可能清空/还原了隔离区，
+            # 或报告被重新扫描。任一项变化都必须停手，磁盘零变化。
+            verify_restore_token(
+                token, trash=target, report_key=report_key, group_ids=list(group_ids)
+            )
+            try:
+                validate_restore_scope(document, target, sorted(group_ids))
+            except RestoreScopeError as exc:
+                raise ContractError(ErrorCode.RESTORE_CHANGED, str(exc)) from exc
+
+        # 所有取锁前的校验都通过了才原子占用令牌：并发双击只有一个能起任务，
+        # 校验失败（令牌过期、报告变化、隔离区不合法）不消耗用户的预览。
+        if app.state.restores.claim(prepared.restore_id) is None:
+            raise ContractError(
+                ErrorCode.PREVIEW_REQUIRED,
+                "还原预览已被使用或已过期，请重新预览",
+            )
+        try:
+            task = disposal.start_restore(
+                target, options, report_path=report_path, before_run=before_run
+            )
+        except TrashBusy as exc:
+            # 跨进程抢锁失败：回存令牌（不续期），用户稍后可直接重试。
+            app.state.restores.restore(prepared)
+            raise ContractError(ErrorCode.TRASH_BUSY, str(exc)) from exc
+        except ContractError:
+            app.state.restores.restore(prepared)
+            raise
+        except RestoreError as exc:
+            app.state.restores.restore(prepared)
+            raise ContractError(ErrorCode.TRASH_INVALID, str(exc)) from exc
+        except BaseException:
+            app.state.restores.restore(prepared)
+            raise
+        return task.snapshot()
+
+    def _start_legacy_restore(payload: RestorePayload) -> dict[str, object]:
+        """无令牌路径：保留给旧脚本与 CLI 等价调用，状态码与消息保持原样。"""
         mode = payload.onConflict.lower()
         if mode not in CONFLICT_MODES:
             raise HTTPException(status_code=400, detail=f"--on-conflict 必须是 {', '.join(CONFLICT_MODES)} 之一")
@@ -802,6 +1026,7 @@ def create_app(
 
         report_path: str | None = None
         group_ids: frozenset[int] | None = None
+        document = None
         if payload.reportPath is not None:
             report_path = str(_validate_report_path(payload.reportPath))
             try:
@@ -848,6 +1073,19 @@ def create_app(
                     )
                 group_ids = frozenset(safe)
 
+        before_run = None
+        if document is not None and group_ids:
+            captured_document = document
+            captured_groups = sorted(group_ids)
+            captured_trash = target
+
+            def before_run() -> None:
+                # 预览与取锁之间报告可能被重扫：锁内再校验一次组归属。
+                try:
+                    validate_restore_scope(captured_document, captured_trash, captured_groups)
+                except RestoreScopeError as exc:
+                    raise ContractError(ErrorCode.RESTORE_CHANGED, str(exc)) from exc
+
         try:
             task = disposal.start_restore(
                 target,
@@ -858,28 +1096,91 @@ def create_app(
                     group_ids=group_ids,
                 ),
                 report_path=report_path or "",
+                before_run=before_run,
             )
         except TrashBusy as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ContractError:
+            raise
         return task.snapshot()
+
+    @app.get("/api/trash")
+    def read_trash(
+        trash: str | None = Query(None),
+        reportPath: str | None = Query(None),
+    ) -> dict[str, object]:
+        """隔离区中心：汇总三数 + 逻辑批次 + 指纹（纯 GET，无副作用）。"""
+        try:
+            return trash_center(trash, report_path=reportPath)
+        except RestoreError as exc:
+            raise ContractError(ErrorCode.TRASH_INVALID, str(exc)) from exc
+
+    @app.get("/api/empty/preview")
+    def empty_preview(
+        trash: str = Query(..., min_length=1),
+        keepManifests: bool = Query(True),
+    ) -> dict[str, object]:
+        """清空预览：文件数、可释放、批次、未登记文件与指纹（只读）。"""
+        try:
+            return build_empty_preview(trash, keep_manifests=keepManifests)
+        except RestoreError as exc:
+            raise ContractError(ErrorCode.TRASH_INVALID, str(exc)) from exc
 
     @app.post("/api/empty")
     def empty_start(payload: EmptyPayload) -> dict[str, object]:
         try:
             target = validate_trash_path(payload.trash)
         except RestoreError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise ContractError(ErrorCode.CONFIG_INVALID, str(exc)) from exc
         if not os.path.isdir(target):
-            raise HTTPException(status_code=404, detail=f"隔离区不存在: {target}")
+            raise ContractError(ErrorCode.TRASH_INVALID, f"隔离区不存在: {target}")
         # 清空是不可逆操作，必须显式确认
         if not payload.confirm:
-            raise HTTPException(status_code=409, detail="清空隔离区不可恢复，需要确认后再执行")
+            raise ContractError(
+                ErrorCode.PREVIEW_REQUIRED,
+                "清空隔离区不可恢复，需要确认后再执行",
+            )
+        expected: TrashFingerprint | None = None
+        if payload.fingerprint is not None:
+            try:
+                expected = TrashFingerprint.from_dict(payload.fingerprint)
+            except ContractError as exc:
+                raise ContractError(ErrorCode.CONFIG_INVALID, f"清空指纹无效：{exc.message}") from exc
+            if expected.truncated:
+                raise ContractError(
+                    ErrorCode.TRASH_INVALID,
+                    "隔离区枚举被截断，无法安全清空；请用 CLI 分批处理",
+                )
+
+        def before_run() -> None:
+            # 锁内复核：预览之后另一个窗口可能又移入/还原了文件，
+            # 用户看到的数字与实际删除集合必须一致。清空用完整 same_as
+            # （契约 §6.2 第 3 条）：清空删的是整个隔离区，任何批次变化都算变。
+            if expected is None:
+                return
+            try:
+                current = trash_fingerprint(inspect_trash(target, keep_manifests=not payload.purgeManifests))
+            except RestoreError as exc:
+                raise ContractError(ErrorCode.TRASH_INVALID, str(exc)) from exc
+            if not expected.same_as(current):
+                raise ContractError(
+                    ErrorCode.TRASH_CHANGED,
+                    "隔离区在预览后发生了变化，请重新预览再清空",
+                    current=current.to_dict(),
+                )
+
         try:
             task = disposal.start_empty(
-                target, EmptyOptions(dry_run=False, keep_manifests=not payload.purgeManifests)
+                target,
+                EmptyOptions(dry_run=False, keep_manifests=not payload.purgeManifests),
+                before_run=before_run if expected is not None else None,
             )
         except TrashBusy as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+            raise ContractError(ErrorCode.TRASH_BUSY, str(exc)) from exc
+        except ContractError:
+            raise
+        except RestoreError as exc:
+            raise ContractError(ErrorCode.TRASH_INVALID, str(exc)) from exc
         return task.snapshot()
 
     # --- 忽略清单与处置状态 -----------------------------------------
@@ -926,6 +1227,16 @@ def create_app(
             )
         return {"groupId": payload.groupId, "state": state}
 
+    @app.post("/api/reveal")
+    def reveal_file(payload: RevealPayload) -> dict[str, object]:
+        """在资源管理器中定位结果里的文件（只 ``explorer /select``，不启动文件）。"""
+        document = _load_document(payload.reportPath)
+        try:
+            target = reveal(document, payload.path)
+        except RevealError as exc:
+            raise ContractError(ErrorCode.REPORT_INVALID, str(exc), current={"path": payload.path}) from exc
+        return {"revealed": True, "path": target}
+
     @app.post("/api/quit")
     def quit_app() -> dict[str, object]:
         """关闭本地服务。只有 loopback 客户端能到这里（门禁已挡住外部 Host/Origin）。"""
@@ -937,16 +1248,18 @@ def create_app(
 
     @app.get("/api/config")
     def read_config() -> dict[str, object]:
-        """暴露当前工作目录的配置摘要，让前端能提示「哪些目录会被跳过」。"""
-        try:
-            config = load_config(None)
-        except ConfigError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        """暴露扫描任务管理器缓存的同一份配置，让前端能提示「哪些目录会被跳过」。
+
+        不 ``load_config(None)`` 重读：界面显示的规则必须与扫描实际用的那份
+        一致，否则「界面说跳过、扫描却收进来」会让用户对结果失去信任。
+        """
+        config = manager.config
         return {
             "source": str(config.source) if config.source else None,
             "anyLevelDirs": list(config.any_level_dirs),
             "systemDirs": list(config.system_dirs),
             "excludeExtensions": list(config.exclude_extensions),
+            "protection": _protection_policy().summary(),
         }
 
     return app

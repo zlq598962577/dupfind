@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import ntpath
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -95,6 +96,15 @@ class Config:
     threads: int = 0  # 0 = 自动（默认 4）
     page_size: int = 10
     keep_mode: str = "ask"
+    # --- M6 程序数据保护 ---
+    #: 软保护目录（追加到内置 %LOCALAPPDATA%/%APPDATA%），默认不移动
+    protect_soft: list[str] = field(default_factory=list)
+    #: 扫描跳过目录（追加到内置 Temp），扫描阶段直接不进
+    protect_scan_skip: list[str] = field(default_factory=list)
+    #: 软保护豁免（只对配置文件生效；Web 不提供入口）
+    protect_exempt: list[str] = field(default_factory=list)
+    protect_enabled: bool = True
+    protect_builtin_version: int | None = None
     source: Path | None = None
 
 
@@ -123,6 +133,29 @@ def _as_int(value: Any, key: str) -> int:
         raise ConfigError(f"配置项 {key} 必须是整数: {value!r}") from exc
 
 
+def _require_absolute_dir(value: str, key: str) -> str:
+    """保护目录必须是本地绝对路径。
+
+    相对路径会按进程 CWD 解析，同一份配置在不同启动目录下保护不同的东西，
+    等于没有保护。盘符根也不接受：``protect.soft = ["D:\\\\"]`` 会让整盘
+    都变成不可移动，用户多半是写错了。
+    """
+    text = str(value or "").strip()
+    if not text:
+        raise ConfigError(f"配置项 {key} 含空路径")
+    normalized = text.replace("/", "\\")
+    if normalized.startswith("\\\\?\\"):
+        raise ConfigError(f"配置项 {key} 不支持扩展前缀: {value}")
+    if not ntpath.isabs(normalized):
+        raise ConfigError(f"配置项 {key} 必须是本地绝对路径: {value}")
+    drive, rest = ntpath.splitdrive(normalized)
+    if not drive or not drive.endswith(":"):
+        raise ConfigError(f"配置项 {key} 必须是本地盘符路径: {value}")
+    if not rest.strip("\\"):
+        raise ConfigError(f"配置项 {key} 不能是盘符根目录: {value}")
+    return ntpath.normpath(normalized)
+
+
 def load_config(explicit: Path | None = None) -> Config:
     path = explicit
     if path is None:
@@ -144,7 +177,14 @@ def load_config(explicit: Path | None = None) -> Config:
     files = data.get("files", {})
     scan = data.get("scan", {})
     apply_cfg = data.get("apply", {})
-    for section, name in ((exclude, "exclude"), (files, "files"), (scan, "scan"), (apply_cfg, "apply")):
+    protect = data.get("protect", {})
+    for section, name in (
+        (exclude, "exclude"),
+        (files, "files"),
+        (scan, "scan"),
+        (apply_cfg, "apply"),
+        (protect, "protect"),
+    ):
         if not isinstance(section, dict):
             raise ConfigError(f"[{name}] 必须是表")
 
@@ -171,6 +211,27 @@ def load_config(explicit: Path | None = None) -> Config:
         config.page_size = _as_int(apply_cfg["page"], "apply.page")
     if "keep" in apply_cfg:
         config.keep_mode = str(apply_cfg["keep"])
+    if "soft" in protect:
+        config.protect_soft = _as_str_list(protect["soft"], "protect.soft")
+    if "scanSkip" in protect:
+        config.protect_scan_skip = _as_str_list(protect["scanSkip"], "protect.scanSkip")
+    if "exempt" in protect:
+        config.protect_exempt = _as_str_list(protect["exempt"], "protect.exempt")
+    # 统一规约成绝对路径：下游策略摘要与判定都用这一份，避免同一配置两种写法。
+    config.protect_soft = [_require_absolute_dir(path, "protect.soft") for path in config.protect_soft]
+    config.protect_scan_skip = [
+        _require_absolute_dir(path, "protect.scanSkip") for path in config.protect_scan_skip
+    ]
+    config.protect_exempt = [
+        _require_absolute_dir(path, "protect.exempt") for path in config.protect_exempt
+    ]
+    if "enabled" in protect:
+        raw_enabled = protect["enabled"]
+        if not isinstance(raw_enabled, bool):
+            raise ConfigError(f"protect.enabled 必须是布尔值: {raw_enabled!r}")
+        config.protect_enabled = raw_enabled
+    if "builtinVersion" in protect:
+        config.protect_builtin_version = _as_int(protect["builtinVersion"], "protect.builtinVersion")
 
     if config.sample_size < 1:
         raise ConfigError("scan.sampleSize 必须大于 0")

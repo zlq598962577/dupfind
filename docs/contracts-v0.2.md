@@ -686,6 +686,51 @@ M6 保护策略未落地前，`current_protection_version()` 用空 soft/scanSki
 `BUILTIN_PROTECTION_VERSION` 占位；M6 接入后旧令牌会因 `policySha256` 变化而
 `plan_changed`，这是期望行为。
 
+> **M6 已接入（2026-11-29）**：`current_protection_version()` 改为
+> `ProtectionPolicy.version()`，输入是「内置软保护（`%LOCALAPPDATA%`、`%APPDATA%`）
+> + 内置扫描跳过（`Temp`）+ 用户 `[protect]` 配置」的有效策略。同一份配置摘要
+> 稳定（不含时间戳）；用户改配置或切换 `enabled` 都会让未执行的预览 409。
+> `Temp` 同时是「软保护排除子树」：默认不扫描，强制扫描时可清理，不会被标成
+> 「程序数据 · 不会移动」。
+
+### M3/M4 端点（S6 + B3，2026-11-29）
+
+| 端点 | 语义 |
+|---|---|
+| `GET /api/trash?trash=&reportPath=` | 隔离区中心只读快照：`fileCount`/`bytes`/`reclaimableBytes`/`manifestCount`/`batches`（逻辑批次，快照+journal 合并）/`fingerprint`。非法隔离区返回 `reason=trash_invalid` 而不是 500。 |
+| `GET /api/empty/preview?trash=&keepManifests=` | 清空预览：文件数、可释放、逻辑批次、`unregisteredFiles`（未登记文件，默认保留的产品决策留给 UI）、`fingerprint`。纯 GET、零副作用。 |
+| `POST /api/empty` | `{trash, confirm, purgeManifests?, fingerprint?}`。带 `fingerprint` 时**锁内**重算 `TrashFingerprint.same_as`，不一致 → `trash_changed`（预览后别的窗口又移入了文件）。 |
+| `GET /api/restore/preview` | 除既有字段外新增 `trashFingerprint`/`trashFingerprintError`/`manifestSignature`/`restoreId`/`restoreToken`/`restoreTokenError`。`truncated` 现在也包含「状态回填被 `MANIFEST_SCAN_LIMIT` 截断」。 |
+| `POST /api/restore` | 优先走令牌：`{trash, restoreId?, restoreToken}`；锁内重算隔离区身份与 manifest 签名，任何变化 → `restore_changed`。无令牌的旧请求体仍可用（保留旧状态码），但锁内同样重跑组归属校验。 |
+| `POST /api/reveal` | `{reportPath, path}`，只 `explorer /select,<path>`；路径必须属于该报告的结果且 canonical 在扫描根下，不启动文件本身。 |
+| `GET /api/meta`、`GET /api/config` | 新增 `protection` 摘要（`enabled/soft/scanSkip/exempt/builtinVersion/allowOverride:false`），只读、无放行入口。 |
+
+`GET /api/apply/preview` 的响应新增 `groups[]` 逐组明细：
+`{groupId, keepPath, keepPaths, removals[{path,size}], filesToMove, freedBytes, freedText, skipped, skippedReason}`；
+`skipped` 是稳定码（`already_handled`/`not_confirmed`/`ignored`/`below_min_savings`/
+`protected`/`in_trash`/`single_cluster`/`invalid_keeper`/`not_actionable`）。
+请求新增 `items: [{groupId, keepPath?}]`，优先于 `groupIds`；同一组出现两次
+→ `config_invalid`，超过 100 组 → `batch_limit_exceeded`，空数组表示「什么都不清理」
+（合法，但不签发令牌）。
+
+`GET /api/report` 的 `groups[]` 新增 `clusters[]`、`recommendedKeep`、`freedByKeeper`、
+`actionable`、`blockReason`、`movableClusters`、`protectedFiles`；`files[]` 新增
+`protection`（`hard`/`soft`/`program_data`/null）与 `movable`。`summary` 新增
+`protectedGroups`/`protectedFiles`，顶层新增 `protection` 摘要。
+
+`clusters[]` 的每一项是
+`{key, files[], occupancy, protected, inTrash, movable, canKeep, freedIfKept}`。
+`movable`（能不能被移走）与 `canKeep`（能不能被选作保留项）是两件事：
+受保护簇不可移走、但必须保留；组内存在受保护簇时，普通簇可移走却不能选作
+keeper（resolver 会整组拒绝）。`freedByKeeper` 只对 `canKeep` 的簇给出数字，
+`recommendedKeep` 是 `freedByKeeper` 的键之一；受保护簇存在时它就是受保护簇，
+与 `apply.plan_group` 的强制保留一致。
+
+> **`invalid_keeper` 已启用（M4）**：`items[].keepPath` 不在该组任何物理簇里
+> （含受保护/隔离区副本）时，该组在预览里以 `skipped=invalid_keeper` 出现，
+> 不进入计划；不会因为一组选错就整批 422。执行端按令牌重跑 resolver，
+> 判定变化仍是 `plan_changed`。
+
 ### M2 只读端点（M2-4）
 
 - `GET /api/tasks?limit=1..100` → `{scan:[...], disposal:[...]}`，按 `startedAt`
@@ -702,6 +747,11 @@ M6 保护策略未落地前，`current_protection_version()` 用空 soft/scanSki
 > —— 令牌自洽但 keeper/簇与 resolver 重算结果不符时，用户能做的只有重新预览，
 > 与 `plan_changed` 的语义完全一致；`invalid_keeper` 预留给 M4 逐组改选 keeper
 > 的入口（届时「改选后不合法」是参数错误，与「计划过期」不同）。
+>
+> **M4 已启用 `invalid_keeper`**：逐组改选时 `items[].keepPath` 不在该组物理簇
+> 里（含选到受保护/隔离区副本），预览把该组标成 `skipped=invalid_keeper` 并
+> 从计划里剔除，其余组照常执行。执行端仍按令牌重跑 resolver：预览与执行之间
+> 判定变化一律 `plan_changed`。
 >
 > **keep 策略枚举非法**（如 `"oldest"`）报 `config_invalid`(422)，不是
 > `invalid_keeper`：后者在 §10 专指「用户选的 keeper 受保护/在隔离区/已变化」，

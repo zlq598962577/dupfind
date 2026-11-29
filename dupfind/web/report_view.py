@@ -27,8 +27,15 @@ from ..filetypes import (
     top_dir,
 )
 from ..ignore import IgnoreList
+from ..protection import ProtectionPolicy, default_policy, protection_category
 from ..report import ReportDocument, ReportFile, ReportGroup
-from ..report_filter import cluster_files, removable_clusters, savings_of_clusters, visible_files
+from ..report_filter import (
+    cluster_files,
+    clusters_with_meta,
+    removable_clusters,
+    savings_of_clusters,
+    visible_files,
+)
 from ..report_state import EffectiveState, state_path_for
 from ..units import iso_from_mtime
 
@@ -37,7 +44,17 @@ TOP_DIR_LIMIT = 20
 SUGGEST_IGNORE_MIN_GROUPS = 20
 
 
-def _file_payload(path: str, size: int, size_on_disk: int | None, mtime: float | None, normalized: str, shared: bool, unstable: bool) -> dict[str, Any]:
+def _file_payload(
+    path: str,
+    size: int,
+    size_on_disk: int | None,
+    mtime: float | None,
+    normalized: str,
+    shared: bool,
+    unstable: bool,
+    protection: str | None = None,
+    movable: bool = True,
+) -> dict[str, Any]:
     return {
         "path": path,
         "name": ntpath.basename(path),
@@ -48,6 +65,9 @@ def _file_payload(path: str, size: int, size_on_disk: int | None, mtime: float |
         "shared": shared,
         "unstable": unstable,
         "category": category_for_path(path),
+        # 受保护文件在结果页必须可解释：用户点不动它时要知道为什么。
+        "protection": protection,
+        "movable": movable,
     }
 
 
@@ -63,6 +83,7 @@ def _group_payload(
     document: ReportDocument,
     *,
     clusters: list[list[ReportFile]] | None = None,
+    policy: ProtectionPolicy | None = None,
 ) -> dict[str, Any]:
     files = list(group.files)
     if clusters is None:
@@ -77,6 +98,30 @@ def _group_payload(
                 len(cluster) for cluster in clusters if cluster is not keep_cluster
             )
     category = group_category(item.path for item in files)
+    protection_by_path = {
+        item.path: protection_category(item.path, policy) for item in files
+    }
+    # 可移动簇 = 不含任何受保护文件的物理簇；``movableClusters >= 1`` 才是
+    # 前端「可勾选」的唯一依据（M6：不再只看物理簇数）。
+    movable_clusters = sum(
+        1
+        for cluster in clusters
+        if all(protection_by_path.get(item.path) is None for item in cluster)
+    )
+    meta = clusters_with_meta(group, policy=policy)
+    cluster_payload = [
+        {
+            "key": cluster.key,
+            "files": [item.path for item in cluster.files],
+            "occupancy": cluster.occupancy,
+            "protected": cluster.protected,
+            "inTrash": cluster.in_trash,
+            "movable": cluster.movable,
+            "canKeep": cluster.can_keep,
+            "freedIfKept": meta.freed_by_keeper.get(choose_keep(cluster.files, "shortest").path),
+        }
+        for cluster in meta.clusters
+    ]
     return {
         "id": group.id,
         "status": group.status,
@@ -84,6 +129,14 @@ def _group_payload(
         # 可节省空间按「可处置的物理簇」计算：被忽略目录拆开的簇不能算进来
         "savingsBytes": savings_of_clusters(clusters, group.size) if len(clusters) >= 2 else 0,
         "physicalCount": len(clusters),
+        "movableClusters": movable_clusters,
+        "protectedFiles": sum(1 for value in protection_by_path.values() if value is not None),
+        "clusters": cluster_payload,
+        # M4：逐组推荐保留 + 每个 keeper 的可释放量（与预览/执行同源）
+        "recommendedKeep": meta.recommended_keep,
+        "freedByKeeper": meta.freed_by_keeper,
+        "actionable": meta.actionable,
+        "blockReason": meta.block_reason,
         "keepers": keepers,
         "removalCounts": removal_counts,
         "category": category,
@@ -97,6 +150,8 @@ def _group_payload(
                 item.normalized_name,
                 item.shared,
                 item.unstable,
+                protection=protection_by_path.get(item.path),
+                movable=protection_by_path.get(item.path) is None,
             )
             for item in files
         ],
@@ -108,8 +163,10 @@ def build_view(
     *,
     ignore: IgnoreList | None = None,
     state: EffectiveState | None = None,
+    policy: ProtectionPolicy | None = None,
 ) -> dict[str, Any]:
     """生成 Web 视图：叠加类别、忽略清单与处置状态后的组与汇总。"""
+    active = policy if policy is not None else default_policy()
     # 先算好每组的可见文件与可处置簇：排序、卡片数字与目录汇总都用同一口径，
     # 否则会出现「卡片显示可节省 0，却排在可节省 1MB 的组前面」
     prepared = [
@@ -141,6 +198,8 @@ def build_view(
     ignored_savings = 0
     raw_counts = {"confirmed": 0, "suspect": 0, "shared": 0}
     raw_savings = 0
+    protected_groups = 0
+    protected_files = 0
 
     for group in document.groups:
         raw_counts[group.status] = raw_counts.get(group.status, 0) + 1
@@ -174,8 +233,12 @@ def build_view(
             ),
             document,
             clusters=clusters,
+            policy=active,
         )
         effective["ignoredFiles"] = len(hidden)
+        if effective["protectedFiles"]:
+            protected_groups += 1
+            protected_files += effective["protectedFiles"]
         record = state.groups.get(group.id) if state is not None else None
         disposal_state = record.state if record is not None else "pending"
         effective["disposalState"] = disposal_state
@@ -271,7 +334,12 @@ def build_view(
             "userGroups": user_groups,
             "hiddenByTypeGroups": len(groups) - user_groups,
             "disposal": disposal_counts,
+            # 保护摘要：结果页常驻「N 组程序数据不会移动」
+            "protectedGroups": protected_groups,
+            "protectedFiles": protected_files,
         },
+        # 保护面板只读数据：哪些地方不会动、哪些地方不会检查
+        "protection": active.summary(),
         "categories": categories,
         # 前端需要完整的类别字典与「哪些算用户文件」，不能只给非空类别：
         # 空类别下仍要能显示标签、判断筛选范围

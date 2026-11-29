@@ -1,0 +1,415 @@
+"""M3-S6：隔离区中心、清空预览、还原令牌与锁内复核。
+
+这些用例走真实文件系统：令牌签发/复核、锁内重算、清空都依赖真实的
+manifest、marker 与 payload，mock 掉就测不到「预览后隔离区变了」的语义。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+import pytest
+from report_fixtures import SIZE, write_file, write_report
+
+pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="dupfind 仅支持 Windows")
+
+
+@pytest.fixture
+def data(tmp_path: Path) -> Path:
+    root = tmp_path / "data"
+    root.mkdir()
+    for name in ("报告.pdf", "报告 - 副本.pdf", "报告 - 副本(2).pdf"):
+        write_file(root / "docs" / name)
+    for name in ("照片.zip", "照片 - 副本.zip"):
+        write_file(root / "pics" / name)
+    return root
+
+
+@pytest.fixture
+def report_path(tmp_path: Path, data: Path) -> Path:
+    return write_report(
+        tmp_path,
+        [
+            [
+                data / "docs" / "报告.pdf",
+                data / "docs" / "报告 - 副本.pdf",
+                data / "docs" / "报告 - 副本(2).pdf",
+            ],
+            [data / "pics" / "照片.zip", data / "pics" / "照片 - 副本.zip"],
+        ],
+    )
+
+
+@pytest.fixture
+def client(tmp_path: Path, web_client):
+    from dupfind.web.disposal import DisposalTaskManager
+    from dupfind.web.server import create_app
+    from dupfind.web.tasks import ScanTaskManager
+
+    app = create_app(
+        manager=ScanTaskManager(tmp_path / "reports"),
+        disposal=DisposalTaskManager(),
+        ignore_path=tmp_path / "dupfind-ignore.json",
+    )
+    return web_client(app)
+
+
+def _wait(client, task_id: str, timeout: float = 20.0) -> dict:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        task = client.get(f"/api/disposal/{task_id}").json()
+        if task["state"] != "running":
+            return task
+        time.sleep(0.05)
+    raise AssertionError("任务超时未结束")
+
+
+def _apply_all(client, report_path: Path, trash: Path) -> None:
+    preview = client.post(
+        "/api/apply/preview",
+        json={"reportPath": str(report_path), "keep": "shortest", "trash": str(trash)},
+    )
+    assert preview.status_code == 200, preview.text
+    body = preview.json()
+    started = client.post(
+        "/api/apply",
+        json={"planId": body["planId"], "planToken": body["planToken"], "confirm": True},
+    )
+    assert started.status_code == 200, started.text
+    assert _wait(client, started.json()["id"])["state"] == "succeeded"
+
+
+def _restore_preview(client, report_path: Path, trash: Path, **extra):
+    params = {"reportPath": str(report_path), "trash": str(trash)}
+    params.update(extra)
+    return client.get("/api/restore/preview", params=params)
+
+
+# ---------------------------------------------------------------------------
+# 隔离区中心
+# ---------------------------------------------------------------------------
+
+
+def test_trash_center_reports_counts_batches_and_fingerprint(client, report_path, tmp_path):
+    trash = tmp_path / "trash"
+    _apply_all(client, report_path, trash)
+
+    response = client.get("/api/trash", params={"trash": str(trash)})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["exists"] is True
+    assert body["fileCount"] == 3
+    assert body["manifestCount"] == 1
+    assert body["reclaimableBytes"] > 0
+    assert body["bytes"] == body["reclaimableBytes"], "没有外部硬链接时两者相等"
+    assert body["batches"][0]["actions"] == 3
+    assert body["batches"][0]["journalOnly"] is False
+    # 契约：mtimeNs 一律十进制字符串（超过 2^53 的纳秒进浏览器会丢位）
+    assert isinstance(body["batches"][0]["mtimeNs"], str)
+    assert body["batches"][0]["mtimeNs"].isdigit()
+    assert body["fingerprint"]["kind"] == "trash_fingerprint"
+    assert body["fingerprintError"] is None
+
+
+def test_trash_center_derives_default_trash_from_report(client, report_path):
+    response = client.get("/api/trash", params={"reportPath": str(report_path)})
+    assert response.status_code == 200, response.text
+    assert response.json()["trash"].endswith("_dupfind_trash")
+
+
+def test_trash_center_rejects_non_trash_directory(client, tmp_path):
+    innocent = tmp_path / "照片"
+    innocent.mkdir()
+    write_file(innocent / "a.jpg")
+    body = client.get("/api/trash", params={"trash": str(innocent)}).json()
+    assert body["reason"] == "trash_invalid"
+    assert body["fileCount"] == 0
+
+
+def test_trash_center_requires_a_target(client):
+    response = client.get("/api/trash")
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "trash_invalid"
+
+
+# ---------------------------------------------------------------------------
+# 清空预览
+# ---------------------------------------------------------------------------
+
+
+def test_empty_preview_reports_unregistered_files(client, report_path, tmp_path):
+    trash = tmp_path / "trash"
+    _apply_all(client, report_path, trash)
+    orphan = trash / "C" / "orphan.bin"
+    orphan.parent.mkdir(parents=True, exist_ok=True)
+    orphan.write_bytes(b"z" * SIZE)
+
+    response = client.get("/api/empty/preview", params={"trash": str(trash)})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["fileCount"] == 4
+    assert body["unregisteredFiles"] == 1
+    assert body["unregisteredBytes"] == SIZE
+    assert body["manifestCount"] == 1
+    assert body["truncated"] is False
+    assert body["fingerprint"]["truncated"] is False
+    assert len(body["sample"]) == 4
+
+
+def test_empty_preview_is_read_only(client, report_path, tmp_path):
+    trash = tmp_path / "trash"
+    _apply_all(client, report_path, trash)
+    before = sorted(str(path) for path in trash.rglob("*"))
+    client.get("/api/empty/preview", params={"trash": str(trash)})
+    assert sorted(str(path) for path in trash.rglob("*")) == before
+
+
+def test_empty_preview_missing_trash(client, tmp_path):
+    response = client.get("/api/empty/preview", params={"trash": str(tmp_path / "nope")})
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "trash_invalid"
+
+
+# ---------------------------------------------------------------------------
+# 清空：锁内复核
+# ---------------------------------------------------------------------------
+
+
+def test_empty_rejects_fingerprint_mismatch_before_deleting(client, report_path, tmp_path):
+    trash = tmp_path / "trash"
+    _apply_all(client, report_path, trash)
+    preview = client.get("/api/empty/preview", params={"trash": str(trash)}).json()
+
+    # 预览之后又移入一个文件：指纹必须变化，清空被拒，磁盘零变化
+    late = trash / "C" / "late.bin"
+    late.write_bytes(b"q" * SIZE)
+    before = sorted(str(path) for path in trash.rglob("*"))
+
+    response = client.post(
+        "/api/empty",
+        json={"trash": str(trash), "confirm": True, "fingerprint": preview["fingerprint"]},
+    )
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "trash_changed"
+    assert sorted(str(path) for path in trash.rglob("*")) == before
+
+
+def test_empty_with_matching_fingerprint_succeeds(client, report_path, tmp_path):
+    trash = tmp_path / "trash"
+    _apply_all(client, report_path, trash)
+    preview = client.get("/api/empty/preview", params={"trash": str(trash)}).json()
+
+    response = client.post(
+        "/api/empty",
+        json={"trash": str(trash), "confirm": True, "fingerprint": preview["fingerprint"]},
+    )
+    assert response.status_code == 200, response.text
+    task = _wait(client, response.json()["id"])
+    assert task["state"] == "succeeded", task
+    assert task["emptiedFiles"] == 3
+    assert not any(path.is_file() for path in trash.rglob("*") if path.suffix != ".json")
+
+
+def test_empty_requires_confirm_with_contract_body(client, report_path, tmp_path):
+    trash = tmp_path / "trash"
+    _apply_all(client, report_path, trash)
+    response = client.post("/api/empty", json={"trash": str(trash)})
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "preview_required"
+    assert any(path.is_file() for path in trash.rglob("*.pdf"))
+
+
+# ---------------------------------------------------------------------------
+# 还原令牌
+# ---------------------------------------------------------------------------
+
+
+def test_restore_preview_issues_token(client, report_path, tmp_path):
+    trash = tmp_path / "trash"
+    _apply_all(client, report_path, trash)
+
+    body = _restore_preview(client, report_path, trash).json()
+    assert body["restoreId"]
+    token = body["restoreToken"]
+    assert token["kind"] == "restore_token"
+    assert token["trash"]["kind"] == "trash_fingerprint"
+    assert token["onConflict"] == "skip"
+    assert token["effectiveGroupIds"] == [1, 2]
+    assert len(token["manifestSignature"]) == 64
+    assert body["restoreTokenError"] is None
+    assert body["restoreExpiresInSeconds"] == 1800
+
+
+def test_restore_with_token_restores_selected_group(client, report_path, data, tmp_path):
+    trash = tmp_path / "trash"
+    _apply_all(client, report_path, trash)
+    body = _restore_preview(client, report_path, trash, groupIds=[1]).json()
+    assert body["restoreToken"] is not None
+
+    response = client.post(
+        "/api/restore",
+        json={
+            "trash": str(trash),
+            "restoreId": body["restoreId"],
+            "restoreToken": body["restoreToken"],
+        },
+    )
+    assert response.status_code == 200, response.text
+    task = _wait(client, response.json()["id"])
+    assert task["state"] == "succeeded", task
+    assert task["restoredFiles"] == 2
+    assert (data / "docs" / "报告 - 副本.pdf").is_file()
+    assert not (data / "pics" / "照片 - 副本.zip").exists(), "未选中的组不能被还原"
+
+
+def test_restore_token_rejects_changed_trash(client, report_path, data, tmp_path):
+    """预览之后还原记录被改写 → 锁内复核失败，文件一个都不动。
+
+    契约 §6.2：还原只比较隔离区身份（path + marker + truncated）与本次选中
+    manifest 的签名；manifest 的 size/mtime 变化即签名变化。
+    """
+    trash = tmp_path / "trash"
+    _apply_all(client, report_path, trash)
+    body = _restore_preview(client, report_path, trash).json()
+
+    manifest = next(trash.glob("manifest-*.json"))
+    payload = json.loads(manifest.read_text(encoding="utf-8"))
+    payload["actions"] = payload["actions"][:-1]
+    manifest.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    os.utime(manifest, (1_700_000_000, 1_700_000_000))
+
+    response = client.post(
+        "/api/restore",
+        json={"trash": str(trash), "restoreId": body["restoreId"], "restoreToken": body["restoreToken"]},
+    )
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "restore_changed"
+    assert not (data / "docs" / "报告 - 副本.pdf").exists(), "复核失败不得移动任何文件"
+
+
+def test_restore_token_survives_unrelated_payload_change(client, report_path, data, tmp_path):
+    """无关批次新增文件不应阻止恢复已选批次（契约 §6.2 第 3 条）。"""
+    trash = tmp_path / "trash"
+    _apply_all(client, report_path, trash)
+    body = _restore_preview(client, report_path, trash, groupIds=[1]).json()
+
+    (trash / "C" / "unrelated.bin").write_bytes(b"u" * SIZE)
+
+    response = client.post(
+        "/api/restore",
+        json={"trash": str(trash), "restoreId": body["restoreId"], "restoreToken": body["restoreToken"]},
+    )
+    assert response.status_code == 200, response.text
+    task = _wait(client, response.json()["id"])
+    assert task["state"] == "succeeded", task
+    assert (data / "docs" / "报告 - 副本.pdf").is_file()
+
+
+def test_restore_token_rejects_missing_preview(client, report_path, tmp_path):
+    trash = tmp_path / "trash"
+    _apply_all(client, report_path, trash)
+    body = _restore_preview(client, report_path, trash).json()
+    client.app.state.restores.clear()
+
+    response = client.post(
+        "/api/restore",
+        json={"trash": str(trash), "restoreId": body["restoreId"], "restoreToken": body["restoreToken"]},
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "preview_required"
+
+
+def test_restore_token_not_consumed_by_failed_checks(client, report_path, data, tmp_path):
+    """校验失败（这里：隔离区在预览后被动过）不消耗令牌，用户不必重新预览。
+
+    与 /api/apply 同一套语义：``claim`` 只在全部取锁前校验通过后才原子作废。
+    """
+    trash = tmp_path / "trash"
+    _apply_all(client, report_path, trash)
+    body = _restore_preview(client, report_path, trash, groupIds=[1]).json()
+    manifest = next(trash.glob("manifest-*.json"))
+    payload = json.loads(manifest.read_text(encoding="utf-8"))
+    payload["actions"] = payload["actions"][:-1]
+    manifest.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    request = {
+        "trash": str(trash),
+        "restoreId": body["restoreId"],
+        "restoreToken": body["restoreToken"],
+    }
+    first = client.post("/api/restore", json=request)
+    assert first.status_code == 409
+    assert first.json()["detail"]["code"] == "restore_changed"
+    # 令牌仍在：校验失败不消耗预览
+    assert client.app.state.restores.get(body["restoreId"]) is not None
+    assert not (data / "docs" / "报告 - 副本.pdf").exists(), "复核失败不得移动任何文件"
+
+    # 再试一次仍是同一个错误，而不是「预览已过期」
+    second = client.post("/api/restore", json=request)
+    assert second.status_code == 409
+    assert second.json()["detail"]["code"] == "restore_changed"
+
+
+def test_restore_token_rejects_tampered_token(client, report_path, tmp_path):
+    trash = tmp_path / "trash"
+    _apply_all(client, report_path, trash)
+    body = _restore_preview(client, report_path, trash).json()
+    token = json.loads(json.dumps(body["restoreToken"]))
+    token["onConflict"] = "rename"
+
+    response = client.post(
+        "/api/restore",
+        json={"trash": str(trash), "restoreId": body["restoreId"], "restoreToken": token},
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] in ("restore_changed", "preview_required")
+
+
+def test_restore_token_is_single_use(client, report_path, tmp_path):
+    trash = tmp_path / "trash"
+    _apply_all(client, report_path, trash)
+    body = _restore_preview(client, report_path, trash).json()
+    payload = {"trash": str(trash), "restoreId": body["restoreId"], "restoreToken": body["restoreToken"]}
+
+    first = client.post("/api/restore", json=payload)
+    assert first.status_code == 200, first.text
+    _wait(client, first.json()["id"])
+    replay = client.post("/api/restore", json=payload)
+    assert replay.status_code == 409
+    assert replay.json()["detail"]["code"] == "preview_required"
+
+
+def test_restore_preview_marks_truncated_when_state_backfill_truncated(
+    client, report_path, tmp_path, monkeypatch
+):
+    """状态回填被截断时预览必须标记 truncated：仍有更早批次没被看到。"""
+    import dupfind.report_state as state_module
+
+    trash = tmp_path / "trash"
+    _apply_all(client, report_path, trash)
+    monkeypatch.setattr(state_module, "MANIFEST_SCAN_LIMIT", 1)
+    # 造第二份属于同报告的 manifest，让回填必然被截断
+    source = next(trash.glob("manifest-*.json"))
+    (trash / "manifest-20260101-000001.json").write_text(
+        source.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    body = _restore_preview(client, report_path, trash).json()
+    assert body["truncated"] is True
+    assert body["restoreToken"] is None
+    assert body["restoreTokenError"]
+
+
+def test_restore_token_requires_marker(client, report_path, tmp_path):
+    """无 marker 的隔离区（旧版）不能签发还原令牌：先 CLI --adopt。"""
+    trash = tmp_path / "trash"
+    _apply_all(client, report_path, trash)
+    (trash / ".dupfind-trash.json").unlink()
+
+    body = _restore_preview(client, report_path, trash).json()
+    assert body["trashFingerprint"] is None
+    assert "--adopt" in (body["trashFingerprintError"] or "")
+    assert body["restoreToken"] is None
