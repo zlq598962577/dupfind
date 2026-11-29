@@ -6,12 +6,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .contracts import (
+    COVERAGE_PARTITIONS,
+    COVERAGE_TOTAL_KEY,
+    ContractError,
+    validate_coverage,
+)
 from .jsonio import read_json, write_json_atomic
 from .models import FileEntry, GroupRecord, ScanStats
 from .units import iso_from_mtime, parse_iso
 
 REPORT_VERSION = 1
 VALID_STATUSES = ("confirmed", "suspect", "shared")
+_COVERAGE_PARTITION_SET = frozenset(COVERAGE_PARTITIONS)
 
 
 class ReportError(RuntimeError):
@@ -27,19 +34,28 @@ def _format_file_id(entry: FileEntry) -> str | None:
 
 def build_report(stats: ScanStats, groups: list[GroupRecord]) -> dict[str, Any]:
     ordered = sorted(groups, key=lambda group: (-group.savings_bytes, -group.size, group.id))
+    scan_payload: dict[str, Any] = {
+        "root": stats.root,
+        "startedAt": stats.started_at.astimezone().isoformat(timespec="seconds"),
+        "durationMs": stats.duration_ms,
+        "filesScanned": stats.files_scanned,
+        "excludedDirs": stats.excluded_dirs,
+        "excludedFiles": stats.excluded_files,
+        "accessDenied": stats.access_denied,
+        "errors": stats.errors,
+        "partial": stats.partial,
+    }
+    if stats.coverage is not None:
+        # 写入前自检：七分区一旦漏项或与总数不符，立刻在生成报告时暴露，
+        # 而不是写出坏报告让用户拿去处置。失败抛 ReportError（退出码 3）。
+        try:
+            validate_coverage(stats.coverage)
+        except ContractError as exc:
+            raise ReportError(f"覆盖账校验失败: {exc}") from exc
+        scan_payload["coverage"] = dict(stats.coverage)
     payload: dict[str, Any] = {
         "version": REPORT_VERSION,
-        "scan": {
-            "root": stats.root,
-            "startedAt": stats.started_at.astimezone().isoformat(timespec="seconds"),
-            "durationMs": stats.duration_ms,
-            "filesScanned": stats.files_scanned,
-            "excludedDirs": stats.excluded_dirs,
-            "excludedFiles": stats.excluded_files,
-            "accessDenied": stats.access_denied,
-            "errors": stats.errors,
-            "partial": stats.partial,
-        },
+        "scan": scan_payload,
         "groups": [],
     }
     for index, group in enumerate(ordered, start=1):
@@ -99,6 +115,8 @@ class ReportDocument:
     partial: bool
     groups: list[ReportGroup]
     raw_scan: dict[str, Any]
+    #: 覆盖账七分区；旧报告没有 scan.coverage 时为 None（绝不补 0）。
+    coverage: dict[str, int] | None = None
 
 
 def _require(condition: bool, message: str) -> None:
@@ -203,4 +221,34 @@ def load_report(path: str | Path) -> ReportDocument:
         partial=partial,
         groups=groups,
         raw_scan=scan,
+        coverage=_parse_coverage(scan),
     )
+
+
+def _parse_coverage(scan: dict[str, Any]) -> dict[str, int] | None:
+    """解析并校验 scan.coverage；缺失返回 None（旧报告可读，绝不补 0）。
+
+    存在但非法时抛 ReportError —— 坏掉的覆盖账会让用户对「扫了什么」产生
+    错误判断，不如明确报错。未知键按报告 v1 规则容忍并忽略。
+    """
+    raw = scan.get("coverage")
+    if raw is None:
+        # 键不存在 → 旧报告，返回 None；显式 null 则形状非法（不是对象），
+        # 用哨兵区分二者，避免把手改的 "coverage": null 当成「没有覆盖记录」。
+        if "coverage" in scan:
+            raise ReportError("scan.coverage 必须是对象，不能为 null")
+        return None
+    if not isinstance(raw, dict):
+        raise ReportError("scan.coverage 必须是对象")
+    try:
+        validate_coverage(raw)
+    except ContractError as exc:
+        raise ReportError(f"scan.coverage 非法: {exc}") from exc
+    # 只保留契约七分区 + 总数键，未知键忽略，值统一为真正的整数
+    coverage: dict[str, int] = {}
+    for key, value in raw.items():
+        if key == COVERAGE_TOTAL_KEY or key in _COVERAGE_PARTITION_SET:
+            if not _is_count(value):
+                raise ReportError(f"scan.coverage.{key} 必须是整数: {value!r}")
+            coverage[key] = value
+    return coverage

@@ -48,6 +48,7 @@ class ScanTask:
     confirmed_groups: int = 0
     partial: bool = False
     error: str | None = None
+    coverage: dict[str, int] | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
 
     def apply_progress(self, progress: ScanProgress) -> None:
@@ -80,6 +81,7 @@ class ScanTask:
             "confirmedGroups": self.confirmed_groups,
             "partial": self.partial,
             "error": self.error,
+            "coverage": self.coverage,
             "durationMs": int(elapsed * 1000),
             "minSize": self.min_size,
             "noHash": self.no_hash,
@@ -199,6 +201,7 @@ class ScanTaskManager:
             payload = build_report(result.stats, result.groups)
             write_report(task.report_path, payload)
             task.partial = result.stats.partial
+            task.coverage = result.stats.coverage
             task.confirmed_groups = sum(1 for group in result.groups if group.status == "confirmed")
             task.candidate_groups = result.candidate_count
             task.state = "cancelled" if result.stats.partial else "succeeded"

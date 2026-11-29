@@ -9,6 +9,13 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from .cache import HashCache
+from .coverage import (
+    CONTENT_COMPARE_FAILED,
+    CONTENT_COMPARED,
+    HASH_SKIPPED,
+    SAMPLE_ONLY,
+    SHARED,
+)
 from .models import FileEntry, GroupRecord, ScanStats
 from .win32 import allocated_size, file_identity, long_path
 
@@ -94,7 +101,18 @@ def compute_savings(entries: list[FileEntry]) -> int:
 class Verifier:
     """一次扫描对应一个实例。"""
 
-    __slots__ = ("_sample_size", "_threads", "_cache", "_stats", "_hashing", "_algorithm", "_should_stop", "_on_group_done")
+    __slots__ = (
+        "_sample_size",
+        "_threads",
+        "_cache",
+        "_stats",
+        "_hashing",
+        "_algorithm",
+        "_should_stop",
+        "_on_group_done",
+        "_outcomes",
+        "_pending",
+    )
 
     def __init__(
         self,
@@ -115,6 +133,15 @@ class Verifier:
         self._algorithm = hash_algorithm()
         self._should_stop = should_stop
         self._on_group_done = on_group_done
+        #: id(FileEntry) -> coverage 分区名；只收录「完整跑完」的组（组级原子性）。
+        self._outcomes: dict[int, str] = {}
+        #: 当前组的标签；整组成功返回后才合并进 _outcomes，中途取消则丢弃。
+        self._pending: dict[int, str] = {}
+
+    @property
+    def outcomes(self) -> dict[int, str]:
+        """逐文件 coverage 标签（id(entry) -> 分区名），供 compute_coverage 装配。"""
+        return dict(self._outcomes)
 
     def build_groups(self, candidate_groups: list[list[FileEntry]]) -> list[GroupRecord]:
         records: list[GroupRecord] = []
@@ -123,11 +150,15 @@ class Verifier:
             if self._should_stop is not None and self._should_stop():
                 self._stats.partial = True
                 break
+            self._pending = {}
             try:
                 produced = self._verify_group(files)
             except KeyboardInterrupt:
+                # 中断组不提交标签：整组留给 compute_coverage 记为 unprocessed，
+                # 避免出现「报告里没有这组、coverage 却说 shared」的自相矛盾。
                 self._stats.partial = True
                 break
+            self._outcomes.update(self._pending)
             records.extend(produced)
             # 增量累加：不要每次重新遍历全部 records，否则整体是 O(n²)
             confirmed += sum(1 for record in produced if record.status == "confirmed")
@@ -137,8 +168,15 @@ class Verifier:
 
     # --- 单个候选组 -------------------------------------------------
 
+    def _tag(self, entry: FileEntry, partition: str) -> None:
+        """写入当前组的覆盖标签；不覆盖已有标签（``shared`` 优先级最高）。"""
+        self._pending.setdefault(id(entry), partition)
+
     def _verify_group(self, files: list[FileEntry]) -> list[GroupRecord]:
         if not self._hashing:
+            # --no-hash：未算物理身份、未做任何比对，硬链接也不识别。
+            for entry in files:
+                self._tag(entry, HASH_SKIPPED)
             return [self._suspect_group(files)]
 
         identity_groups: dict[object, list[FileEntry]] = defaultdict(list)
@@ -152,12 +190,14 @@ class Verifier:
         if len(identity_groups) == 1:
             for entry in files:
                 entry.shared = True
+                self._tag(entry, SHARED)
             return [GroupRecord(id=0, status="shared", size=files[0].size, savings_bytes=0, files=files)]
 
         for duplicates in identity_groups.values():
             if len(duplicates) > 1:
                 for entry in duplicates:
                     entry.shared = True
+                    self._tag(entry, SHARED)
 
         representatives = [entries[0] for entries in identity_groups.values()]
         sample_buckets: dict[str, list[FileEntry]] = defaultdict(list)
@@ -165,10 +205,16 @@ class Verifier:
             digest = self._sample(entry)
             if digest is not None:
                 sample_buckets[digest].append(entry)
+            else:
+                # 采样读取失败（PermissionError/OSError）
+                self._tag(entry, CONTENT_COMPARE_FAILED)
 
         records: list[GroupRecord] = []
         for bucket in sample_buckets.values():
             if len(bucket) < 2:
+                # 采样成功但同采样摘要没有伙伴，未进入全量哈希
+                for entry in bucket:
+                    self._tag(entry, SAMPLE_ONLY)
                 continue
             records.extend(self._confirm(bucket, identity_groups))
         return records
@@ -183,15 +229,24 @@ class Verifier:
         for entry, digest in digests.items():
             if digest is not None:
                 by_digest[digest].append(entry)
+            else:
+                # 全量哈希读取失败
+                self._tag(entry, CONTENT_COMPARE_FAILED)
 
         records: list[GroupRecord] = []
         for digest, members in by_digest.items():
             stable = [entry for entry in members if not entry.unstable]
             if len(stable) < 2:
+                # 完成全量比对，但内容不同（或稳定副本不足）：覆盖账记「已比对」，
+                # 不塞进 unprocessed —— 否则普通扫描的 unprocessed 会虚高到接近全量。
+                for entry in members:
+                    self._tag(entry, CONTENT_COMPARED)
                 continue
             expanded: list[FileEntry] = []
             for entry in members:
                 expanded.extend(identity_groups[entry.identity])
+            for entry in expanded:
+                self._tag(entry, CONTENT_COMPARED)
             records.append(
                 GroupRecord(
                     id=0,

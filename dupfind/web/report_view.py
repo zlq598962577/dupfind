@@ -253,6 +253,9 @@ def build_view(
         "root": document.root,
         "partial": document.partial,
         "scan": document.raw_scan,
+        # 顶层覆盖账：旧报告没有 scan.coverage 时为 None，前端据此显示
+        # 「旧结果没有覆盖记录」，而不是把缺失当成 0。
+        "coverage": document.coverage,
         "summary": {
             "groups": len(groups),
             "confirmedGroups": counts["confirmed"],

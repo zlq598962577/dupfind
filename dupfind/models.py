@@ -48,6 +48,9 @@ class ScanStats:
     duration_ms: int = 0
     # 仅为摘要展示，不写入报告
     reparse_skipped: int = 0
+    #: 覆盖账七分区（含 sameSizeFiles）；None 表示这次扫描没有生成覆盖记录。
+    #: 写入报告时由 build_report 自检，读取时缺失的旧报告保持 None，绝不补 0。
+    coverage: dict[str, int] | None = None
 
 
 @dataclass(slots=True)

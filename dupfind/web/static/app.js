@@ -421,6 +421,28 @@
     } else {
       $("metaHash").textContent = "—";
     }
+    // 覆盖账：旧报告没有 scan.coverage 时明确显示「无记录」，绝不显示 0。
+    const coverage = view.coverage;
+    if (coverage == null) {
+      $("metaCoverage").textContent = "旧结果没有覆盖记录";
+    } else {
+      const total = coverage.sameSizeFiles || 0;
+      const compared = coverage.contentCompared || 0;
+      const shared = coverage.shared || 0;
+      const filtered = coverage.nameFilteredOut || 0;
+      const skipped = coverage.hashSkipped || 0;
+      const failed = coverage.contentCompareFailed || 0;
+      const sampleOnly = coverage.sampleOnly || 0;
+      const unprocessed = coverage.unprocessed || 0;
+      const parts = [`同大小 ${total}`, `比对 ${compared}`];
+      if (shared) parts.push(`同一文件 ${shared}`);
+      if (filtered) parts.push(`名字未命中 ${filtered}`);
+      if (skipped) parts.push(`跳过哈希 ${skipped}`);
+      if (failed) parts.push(`读取失败 ${failed}`);
+      if (sampleOnly) parts.push(`仅采样 ${sampleOnly}`);
+      if (unprocessed) parts.push(`未处理 ${unprocessed}`);
+      $("metaCoverage").textContent = parts.join(" · ");
+    }
     $("reportPathInput").value = view.reportPath || "";
   }
 

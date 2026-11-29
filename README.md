@@ -149,7 +149,17 @@ dupfind empty E:\_dupfind_trash --no-dry-run
     "excludedFiles": 25064,
     "accessDenied": 0,
     "errors": 0,
-    "partial": false
+    "partial": false,
+    "coverage": {
+      "sameSizeFiles": 21,
+      "nameFilteredOut": 15,
+      "sampleOnly": 1,
+      "contentCompared": 3,
+      "contentCompareFailed": 0,
+      "shared": 1,
+      "hashSkipped": 0,
+      "unprocessed": 1
+    }
   },
   "groups": [
     {
@@ -180,6 +190,22 @@ dupfind empty E:\_dupfind_trash --no-dry-run
 - `shared` — 硬链接，不占额外空间，无需处置
 
 `groups` 按 `savingsBytes` 降序。
+
+### 覆盖账（`scan.coverage`）
+
+可选字段，报告 `version` 仍为 1；旧报告没有该字段时，Web 显示「旧结果没有覆盖记录」，绝不补 0。它把「同大小文件最后怎么处理了」记成七个互斥分区，七项之和恒等于 `sameSizeFiles`：
+
+| 分区 | 含义 |
+|---|---|
+| `nameFilteredOut` | 同大小，但文件名规则未命中，未做内容比对 |
+| `sampleOnly` | 只做了头尾采样，未做全量比对 |
+| `contentCompared` | 完成全量内容比对（相同或不同都算） |
+| `contentCompareFailed` | 内容比对读取失败 |
+| `shared` | 硬链接（同一物理文件） |
+| `hashSkipped` | 用户选择跳过哈希（`--no-hash` 且组被完整处理） |
+| `unprocessed` | 扫描未完成/取消，或未处理 |
+
+`sameSizeFiles` 只统计「所在大小桶成员数 ≥ 2」的文件；`partial` 报告里它只是「已发现部分」。
 
 ## 排除规则
 

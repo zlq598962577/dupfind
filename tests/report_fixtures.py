@@ -44,21 +44,25 @@ def write_report(
     status: str = "confirmed",
     started_at: str | None = None,
     name: str = "report.json",
+    coverage: dict | None = None,
 ) -> Path:
     """按给定文件列表写出一份合法报告；``groups`` 的每一项是一组重复文件。"""
+    scan = {
+        "root": str(tmp_path),
+        "startedAt": started_at if started_at is not None else _now_iso(),
+        "durationMs": 1,
+        "filesScanned": sum(len(group) for group in groups),
+        "excludedDirs": 0,
+        "excludedFiles": 0,
+        "accessDenied": 0,
+        "errors": 0,
+        "partial": partial,
+    }
+    if coverage is not None:
+        scan["coverage"] = coverage
     payload = {
         "version": 1,
-        "scan": {
-            "root": str(tmp_path),
-            "startedAt": started_at if started_at is not None else _now_iso(),
-            "durationMs": 1,
-            "filesScanned": sum(len(group) for group in groups),
-            "excludedDirs": 0,
-            "excludedFiles": 0,
-            "accessDenied": 0,
-            "errors": 0,
-            "partial": partial,
-        },
+        "scan": scan,
         "groups": [
             {
                 "id": index,

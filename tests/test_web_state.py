@@ -9,7 +9,6 @@ import time
 from pathlib import Path
 
 import pytest
-
 from report_fixtures import SIZE, write_file, write_report
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="dupfind 仅支持 Windows")
@@ -107,6 +106,28 @@ def test_view_exposes_categories_labels_and_state(client, report_path):
 def test_meta_exposes_ignore_path(client, tmp_path):
     meta = client.get("/api/meta").json()
     assert meta["ignorePath"] == str(tmp_path / "dupfind-ignore.json")
+
+
+def test_view_exposes_coverage_when_report_has_it(client, tmp_path, data):
+    """新报告带 scan.coverage → 视图顶层原样给出，前端据此渲染覆盖账。"""
+    from dupfind.contracts import COVERAGE_PARTITIONS, COVERAGE_TOTAL_KEY
+
+    counts = {name: 0 for name in COVERAGE_PARTITIONS}
+    counts["contentCompared"] = 3
+    counts[COVERAGE_TOTAL_KEY] = 3
+    report = write_report(
+        tmp_path,
+        [[data / "docs" / "报告.pdf", data / "docs" / "报告 - 副本.pdf"]],
+        coverage=counts,
+    )
+    view = _view(client, report)
+    assert view["coverage"] == counts
+
+
+def test_view_coverage_is_none_for_old_report(client, report_path):
+    """旧报告没有 scan.coverage → 顶层为 None，前端显示「无记录」而不是 0。"""
+    view = _view(client, report_path)
+    assert view["coverage"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -315,3 +336,36 @@ def test_preview_reports_missing_and_estimated_fields(client, report_path, tmp_p
     assert preview["missingFiles"] == 0
     assert "estimatedSeconds" in preview
     assert preview["skippedByReason"] == []
+
+
+def test_scan_task_exposes_coverage_when_finished(client, tmp_path):
+    """扫描任务完成后 snapshot 带 coverage，前端据此在进度框里显示覆盖账。"""
+    from dupfind.contracts import COVERAGE_PARTITIONS, COVERAGE_TOTAL_KEY
+
+    root = tmp_path / "scan-root"
+    root.mkdir()
+    for name in ("报告.pdf", "报告-副本.pdf"):
+        write_file(root / name)
+
+    started = client.post(
+        "/api/scan",
+        json={"root": str(root), "minSize": "1KB", "noHash": False, "contentOnly": False},
+    )
+    assert started.status_code == 200, started.text
+    task_id = started.json()["id"]
+
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        task = client.get(f"/api/scan/{task_id}").json()
+        if task["state"] != "running":
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError("扫描任务超时未结束")
+
+    assert task["state"] == "succeeded", task
+    coverage = task["coverage"]
+    assert coverage is not None
+    assert coverage[COVERAGE_TOTAL_KEY] == 2
+    assert coverage["contentCompared"] == 2
+    assert sum(coverage[name] for name in COVERAGE_PARTITIONS) == coverage[COVERAGE_TOTAL_KEY]

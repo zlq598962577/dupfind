@@ -463,12 +463,28 @@ journal-only 时用去掉 `.journal` 的快照名）、`size`（快照 + journal
 | 分区 | 含义 |
 |---|---|
 | `nameFilteredOut` | 同大小，但文件名规则未命中，未做内容比对 |
-| `sampleOnly` | 只做了头尾采样，未做全量比对 |
-| `contentCompared` | 完成全量内容比对且确认相同 |
-| `contentCompareFailed` | 内容比对失败/读取出错 |
-| `shared` | 硬链接（同一物理文件） |
-| `hashSkipped` | 用户选择跳过哈希 |
-| `unprocessed` | 扫描未完成/取消而未处理 |
+| `sampleOnly` | 只做了头尾采样，未做全量比对（采样摘要唯一，没有伙伴进入哈希） |
+| `contentCompared` | 完成全量内容比对（**相同或不同都算**；见下方口径说明） |
+| `contentCompareFailed` | 内容比对读取失败（`PermissionError`/`OSError`） |
+| `shared` | 硬链接（同一物理文件；`--no-hash` 下不算物理身份，记 `hashSkipped`） |
+| `hashSkipped` | 用户选择跳过哈希（`--no-hash` 且组被完整处理） |
+| `unprocessed` | 扫描未完成/取消，或进了候选组但未打标签（余数兜底） |
+
+口径说明（M1-2 冻结）：
+
+- **`contentCompared` 含「比对完成但内容不同」**。七分区里没有「比对过但不同」的
+  独立分区；若只统计「确认相同」，普通扫描中大量「同大小、名字像、内容不同」的
+  文件将无处可落、只能塞进 `unprocessed`，让覆盖账严重失真。因此这里的语义是
+  **「完成全量内容比对」**，相同与否都是「已比对」。
+- **`sameSizeFiles` 只统计「所在 size 桶成员数 ≥ 2」的文件**（按路径计数，硬链接
+  多条路径各算一个）。独一份大小的文件不可能成组，不属于覆盖账；`partial` 报告的
+  `sameSizeFiles` 只是「已发现部分」，不是全卷。
+- **`partial` 优先于 `hashSkipped`**：扫描/校验被取消时，未跑完的候选组一律记
+  `unprocessed`，与 `--no-hash` 无关；`hashSkipped` 只用于「`--no-hash` 且组被完整
+  处理」。
+- **`unstable` 不是独立分区**：不稳定文件可能计入 `contentCompared`。
+- **`shared` 依赖 `file_identity`**：拿不到 FileId 时退回路径，两个身份未知的文件
+  会被判成 `contentCompared` 而非 `shared`（best-effort）。
 
 不变量：七项均为 `>= 0` 的整数，且
 
@@ -597,6 +613,9 @@ sum(七项) == scan.coverage.sameSizeFiles
    理解执行。形状变化必须递增 `version`/`schemaVersion`）。
 3. **报告文档 / coverage**：`load_report` 对未知字段继续容忍并忽略（报告 v1
    规则）；coverage 对象里的未知键视为可选元数据，不参与七分区求和。
+   **注意**：`coverage` 的七分区是**语义分区**——新增一个**计入** `sameSizeFiles`
+   的分区会让旧读取端因「七项和 < sameSizeFiles」拒绝整份报告。因此新增语义
+   分区必须递增 `REPORT_VERSION`；只有纯元数据键才能作为未知字段被容忍。
 4. **错误码**：字符串值永久冻结；新增码只能追加，不能改旧值。
 5. **摘要算法**：v1 固定 SHA-256 + canonical JSON；算法变化必须递增
    `CONTRACT_VERSION`，旧令牌不得被新语义接受。

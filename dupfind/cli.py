@@ -15,6 +15,7 @@ import typer
 from . import __version__
 from .apply import KEEP_MODES, ApplyOptions, ExecutionError, run_apply
 from .config import Config, ConfigError, load_config, resolve_config_path
+from .contracts import ContractError
 from .ignore import IgnoreError, IgnoreList
 from .models import GroupRecord, ScanStats
 from .pipeline import ScanOptions, run_scan
@@ -175,7 +176,11 @@ def scan(
     )
 
     started = time.perf_counter()
-    result = run_scan(excluder_options)
+    try:
+        result = run_scan(excluder_options)
+    except ContractError as exc:
+        # 覆盖账装配自检失败（未知分区/重复计数）属于报告内容错误，按退出码 3。
+        _fail(f"扫描结果统计失败: {exc}", EXIT_REPORT)
     stats = result.stats
     groups = result.groups
     if verbose:
@@ -193,7 +198,11 @@ def scan(
         elapsed = int((time.perf_counter() - started) * 1000)
         print(f"[verbose] 分组/校验: {len(groups)} 组，总计 {elapsed} ms", file=sys.stderr)
 
-    payload = build_report(stats, groups)
+    try:
+        payload = build_report(stats, groups)
+    except ReportError as exc:
+        # 覆盖账写入前自检失败：同样按报告内容错误（退出码 3）而不是崩栈。
+        _fail(str(exc), EXIT_REPORT)
     try:
         write_report(out, payload)
     except OSError as exc:

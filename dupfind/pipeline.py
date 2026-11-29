@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .cache import HashCache
 from .config import Config
+from .coverage import compute_coverage
 from .exclude import Excluder
 from .grouping import build_candidate_groups, content_only_groups
 from .models import FileEntry, GroupRecord, ScanStats
@@ -61,6 +62,7 @@ class PipelineResult:
     groups: list[GroupRecord]
     candidate_count: int
     hashed: bool
+    coverage: dict[str, int] | None = None
 
 
 def run_scan(options: ScanOptions) -> PipelineResult:
@@ -150,6 +152,7 @@ class _Run:
         self._emit("grouping", stats)
 
         hashing = not options.no_hash and not stats.partial
+        outcomes: dict[int, str] = {}
         if hashing:
             cache = HashCache(options.cache_path)
             cache.load()
@@ -163,8 +166,12 @@ class _Run:
                 on_group_done=self._on_group_done,
             )
             groups = verifier.build_groups(candidates)
+            outcomes = verifier.outcomes
             cache.save()
-        elif options.no_hash:
+        elif options.no_hash and not stats.partial:
+            # 只有「完整扫描 + --no-hash」才记 hashSkipped；遍历期已取消时即使
+            # 开了 --no-hash 也走下面的 suspect 兜底记 unprocessed（D3：partial 优先），
+            # 否则用户会把「只扫了一半、跳过了哈希」误读成「全部文件都没比对」。
             verifier = Verifier(
                 sample_size=options.sample_size,
                 threads=options.threads,
@@ -175,8 +182,14 @@ class _Run:
                 on_group_done=self._on_group_done,
             )
             groups = verifier.build_groups(candidates)
+            outcomes = verifier.outcomes
         else:  # 扫描被取消/中断：保留名字筛选结果，标记为 suspect
             groups = [_suspect_group(files) for files in candidates]
+
+        # 覆盖账：进了候选组却没打标签的文件（取消/中断）由 compute_coverage
+        # 的余数兜底归 unprocessed；未进候选组的同大小文件归 nameFilteredOut。
+        coverage = compute_coverage(result.files, candidates=candidates, outcomes=outcomes)
+        stats.coverage = coverage
 
         self._emit("done", stats)
         return PipelineResult(
@@ -185,6 +198,7 @@ class _Run:
             groups=groups,
             candidate_count=len(candidates),
             hashed=hashing,
+            coverage=coverage,
         )
 
     def _on_group_done(self, processed: int, confirmed: int) -> None:
