@@ -336,8 +336,11 @@ def test_two_program_data_clusters_cannot_be_disposed(tmp_path):
     assert not keep and not removals
 
 
-def test_explicit_keeper_rejects_protected_choice(tmp_path):
-    """逐组改选不能把程序数据副本移走（M4 keep_path 的安全边界）。"""
+def test_explicit_keeper_rejects_moving_program_data(tmp_path):
+    """有程序数据簇时，改选普通簇作 keeper 必须被拒（那会把程序数据移走）。
+
+    反过来 —— 选中程序数据簇作 keeper —— 是正确处置，必须允许（见下一个用例）。
+    """
     from dupfind.apply import plan_group
 
     appdata = r"C:\Users\me\AppData\Local\WeChat\cache.dat"
@@ -347,6 +350,67 @@ def test_explicit_keeper_rejects_protected_choice(tmp_path):
     keep, removals, problem = plan_group(group, "shortest", policy=policy, keep_path=user_copy)
     assert problem is not None and "受保护" in problem
     assert not keep
+
+
+def test_explicit_keeper_may_be_the_protected_cluster(tmp_path):
+    """选中受保护簇作 keeper 是正确处置：程序数据留下、普通副本移走。
+
+    预览（build_plan 自动选受保护簇作 keeper）与执行（令牌里就是它）必须
+    一致；否则任何含程序数据的组都会「预览成功、执行 plan_changed」。
+    """
+    import os
+
+    from dupfind.apply import ApplyOptions, build_plan, plan_group
+    from dupfind.contracts import ReportFingerprint
+    from dupfind.report import ReportDocument, ReportGroup
+    from dupfind.web.plan import build_plan_token, current_protection_version, plan_from_token
+
+    appdata = r"C:\Users\me\AppData\Local\WeChat\cache.dat"
+    user_copy = r"D:\downloads\cache.dat"
+    policy = ProtectionPolicy(soft=(r"C:\Users\me\AppData\Local",))
+
+    keep, removals, problem = plan_group(
+        _group([_file(appdata, file_id="0x1"), _file(user_copy, file_id="0x2")]),
+        "shortest",
+        policy=policy,
+        keep_path=appdata,
+    )
+    assert problem is None
+    assert keep[0].path == appdata
+    assert [item.path for cluster in removals for item in cluster] == [user_copy]
+
+    group = ReportGroup(
+        id=1,
+        status="confirmed",
+        size=SIZE,
+        savings_bytes=SIZE,
+        files=[_file(appdata, file_id="0x1"), _file(user_copy, file_id="0x2")],
+    )
+    document = ReportDocument(
+        version=1,
+        path=os.path.join(r"D:\reports", "r.json"),
+        root="D:\\",
+        partial=False,
+        groups=[group],
+        raw_scan={"root": "D:\\"},
+    )
+    options = ApplyOptions(
+        trash_dir=r"D:\trash", keep_mode="shortest", dry_run=False, assume_yes=True,
+        protection=policy,
+    )
+    plan = build_plan(document, options)
+    token = build_plan_token(
+        document,
+        plan,
+        report=ReportFingerprint(
+            path=r"D:\reports\r.json", size=1, mtime_ns=1, scan_started_at=None
+        ),
+        protection=current_protection_version(policy),
+    )
+    assert token.items[0].keep_path == appdata
+    rebuilt = plan_from_token(document, token, trash=r"D:\trash", policy=policy)
+    assert rebuilt.group_count == 1
+    assert rebuilt.groups[0].keep[0].path == appdata
 
 
 def test_explicit_keeper_selects_user_cluster(tmp_path):

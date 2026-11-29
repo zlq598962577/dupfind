@@ -289,7 +289,11 @@ def _resolve_explicit_keeper(
     """把用户选的路径解析成一个完整物理簇，并重跑全部安全判定。
 
     失败返回 ``([], 原因)``；原因文本直接进预览的 ``skipped``，用户能看懂
-    为什么这一组没被接受（改选受保护文件 / 隔离区副本 / 报告里不存在的路径）。
+    为什么这一组没被接受（改选隔离区副本 / 报告里不存在的路径）。
+
+    **受保护簇可以被选作 keeper**：keeper 是「保留」的那一份，选它恰恰是
+    正确的处置（程序数据留下、普通副本移走）。真正的危险是反过来 —— 有受保护
+    簇时却选普通簇当 keeper，那会把程序数据移走，下面单独拒绝。
     """
     target_key = os.path.normcase(os.path.abspath(keep_path))
     matched = [
@@ -300,14 +304,11 @@ def _resolve_explicit_keeper(
     if len(matched) != 1:
         return [], f"保留项不在该组的物理簇中：{keep_path}"
     keep = matched[0]
-    # 1) 用户选的簇本身不能受保护/在隔离区：否则等于把唯一活副本移走
-    for item in keep:
-        reason = protected_reason(item.path, cache, policy)
-        if reason is not None:
-            return [], f"不能保留受保护路径作为保留项：{reason}"
+    # 1) 隔离区副本不能作 keeper：否则活文件被移进隔离区、keeper 又在隔离区，
+    #    用户随后 empty 就把唯一的数据删光。
     if _trash_cluster(keep, trash, cache):
         return [], "不能保留隔离区里的副本作为保留项"
-    # 2) 其余簇必须全部可移动；有受保护簇时它必须被保留，用户的选择无效
+    # 2) 有受保护簇时它必须被保留；用户选普通簇作 keeper 等于要把程序数据移走。
     if protected and keep is not protected[0]:
         return [], "组内有受保护路径，必须保留它"
     return keep, None
