@@ -124,10 +124,13 @@ class ApplyPayload(BaseModel):
 
 
 class RestorePayload(BaseModel):
-    """执行还原：只认预览签发的还原令牌，不再接受报告/组/策略重推。
+    """执行还原：优先走预览签发的令牌。
 
-    旧字段（reportPath/groupIds/onConflict/dryRun）保留解析是为了给旧调用方
-    一个明确的 409，而不是 422 形状错误 —— 前端与脚本都应按提示重新预览。
+    带 ``restoreToken`` 时只认令牌（锁内重算指纹与签名）。旧字段
+    （reportPath/groupIds/onConflict/dryRun）仍可用，等价于 CLI 的
+    ``restore <trash> [--report]``：保留给旧脚本，Web 前端不再走这条路。
+    两者的区别是令牌路径会复核「预览之后隔离区/记录有没有变」，
+    旧路径只在取锁前做一次范围校验、锁内再校验组归属。
     """
 
     trash: str = Field(..., min_length=1)
@@ -904,6 +907,10 @@ def create_app(
                 on_conflict=mode,
                 group_ids=tuple(sorted(preview["groupIds"])),
                 dry_run=False,
+                # 以令牌 digest 作键：重复预览（含跨站 GET 触发的）覆盖同一条，
+                # 而不是每次新增一条把别人的预览挤掉。同一份令牌本来就只该
+                # 对应一个执行上下文。
+                restore_id=token.digest,
             )
             app.state.restores.put(prepared)
             preview["restoreId"] = prepared.restore_id

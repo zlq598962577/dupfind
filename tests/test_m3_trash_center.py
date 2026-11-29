@@ -442,3 +442,18 @@ def test_restore_token_requires_marker(client, report_path, tmp_path):
     assert body["trashFingerprint"] is None
     assert "--adopt" in (body["trashFingerprintError"] or "")
     assert body["restoreToken"] is None
+
+
+def test_restore_preview_is_idempotent_by_token_digest(client, report_path, tmp_path):
+    """同一份预览重复请求覆盖同一条记录，不会把别的预览挤掉。
+
+    ``GET /api/restore/preview`` 会写入进程内存储；跨站 GET 也能触发它
+    （门禁只拦 mutation）。若每次新增一条，32 条容量很快被同一份预览刷满。
+    """
+    trash = tmp_path / "trash"
+    _apply_all(client, report_path, trash)
+
+    first = _restore_preview(client, report_path, trash).json()
+    second = _restore_preview(client, report_path, trash).json()
+    assert first["restoreId"] == second["restoreId"]
+    assert len(client.app.state.restores) == 1
