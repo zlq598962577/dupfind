@@ -34,6 +34,7 @@ pip install -e ".[blake3,web]"
 
 - `blake3` — 更快的哈希算法（缺失时自动退回 SHA-256）
 - `web` — 本地可视化界面
+- `dev` — 测试与静态检查（pytest、httpx2、固定版本的 ruff）
 
 ## 快速开始
 
@@ -217,6 +218,11 @@ keep = "ask"
 4. **路径校验** — 拒绝 `..` 逃逸、非本地绝对路径，以及 dst 落在 trash 之外、或 src 指向系统目录的伪造 manifest；trash 根目录一律由 manifest 文件的实际位置推导，不采信文件里声明的值
 5. **不跟随链接** — `empty` 既不跟随也不删除隔离区内的符号链接/junction（包括清理空目录时），避免删到隔离区之外
 6. **清空保护** — `empty` 拒绝清空盘符根目录、系统目录、junction，以及根目录下没有 dupfind manifest 的普通目录；实际执行要求输入 `DELETE`
+7. **隔离区身份标记** — dupfind 新建隔离区时写 `.dupfind-trash.json`；`empty` 只接受带标记、或自指 manifest/journal 能证明身份的目录。给已有目录补标记等于把它「祝福」成可被清空的区域，因此 `ensure()` 拒绝把含用户资料的目录当隔离区
+8. **还原绝不覆盖** — 非覆盖模式先 `os.rename`，失败再走不带 `REPLACE_EXISTING` 的 `MoveFileExW`；只有显式 `--on-conflict overwrite`（仅 CLI）才会覆盖
+9. **实际释放口径** — 清空时按物理文件（`VolumeSerialNumber + FileId`）聚合，只有组内所有硬链接都被删除才计入「实际释放」；有外部链接时单独列出，不虚报
+10. **报告 24 小时时效** — Web 清理入口要求报告在 `[startedAt, startedAt+86400)` 内；过期或时间不可确认的报告只允许查看与还原
+11. **本地 API 门禁** — Web 只接受 loopback Host，跨站 Origin 与非浏览器客户端（缺 `X-Dupfind-Client`）的写请求一律 403，挡住 DNS rebinding
 
 系统目录的判定基于**规约后的真实路径**，因此下列写法同样会被识别并拦截：
 
@@ -253,13 +259,15 @@ keep = "ask"
 dupfind-web --port 8123
 ```
 
+安装包里也可以直接双击启动器（`dupfind-app`），它会复用已在运行的实例并打开浏览器。
+
 打开 http://127.0.0.1:8123 ，界面上可以完成完整的处置闭环：
 
 1. **扫描** 选定盘符，或加载已有报告 JSON；
 2. **勾选** 要处置的确认组（硬链接组、疑似组、受保护路径不可勾选）；
 3. **预览** 看清按目录、按扩展名的聚合结果，以及将移动多少文件、释放多少空间；
 4. **执行** 把副本移入 `<盘符>:\_dupfind_trash`；
-5. **还原** 或 **清空隔离区** —— 只有清空才真正释放磁盘空间，清空前必须输入 `DELETE` 确认。
+5. **还原** 或 **清空隔离区** —— 只有清空才真正释放磁盘空间，清空前必须在弹窗里勾选确认。
 
 还原入口有三处，作用范围都是「当前报告」，不会动隔离区里其他报告的批次：
 
@@ -271,13 +279,41 @@ dupfind-web --port 8123
 
 处置规则与 CLI 完全一致（同一套 `build_plan` / `execute_plan`）：受保护路径不动、隔离区里的副本不会被选为保留项、移动前复核文件大小与头尾内容、超过 20 个文件或 1 GiB 需要二次确认。Web 界面与 CLI 都只监听本机，处置与还原全部在本地完成。
 
+顶栏的 **退出** 按钮会关闭本地服务（`POST /api/quit`）；只接受本机请求。
+
+### 本地 API 门禁
+
+Web 服务对写操作（`POST`/`PUT`/`PATCH`/`DELETE`）要求：
+
+- `Host` 是 loopback 主机名（按 `--host` 实际监听地址放行），挡住 DNS rebinding；
+- `Origin` 缺失或是 loopback，挡住跨站请求；
+- 带 `X-Dupfind-Client: web` 请求头。这是非简单头，跨站请求必须先过 CORS 预检，而本服务不返回 CORS 头，所以预检必然失败。
+
+`GET` 只校验 Host，不要求自定义头。
+
 ## 开发
 
 ```powershell
 python -m pytest
+ruff check dupfind tests --select E,F,W,B,UP --ignore E501,B008
 ```
 
-测试分两类：`tests/test_*_acceptance.py` 是规格第 10 节的验收用例（黑盒调用 CLI）；`tests/test_p0_regressions.py` 和 `tests/test_restore.py` 是单元级回归测试。
+测试分三类：`tests/test_*_acceptance.py` 是规格第 10 节的验收用例（黑盒调用 CLI）；`tests/test_p0_regressions.py`、`tests/test_restore.py` 是单元级回归；`tests/test_contracts.py` 冻结 v0.2 契约（五类对象、错误码、24h 时效、摘要算法）。Web 测试统一走 `tests/web_fixtures.py` 的 `make_web_client`，它固定 `base_url` 与 `X-Dupfind-Client`，否则会被门禁挡掉。
+
+CI 见 `.github/workflows/ci.yml`：Windows + 3.11/3.12/3.13 矩阵。
+
+## 程序数据
+
+安装包运行时，报告、缓存、日志与隔离区回退目录都在 `%LOCALAPPDATA%\dupfind`：
+
+| 路径 | 内容 |
+|---|---|
+| `reports\` | 扫描报告 |
+| `cache.json` | 哈希缓存 |
+| `logs\` | 日志 |
+| `trash\<盘符>\` | 盘符根不可写时的隔离区回退位置 |
+
+隔离区默认仍是 `<盘符>:\_dupfind_trash`；盘符根不可写（标准用户扫 C 盘）时改用 `<扫描根>\_dupfind_trash`，两者都不行才落到 `%LOCALAPPDATA%\dupfind\trash\<盘符>`。跨卷隔离区一律拒绝。
 
 ## 已知限制
 
@@ -286,7 +322,8 @@ python -m pytest
 - 不支持云盘/网络驱动器
 - 大报告（数万组）在 Web 界面加载较慢，尚未分页
 - Web 还原一次只处理一个隔离区；同一组的文件分散在多个隔离区时需用 CLI 分别还原
-- Web 界面没有鉴权，只监听 `127.0.0.1`；不要用 `--host 0.0.0.0` 暴露到局域网
+- Web 界面没有账号鉴权，靠 Host/Origin/自定义头门禁 + 只监听 `127.0.0.1` 保护；不要用 `--host 0.0.0.0` 暴露到局域网
+- 安装包（PyInstaller + Inno Setup）尚未构建，当前需自行 `pip install -e ".[web,blake3]"`
 
 ## 许可
 
