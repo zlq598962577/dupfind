@@ -197,7 +197,7 @@ dupfind restore E:\_dupfind_trash --report E:\reports\scan.json --on-conflict re
 
 还原是幂等的，重复执行不会出错。apply 期间每个动作先写 journal 再移动，所以即使进程被强杀，也能从 journal 完整还原——包括「移动已完成、状态还停在 pending」这种最窄的时间窗口。传目录时也会一并发现只有 journal、快照尚未落盘的 manifest。
 
-还原前会校验 manifest 里的 `dst` 必须与 `src` 构成隔离区的镜像路径（`<trash>\<盘符>\<相对路径>`，允许 `.dupfind-N` 冲突后缀），伪造 manifest 不能借还原搬走其他批次的文件。
+还原前会校验 manifest 里的 `dst` 必须与 `src` 构成隔离区的镜像路径（`<trash>\<盘符>\<相对路径>`，允许 `.dupfind-N` 冲突后缀），因此一份随手伪造的 manifest 不能把隔离区里**路径形状不符**的文件搬到任意位置。
 
 `--report` 只匹配绝对路径；更早版本写入的相对 `report` 无法可靠归属，这类旧批次仍可用整区还原。Web 端按组还原时还会核对 manifest 动作的 `src` 是否属于当前报告的该组，防止报告重扫后组号错位。
 
@@ -556,6 +556,8 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1 `
 .venv\Scripts\python.exe packaging\smoke_packaged.py dist\installer\dupfind-0.2.0-setup.exe --previous dist\installer\dupfind-0.1.1-setup.exe
 ```
 
+> 上面两条命令里的安装包**要先用 `build.ps1` 构建出来**。仓库里 `dist\` 已被 `.gitignore` 忽略，当前主工作区 `dist\installer\` 只有 `dupfind-0.1.0-setup.exe`；升级冒烟还需要一份上一版安装包（`--previous`）。
+
 `--keep` 保留临时安装目录便于排查。`build.ps1` 的 `-SkipTests` 跳过测试，`-SkipSmoke` 跳过安装冒烟。
 
 几个打包决定：
@@ -579,7 +581,7 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1 `
 
 `--basetemp` 必须指到仓库所在盘（例如 `F:\dupfind-pytest-tmp`），不要用 `%LOCALAPPDATA%\Temp`：测试临时目录位于软保护路径下时会被 M6 程序数据规则误判。跑完可以删除这个临时目录。
 
-当前收集到 **912 条用例**（2026-11-30 拉取 `1c8b912` 后 `pytest --collect-only` 实测；数量会随用例增加变化，以命令输出为准）。测试构成：
+当前收集到 **926 条用例**（2026-11-30 `ad7be0c` 上 `pytest --collect-only` 实测；数量会随用例增加变化，以命令输出为准）。测试构成：
 
 - `tests/test_*_acceptance.py` — 黑盒调用 CLI 的验收用例；
 - `tests/test_p0_regressions.py`、`tests/test_restore.py` 等 — 单元级回归；
@@ -592,9 +594,10 @@ CI 见 `.github/workflows/ci.yml`：Windows + 3.11/3.12/3.13 矩阵，先跑 ruf
 配套文档：
 
 - [docs/contracts-v0.2.md](docs/contracts-v0.2.md) — 第 0 批冻结的共享契约（错误码、指纹、令牌、路径规则）
-- [docs/test-migration.md](docs/test-migration.md) — 测试基座迁移与用例分类（本批产出）
-- [docs/manual-matrix.md](docs/manual-matrix.md) — Windows 手工验证矩阵：标准用户、硬链接、junction、长路径、只读、被占用、可移动盘、无权限目录（本批产出）
+- [docs/manual-matrix.md](docs/manual-matrix.md) — Windows 手工验证矩阵：标准用户、硬链接、junction、长路径、只读、被占用、可移动盘、无权限目录
 - [docs/release-gate.md](docs/release-gate.md) — 安装包发布门禁记录与人工检查清单
+- [docs/test-migration.md](docs/test-migration.md) — 测试基座迁移审计与测试卫生待办（§6.2 的 P1–P3）
+- [docs/perf-report-loading.md](docs/perf-report-loading.md) — 大报告加载性能：方案 A（目录级判定缓存）已实施，B/C 待定
 
 ## 程序数据
 
@@ -624,9 +627,10 @@ CI 见 `.github/workflows/ci.yml`：Windows + 3.11/3.12/3.13 矩阵，先跑 ruf
 - **无 CSV 导出、无复制清单** — 清理清单只能逐项勾选/移出；CSV 与复制文本放到 v0.2.1。
 - **保护只读不放行** — 硬保护永远不放行；软保护只能在 `dupfind.toml` 的 `[protect]` 里追加/豁免，Web 没有开关。结果页会标出受保护组并禁用勾选，但不会提供「强制移动」入口。
 - **隔离区中心同时显示两个口径** — 「隔离区全量」按文件系统枚举（清空删除的就是这些文件）与「本结果可还原」按记录核对（跨隔离区合计），两个数字不能互相替代。清空会连同未登记文件与其他结果批次一起删除，弹窗会明确提示。跨多个隔离区的同一组需用 CLI 分别还原。
-- **大报告加载较慢** — 报告整体加载到浏览器，只有组卡分页（每页 20 组 + 加载更多），尚无服务端分页。
+- **大报告加载较慢** — 报告整体加载到浏览器，只有组卡分页（每页 20 组 + 加载更多），尚无服务端分页。视图构建已按目录缓存保护/隔离区判定（见 `docs/perf-report-loading.md` 方案 A），但首屏 payload 仍是大头。
 - **Web 没有账号鉴权** — 靠 Host/Origin/自定义头门禁 + 只监听 `127.0.0.1` 保护；不要用 `--host 0.0.0.0` 暴露到局域网。
 - **未做代码签名** — 安装包与 exe 均未签名，首次运行会被 SmartScreen 拦截，需要手动「仍要运行」。
+- **冲突后缀可被认领** — 还原只校验 `dst` 是 `<trash>\<盘符>\<相对路径>` 的镜像形状，`.dupfind-N` 后缀允许任意数字。若隔离区里真实存在 `a.dupfind-1.txt`，一份伪造的 manifest 可以把「还原 `a.txt`」指向它。manifest 默认只来自本机自己的处置过程，属「本地可信输入」下的中等风险；根治需要在 manifest 里记录 `dstBase` 与冲突序号（涉及格式升级）。
 
 ## 许可
 

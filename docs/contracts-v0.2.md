@@ -247,7 +247,7 @@ journal-only 时用去掉 `.journal` 的快照名）、`size`（快照 + journal
 | `kind` | string | 是 | 固定 `"plan_token"` |
 | `report` | ReportFingerprint | 是 | 报告身份 |
 | `protection` | ProtectionVersion | 是 | 保护策略版本 |
-| `policy` | string | 是 | 保留策略标识；小写标识符，当前为 `shortest` / `newest` / `user`。影响计划的其它选项（trash、minSavings、verifyContent）由服务端 `PreparedPlan` 绑定；若需要让令牌也覆盖它们，应使用能唯一代表完整策略的标识 |
+| `policy` | string | 是 | 保留策略标识；小写标识符，令牌中只会出现 `shortest` / `newest`。CLI 的 `ask` 模式在构建计划时已折算为 `shortest`，不会进令牌。影响计划的其它选项（trash、minSavings、verifyContent）由服务端 `PreparedPlan` 绑定；若需要让令牌也覆盖它们，应使用能唯一代表完整策略的标识 |
 | `items` | array | 是 | 逐组用户选择，按 `groupId` 严格升序、唯一 |
 | `groups` | array | 是 | 解析后的完整计划；与 `items` 的 groupId 一一对应、同序 |
 | `previewedAt` | string | 是 | 预览时刻；`create` 与 `from_dict` 都折算为 UTC 秒级 ISO 8601 后计算 digest；客户端必须原样回传令牌 |
@@ -682,14 +682,14 @@ sum(七项) == scan.coverage.sameSizeFiles
 | 一次性 | `claim(planId)` 在锁内取出并删除，双击只有一个请求能执行；缺 `confirm`、隔离区忙（`is_busy` 同时探测本进程任务与跨进程锁文件）等校验失败**不**消耗计划。 |
 | 业务上限 | `MAX_BATCH_GROUPS = 100`：预览时 `groupIds` 超过即 `batch_limit_exceeded`（契约的 1000 只是防滥用硬上限）；路径总数超过 `MAX_TOKEN_PATHS` 同样在签发前返回 `batch_limit_exceeded`，不能留给 `PlanToken.create` 变成 `plan_changed` 死循环。 |
 
-M6 保护策略未落地前，`current_protection_version()` 用空 soft/scanSkip/exempt +
-`BUILTIN_PROTECTION_VERSION` 占位；M6 接入后旧令牌会因 `policySha256` 变化而
-`plan_changed`，这是期望行为。
+`current_protection_version()` 已接入 M6：输入是「内置软保护（`%LOCALAPPDATA%`、
+`%APPDATA%`）+ 内置扫描跳过（`Temp`）+ 用户 `[protect]` 配置」的有效策略
+（`ProtectionPolicy.version()`）。同一份配置摘要稳定（不含时间戳）；用户改配置或
+切换 `enabled` 都会让未执行的预览 `plan_changed`。
 
-> **M6 已接入（2026-11-29）**：`current_protection_version()` 改为
-> `ProtectionPolicy.version()`，输入是「内置软保护（`%LOCALAPPDATA%`、`%APPDATA%`）
-> + 内置扫描跳过（`Temp`）+ 用户 `[protect]` 配置」的有效策略。同一份配置摘要
-> 稳定（不含时间戳）；用户改配置或切换 `enabled` 都会让未执行的预览 409。
+> **历史**：M6 接入前这里用空 soft/scanSkip/exempt + `BUILTIN_PROTECTION_VERSION`
+> 占位，当时签发的旧令牌在升级后因 `policySha256` 变化而 409，属期望行为。
+>
 > `Temp` 同时是「软保护排除子树」：默认不扫描，强制扫描时可清理，不会被标成
 > 「程序数据 · 不会移动」。
 
@@ -706,7 +706,7 @@ M6 保护策略未落地前，`current_protection_version()` 用空 soft/scanSki
 | `GET /api/meta`、`GET /api/config` | 新增 `protection` 摘要（`enabled/soft/scanSkip/exempt/builtinVersion/allowOverride:false`），只读、无放行入口。 |
 | `GET /api/browse?path=` | 文件夹选择器：只列子目录、不跟随重解析点、标注 `skipped/skipReason`（与扫描的目录黑名单同源）；省略 `path` 时返回 `volumes`/`places`。拒绝 UNC/相对路径/`..`/扩展前缀 → `config_invalid`。 |
 
-`GET /api/apply/preview` 的响应新增 `groups[]` 逐组明细：
+`POST /api/apply/preview` 的响应新增 `groups[]` 逐组明细：
 `{groupId, keepPath, keepPaths, removals[{path,size}], filesToMove, freedBytes, freedText, skipped, skippedReason}`；
 `skipped` 是稳定码（`already_handled`/`not_confirmed`/`ignored`/`below_min_savings`/
 `protected`/`in_trash`/`single_cluster`/`invalid_keeper`/`not_actionable`）。
@@ -771,9 +771,10 @@ keeper（resolver 会整组拒绝）。`freedByKeeper` 只对 `canKeep` 的簇�
 > **计划回存不续期**：`claim` 之后起线程失败（并发抢锁、线程创建失败）会把计划
 > 放回存储，但保留原 `expires_at` —— 回存不能把快过期的计划续成「再 30 分钟」。
 
-> 第 1 批只交付端点；前端在**第 2 批（信任 UI）**消费它们：`/api/tasks` 用于刷新后
-> 接管运行中的扫描/处置，`/api/reports` 用于「最近结果」列表。前端当前仍走
-> `/api/meta.lastReport`，两条路径并存不冲突。
+> 第 1 批只交付端点，第 2 批（信任 UI）接前端消费；**两批均已完成**：`main.js`
+> 调用 `initTasks`/`initReports` 与 `refreshTasks`/`refreshReports`，`tasks.js` 请求
+> `/api/tasks`、`reports.js` 请求 `/api/reports`。`/api/meta.lastReport` 现在只用于
+> 刷新页面后恢复「当前结果」身份条。
 
 ### 所有线共同
 
@@ -823,7 +824,9 @@ keeper（resolver 会整组拒绝）。`freedByKeeper` 只对 `canKeep` 的簇�
 7. 恰好 86400 秒 → `expired`；未来/缺失/非法 `startedAt` → `age_unknown`。
 8. 错误码字符串、HTTP 映射、摘要算法在 v1 内不再变化。
 9. 报告 v1 只加可选字段（`load_report` 容忍未知字段）；五类契约对象一律拒绝未知字段。
-10. `config.py` 未修改；`REPORT_MAX_AGE_SECONDS` 的唯一来源是 `dupfind/contracts.py`。
+10. `REPORT_MAX_AGE_SECONDS` 的唯一来源是 `dupfind/contracts.py`。`config.py` 后来
+    增加了 M6 保护配置字段（`protect_soft`/`protect_scan_skip`/`protect_exempt`/
+    `protect_enabled`/`protect_builtin_version`），但未复制这个常量。
 11. `previewedAt` / `issuedAt` 由 `create` 折算 UTC 秒级；同一时刻的
     `datetime`、`isoformat()`、`+08:00`、`Z` 摘要一致。
 12. `payload` 的 `relpath` 精确去重，不做 Unicode casefold；令牌/策略路径键

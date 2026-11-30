@@ -55,12 +55,12 @@ build_view                       133.4s
   - 不改前端契约（`/api/report` 响应形状保持不变）。
   - 执行端 `apply/restore` 的行为与性能不受影响（可选参数默认 `None`）。
 
-### 3.2 设计：`ViewJudgement`（一次视图一个实例）
+### 3.2 设计：`PathJudgement`（一次视图一个实例）
 
-新增 `dupfind/web/judgement.py`（或放在 `report_view.py` 内部，视评审意见）：
+新增 `dupfind/judgement.py`（设计时曾考虑放在 `report_view.py` 内部或 `web/` 下，最终落在核心层，见 §3.4 差异说明）：
 
 ```python
-class ViewJudgement:
+class PathJudgement:
     """一次视图构建内的保护/隔离区判定缓存。
 
     对普通文件，判定结果只取决于所在目录：
@@ -111,10 +111,10 @@ class ViewJudgement:
 
 | 文件 | 改动 |
 |---|---|
-| `dupfind/web/judgement.py`（新增） | `ViewJudgement` 缓存层，目录键 = `normcase(normpath(dirname))`；文件级 memo 可选 |
+| `dupfind/judgement.py`（新增） | `PathJudgement` 缓存层（设计稿原写作 `ViewJudgement`），目录键 = `normcase(dirname)`；另有文件级 memo，上限 20 万条 |
 | `dupfind/report_filter.py` | `clusters_with_meta(..., judgement=None)`：`reasons` 与 `_cluster_in_trash` 改走 judgement；不传时行为不变 |
 | `dupfind/apply.py` | `plan_group(..., judgement=None)`：`_is_protected_cluster` / `_trash_cluster` / `_resolve_explicit_keeper` 支持 judgement；执行端不传，行为不变 |
-| `dupfind/web/report_view.py` | `build_view` 创建 `ViewJudgement`；`_group_payload` 的 `protection_by_path` 与 `clusters_with_meta` 共用；删除重复判定 |
+| `dupfind/web/report_view.py` | `build_view` 创建 `PathJudgement`；`_group_payload` 的 `protection_by_path` 与 `clusters_with_meta` 共用；删除重复判定 |
 | `dupfind/web/server.py` | 预览路径（`/api/apply/preview`）同样传入 judgement，保证视图与预览一致 |
 
 **去重要点**：`_group_payload` 里现在先算 `protection_by_path`（逐文件），
@@ -167,9 +167,9 @@ class ViewJudgement:
 
 ### 3.5 测试
 
-- **等价性测试**（新增 `tests/test_view_judgement.py`）：
+- **等价性测试**（新增 `tests/test_view_judgement.py`，7 条）：
   - 随机/参数化目录与文件名（普通、`~`、尾随空格、盘符根、junction），
-    逐条对比 `ViewJudgement` 与逐文件原函数结果；
+    逐条对比 `PathJudgement` 与逐文件原函数结果；
   - 用 `monkeypatch` 包住 `safety._canonical_full` 计数：合成分页报告
     （2000 组/4000 文件/200 目录）断言调用次数 ≤ 目录数 × 4 + 特殊文件数。
 - **回归**：`test_web_plan.py`、`test_m6_protection.py`、`test_web_state.py`、
@@ -231,8 +231,8 @@ GET /api/report/groups/ids?path=...&status=...&category=...&disposal=...
 
 ## 6. 实施顺序与验收标准
 
-1. **A（1–2 天）**：实现 `ViewJudgement` + 三处调用点 + 等价性/计数测试；
-   验收：E 盘 38MB 报告 `build_view` < 10s，全部现有测试通过，浏览器功能回归通过。
+1. **A（1–2 天，已完成）**：实现 `PathJudgement` + 三处调用点 + 等价性/计数测试；
+   验收：E 盘 38MB 报告 `build_view` < 10s（实测 19.6s，见 §3.4），全部现有测试通过，浏览器功能回归通过。
 2. **B（2–4 天）**：API 分页/筛选 + 前端分页与选择状态重构；
    验收：首屏 payload < 2MB、打开到可交互 < 5s；筛选、全选、预览、处置、
    刷新状态、目录面板数字全部正确；旧报告（无 coverage 等字段）不受影响。
@@ -243,19 +243,20 @@ GET /api/report/groups/ids?path=...&status=...&category=...&disposal=...
 | 风险 | 缓解 |
 |---|---|
 | 目录级判定与逐文件判定不一致（安全语义） | 等价性测试 + 探针法只在"普通路径"启用，特殊路径回退原函数 |
-| 视图与预览/执行口径漂移 | 视图与预览共用同一 `ViewJudgement`；现有 `test_m4_consistency.py` 扩展覆盖 |
+| 视图与预览/执行口径漂移 | 视图与预览共用同一 `PathJudgement`；现有 `test_m4_consistency.py` 扩展覆盖 |
 | 分页后筛选/选择状态错乱 | 选择集按 id 保留 + `selectedMeta`；前端状态机测试与浏览器验收 |
 | 契约变化影响现有调用方 | 新参数默认关闭（`groupsLimit=0` 全量），旧行为不变 |
 | 性能回归 | 计数断言（不依赖机器速度），CI 可跑 |
 
 ---
 
-## 附：关键代码位置（设计时参考）
+## 附：关键代码位置（2026-11-30 按 `ad7be0c` 校正）
 
-- `dupfind/web/report_view.py:82 _group_payload`、`:206 build_view`
-- `dupfind/report_filter.py:150 clusters_with_meta`、`:247 _cluster_in_trash`
-- `dupfind/apply.py:196 _is_in_trash`、`:215 plan_group`
-- `dupfind/protection.py:234 _subtree_reason`、`:286 protected_reason`、`:311 protection_category`
+- `dupfind/judgement.py:62 class PathJudgement`（`:90 protection_category`、`:94 protected_reason`、`:98 in_trash`）
+- `dupfind/web/report_view.py:83 _group_payload`、`:215 build_view`
+- `dupfind/report_filter.py:150 clusters_with_meta`、`:271 _cluster_in_trash`
+- `dupfind/apply.py:200 _is_in_trash`、`:226 plan_group`
+- `dupfind/protection.py:235 _subtree_reason`、`:290 protected_reason`、`:315 protection_category`
 - `dupfind/safety.py:45 canonical`、`:60 CanonicalCache`
-- `dupfind/web/server.py:611 read_report`
-- `dupfind/web/static/js/results.js:164 filteredGroups`、`:580 renderResults`
+- `dupfind/web/server.py:679 read_report`
+- `dupfind/web/static/js/results.js:168 filteredGroups`、`:959 renderResults`

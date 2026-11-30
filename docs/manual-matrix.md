@@ -38,7 +38,7 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m dupfind.web --port 8123 
 **安装包方式启动**
 
 - 安装后双击 `%LOCALAPPDATA%\Programs\dupfind\dupfind.exe`；命令行使用 `%LOCALAPPDATA%\Programs\dupfind\dupfind-cli.exe`。
-- 安装包版本以 `pyproject.toml` 的 `0.2.0` 为准；最终发布产物是 `dist\installer\dupfind-0.2.0-setup.exe`，`dist\installer` 中的 0.1.x 仅用于升级冒烟对照。
+- 安装包版本以 `pyproject.toml` 的 `0.2.0` 为准；最终发布产物是 `dist\installer\dupfind-0.2.0-setup.exe`。仓库里 `dist\` 被 `.gitignore` 忽略，当前主工作区只有一份 `dupfind-0.1.0-setup.exe`（`0.1.1` 已不在），**0.2.0 安装包需要先用 `packaging\build.ps1` 重建**；升级冒烟还需要上一版安装包（`--previous`），当前只能拿 0.1.0 充当。
 
 **常用 CLI（用于制造测试数据或对照）**
 
@@ -62,17 +62,16 @@ cd F:\AIWORKSPACE\work\dupfind
 F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m pytest -q --basetemp=F:\AIWORKSPACE\work\dupfind\.pytest-tmp-manual
 ```
 
-2026-11-30 在主仓库（`1c8b912`）的实际结果（默认 basetemp）：
+2026-11-30 在 `master`（`ad7be0c`）上 `pytest --collect-only -q` 实测收集 **926** 条（34 个 `test_*.py`）。用例数会随开发变化，以命令输出为准。
 
 ```text
-912 passed in 34.08s
-EXIT:0
+926 tests collected in 1.14s
 ```
 
-- 收集总数：**912**（`pytest --collect-only -q`；33 个 `test_*.py`）。
-- 若把 basetemp 指到未启用 8.3 短名的卷（例如 `build.ps1` 的 `.pytest-tmp-build`），`tests/test_web_disposal.py::test_trash_lock_canonicalizes_short_names` 会 skip，结果变为 911 passed + 1 skipped；两者都是全绿。
+- 收集总数：**926**（`pytest --collect-only -q`；34 个 `test_*.py`）。
+- 若把 basetemp 指到未启用 8.3 短名的卷（例如 `build.ps1` 的 `.pytest-tmp-build`），`tests/test_web_disposal.py::test_trash_lock_canonicalizes_short_names` 会 skip，结果变为 925 passed + 1 skipped；两者都是全绿。
 - 曾经的 3 条 strict xfail（D9：无效盘符隔离区 500、restore 跨盘、restore 忽略请求 groupIds）已在本批修复并转成正常回归用例，全量结果里不再有 xfailed。
-- 因此本次基线记录为“**912 passed / 0 skipped**（默认 basetemp，`1c8b912`）”。修复记录与三条回归用例见 D9。
+- 因此本次基线记录为“**925 passed + 1 skipped**（默认 basetemp，`ad7be0c`）”；在未启用短名的卷上 925 passed + 1 skipped 即全绿。修复记录与三条回归用例见 D9。
 
 **负向用例**
 
@@ -98,7 +97,7 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 
 **PLAN §6 自动化条目的边界**
 
-- PLAN 提到的“原 273 个测试全绿”是历史基线；当前仓库测试已扩充到 912 条。本轮按当前 912 条全量运行，没有单独筛出历史 273 条子集；如果发布门禁要求逐条证明那 273 条，需要在对应的基线提交上另跑一次并单独归档。
+- PLAN 提到的“原 273 个测试全绿”是历史基线；当前仓库测试已扩充到 926 条。本轮按当前 926 条全量运行，没有单独筛出历史 273 条子集；如果发布门禁要求逐条证明那 273 条，需要在对应的基线提交上另跑一次并单独归档。
 - 本矩阵按当前收集与运行结果记录，不把历史 273 条与新增用例混写成一个“全部通过”的数字。
 - PLAN 提到的 CSV 注入与缩略图 415/413 属 v0.2.1 范围；当前 v0.2 源码没有 CSV 导出，也没有缩略图端点，故不纳入本矩阵，也不伪造对应测试。
 - 真机上的硬链接、junction、可移动盘、无权限目录、断网与 SmartScreen 仍需人工；对应自动化只能作为辅助证据。
@@ -498,7 +497,7 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 **前置条件**
 
 - Windows 10/11 x64；一个不属于 Administrators 组的本地/域账户，或已启用 UAC 且未提升的标准用户。
-- 已构建安装包 `dist\installer\dupfind-0.2.0-setup.exe`（或当前版本）。
+- 已构建安装包 `dist\installer\dupfind-0.2.0-setup.exe`（需先用 `packaging\build.ps1` 重建；当前工作区只有 0.1.0）。
 
 **操作步骤**
 
@@ -1349,7 +1348,7 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 ### D13 release-gate 文档与版本号已对齐（本批已解决）
 
 - `docs/release-gate.md` 的 §2 命令、门禁结果与遗留已更新为 `0.2.0`；`pyproject.toml`、`dupfind/__init__.py`、`packaging/build.ps1`、`packaging/dupfind.iss` 与本文件一致。
-- 最终构建 `dupfind-0.2.0-setup.exe`（22.6 MB）及 `0.2.0 --previous 0.1.1` 升级冒烟均通过，详见 release-gate §3 与 §5。
+- 历史构建的 `dupfind-0.2.0-setup.exe`（22.6 MB）及 `0.2.0 --previous 0.1.1` 升级冒烟曾通过，详见 release-gate §3 与 §5；当前工作区 `dist\installer\` 只剩 `dupfind-0.1.0-setup.exe`，重跑 P 系列前需先重建 0.2.0 安装包。
 
 ---
 
@@ -1358,13 +1357,24 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 | 测试文件 | 主要覆盖的验收项 |
 |---|---|
 | `tests/test_scan_acceptance.py` | J1/J2/W5/W8；扫描确认、改名副本、只读、权限拒绝 |
+| `tests/test_apply_acceptance.py` | J3/U1/U2；规格第 10 节 apply 侧验收（9/10/11/12） |
+| `tests/test_apply_state.py` | J3；apply 与忽略清单、处置状态、中途停止的集成行为 |
 | `tests/test_coverage.py` | J2/J8；覆盖账分区、快速模式、取消/遍历不完整 |
 | `tests/test_m1_browse.py` | J1；`/api/browse` 后端与路径规约（前端已接，D1 已解决） |
+| `tests/test_m1_exclusions.py` | J1/J8；M1-1 排除分类码与进度聚合、M1-3 报告 `scan.options` 快照 |
+| `tests/test_ignore.py` | J1；目录忽略清单的子树匹配、校验与持久化 |
+| `tests/test_filetypes.py` | J1；文件类型分类（用户/程序/代码/配置），默认视图只展示用户文件 |
+| `tests/test_fixture_builder.py` | 测试骨架自检；不依赖 `dupfind` 实现 |
 | `tests/test_web_state.py` | J1/J3/J4；视图状态、扫描覆盖、执行后刷新保持 |
 | `tests/test_web_disposal.py` | J3/J4/J5/U1/U2/U3/U4；预览/执行/还原/清空/24h/阈值 |
 | `tests/test_web_plan.py` | J3/U1/U2/U4；100 组、计划令牌、partial、忽略/状态变化 |
+| `tests/test_web_gate.py` | J6/U2；Host/Origin/客户端头门禁、预置计划存储与 TTL |
+| `tests/test_view_judgement.py` | U5；目录级判定缓存（`PathJudgement`）与逐文件判定等价、按目录只算一次 |
+| `tests/test_report_filter.py` | J1/J3；视图与处置共用的聚簇、可节省空间、忽略目录过滤 |
+| `tests/test_report_state.py` | J3/J4；报告处置状态文件、身份校验、manifest 兜底与还原同步 |
 | `tests/test_m4_preview_reveal.py` | J3/U1/U2/U5/D10；逐组 keeper、显式 keeper、reveal |
 | `tests/test_m4_report_meta.py` | J3/J7/U5；视图 clusters/保护/汇总/fingerprint |
+| `tests/test_m4_consistency.py` | J3/U1/U2；预览→执行端到端一致性（批量上限、指纹漂移、混合批次） |
 | `tests/test_m6_protection.py` | J7/U5；软/硬保护、程序数据、无 override |
 | `tests/test_p0_regressions.py` | J7/W2/W4；保护绕过、硬链接、长路径冲突 |
 | `tests/test_negative_apply.py` | J3/J5/J6/U2/U3/U4；损坏报告、partial、过期、100 组、只读/占用、无效 trash（含 D9 回归） |

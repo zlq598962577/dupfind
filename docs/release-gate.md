@@ -2,7 +2,7 @@
 
 > 执行日期：2026-11-30 ｜ 机器：Windows 11 Pro 10.0.26300 ｜ 执行账户：**标准用户（非管理员）**
 > 结论：安装包可构建、可安装、可升级、可卸载；无 Python 环境可运行；单实例通过（本批修复了一处缺陷）。
-> 最终发布产物为 **`dist\installer\dupfind-0.2.0-setup.exe`**（22.6 MB），安装/卸载与 0.1.1 → 0.2.0 升级冒烟均通过。
+> 当批发布产物为 **`dist\installer\dupfind-0.2.0-setup.exe`**（22.6 MB），安装/卸载与 0.1.1 → 0.2.0 升级冒烟均通过。**该产物不在仓库里**（`dist\` 被 `.gitignore` 忽略），当前主工作区 `dist\installer\` 只剩 `dupfind-0.1.0-setup.exe`，重发前需按 §2 重建。
 > 断网与 SmartScreen 两项无法在本环境自动判定，已列为**需人工执行**。
 
 本文档记录「安装包发布门禁」的可复现命令、自动化结果与人工清单。任何一项状态变化都应更新本文件。
@@ -47,15 +47,17 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1 -Python F:\AIWORKSP
 升级冒烟（用上一版安装包作为 `--previous`）：
 
 ```powershell
-& $Python packaging\smoke_packaged.py dist\installer\dupfind-0.2.0-setup.exe --previous dist\installer\dupfind-0.1.1-setup.exe
+& $Python packaging\smoke_packaged.py dist\installer\dupfind-0.2.0-setup.exe --previous dist\installer\dupfind-0.1.0-setup.exe
 ```
+
+> 上一版安装包：当前工作区 `dist\installer\` 里只有 `dupfind-0.1.0-setup.exe`，0.1.1 已不在。升级冒烟因此只能用 0.1.0 作 `--previous`；如果要复现当批的 0.1.1 → 0.2.0 记录，需先把 0.1.1 安装包放回该目录。
 
 产物：
 
 | 产物 | 路径 |
 |---|---|
 | 免安装目录 | `dist\dupfind\`（`dupfind.exe`、`dupfind-cli.exe`、`_internal\`） |
-| 安装包 | `dist\installer\dupfind-0.2.0-setup.exe`（22.6 MB） |
+| 安装包 | `dist\installer\dupfind-0.2.0-setup.exe`（22.6 MB，需重建） |
 
 ## 3. 门禁结果
 
@@ -92,7 +94,7 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1 -Python F:\AIWORKSP
 1. **单实例在端口偏移时失效**（`dupfind/launcher.py`）
    - 旧行为：只探测 `DUPFIND_PORT`/8123。8123 被其他程序占用时第一个实例起在 8124，第二次双击探测 8123 失败，又启动一个服务（实测 8125 同时响应）。
    - 新行为：未显式设置 `DUPFIND_PORT` 时扫描 `8123–8142` 端口段，发现 dupfind 即打开浏览器并退出；冒烟/自动化仍可用 `DUPFIND_PORT` 固定探测目标。
-   - 回归：`tests/test_launcher.py`（6 条）。
+   - 回归：`tests/test_launcher.py`（7 条）。
 2. **`build.ps1` 支持外部解释器**：新增 `-Python` 参数；ruff 改为 `python -m ruff`；pytest 固定 `--basetemp` 到仓库盘，避免 `%TEMP%` 被软保护误判。
 3. **冒烟脚本增强**（`packaging/smoke_packaged.py`）：无 Python PATH 检查、单实例检查、`--previous` 升级检查、卸载后用户数据保留检查。
 4. **两处测试硬编码盘符**（`tests/test_m3_trash_center.py`）：`trash/"C"` 在 F: 盘运行时目录不存在，改为取 `tmp_path.drive`。
@@ -101,8 +103,8 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1 -Python F:\AIWORKSP
 ### 版本统一与最终构建
 
 - `dupfind/__init__.py`、`pyproject.toml`、`packaging/build.ps1`、`packaging/dupfind.iss` 已统一为 `0.2.0`。
-- 最终构建（2026-11-30）：全量 `881 passed`（0 skipped）、ruff 全绿后，PyInstaller + Inno Setup 产出 `dupfind-0.2.0-setup.exe`（22.6 MB）；`build.ps1` 内置冒烟四项（安装 / 无 Python 运行 / 单实例 / 卸载）通过；升级冒烟 `0.2.0 --previous 0.1.1` 通过。
-- `dist\installer` 下仍保留历史 `0.1.0` / `0.1.1` 安装包，仅用于升级冒烟对照，不再作为发布产物。
+- 当批构建（2026-11-30）：全量 `881 passed`（0 skipped）、ruff 全绿后，PyInstaller + Inno Setup 产出 `dupfind-0.2.0-setup.exe`（22.6 MB）；`build.ps1` 内置冒烟四项（安装 / 无 Python 运行 / 单实例 / 卸载）通过；升级冒烟 `0.2.0 --previous 0.1.1` 通过。当前仓库测试已扩到 **926 条收集 / 925 passed + 1 skipped**（`ad7be0c`，见 README 测试基线），重建安装包时应以新数字为准。
+- 当批 `dist\installer` 下保留 `0.1.0` / `0.1.1` 两份旧包用于升级对照；**当前工作区只剩 `0.1.0`**，0.1.1 已丢失。
 
 ### 遗留（发布前需拍板）
 
