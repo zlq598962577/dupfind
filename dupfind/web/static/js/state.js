@@ -61,6 +61,10 @@ export const state = {
   visible: PAGE_SIZE,
   openGroups: new Set(),
   selected: new Set(),
+  /** 逐组改选的 keeper：groupId → 用户点选的簇内路径（M4 D2，不持久化）。 */
+  keeperChoices: new Map(),
+  /** 逐组改选所属的报告身份（reportPath|startedAt）；换了报告就清空。 */
+  keeperStamp: null,
   taskId: null,
   pollTimer: null,
   /** 扫描进度查询连续失败次数：瞬时失败不该让前端放弃轮询 */

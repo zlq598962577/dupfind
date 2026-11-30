@@ -844,6 +844,83 @@
   font-size: 10.5px;
 }
 
+/* ---------- 逐组保留：每个物理簇一个单选（M4 D2） ---------- */
+
+.cluster + .cluster {
+  border-top: 1px solid var(--border);
+}
+
+.cluster-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-soft);
+}
+
+.cluster-keep .cluster-head {
+  background: color-mix(in srgb, var(--confirmed-soft) 55%, var(--surface-soft));
+}
+
+.cluster-choice {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-soft);
+  cursor: pointer;
+}
+
+.cluster-choice.disabled {
+  color: var(--muted);
+  cursor: not-allowed;
+}
+
+.cluster-choice input {
+  width: 14px;
+  height: 14px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.cluster-choice input:disabled {
+  cursor: not-allowed;
+}
+
+.cluster-reason {
+  font-size: 10.5px;
+  color: var(--suspect);
+}
+
+.cluster-freed {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: var(--confirmed);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.tag-protected {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, var(--surface));
+}
+
+.tag-intrash {
+  color: var(--shared);
+  background: var(--shared-soft);
+}
+
+.evidence-choice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
 .group-footer {
   margin-top: 12px;
   padding-top: 10px;
@@ -972,6 +1049,131 @@
 
 .preview-summary.danger .preview-big {
   color: var(--danger);
+}
+
+/* ---------- 预览逐组明细（M4 D5） ---------- */
+
+.preview-groups-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.preview-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 320px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.preview-group {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+
+.preview-group[open] {
+  background: var(--surface-soft);
+}
+
+.preview-group-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  font-size: 12px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.preview-group-head::-webkit-details-marker {
+  display: none;
+}
+
+.preview-group-head::before {
+  content: "▸";
+  flex: none;
+  color: var(--muted);
+  transition: transform 0.15s ease;
+}
+
+.preview-group[open] > .preview-group-head::before {
+  transform: rotate(90deg);
+}
+
+.preview-group-id {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.preview-group-keep {
+  min-width: 0;
+  color: var(--text-soft);
+  overflow-wrap: anywhere;
+}
+
+.preview-group-skip {
+  min-width: 0;
+  color: var(--suspect);
+  overflow-wrap: anywhere;
+}
+
+.preview-group-num {
+  margin-left: auto;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.preview-group-body {
+  padding: 8px 12px 10px;
+  border-top: 1px dashed var(--border);
+}
+
+.preview-group-sub {
+  margin: 8px 0 4px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.preview-group-sub:first-child {
+  margin-top: 0;
+}
+
+.preview-file-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.preview-file {
+  display: flex;
+  gap: 10px;
+  justify-content: space-between;
+  font-size: 11.5px;
+}
+
+.preview-file-path {
+  min-width: 0;
+  font-family: var(--mono);
+  color: var(--text-soft);
+  overflow-wrap: anywhere;
+}
+
+.preview-file-size {
+  flex: none;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.preview-file-keep .preview-file-path {
+  color: var(--confirmed);
 }
 
 .ack-row {

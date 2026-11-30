@@ -32,6 +32,7 @@ export function resetFilters() {
   state.visible = PAGE_SIZE;
   state.openGroups.clear();
   state.selected.clear();
+  state.keeperChoices.clear();
   $("searchInput").value = "";
   $("minSavingsInput").value = "";
   $("sortSelect").value = "savings";
@@ -172,16 +173,13 @@ export function filteredGroups() {
 }
 
 /** 可勾选处置：确认组、至少两个物理簇、未处置/未忽略，且门禁允许清理。 */
-/** 按当前保留策略要移走的文件数；removalCounts 缺失时退回「总数 - 1 个物理簇」。 */
-function removalCountFor(group) {
-  const counts = group.removalCounts || {};
-  return counts[state.keep] != null ? counts[state.keep] : Math.max(0, group.files.length - 1);
-}
-
 export function isDisposable(group) {
   if (!state.capabilities || !state.capabilities.canApply) return false;
   const disposalState = group.disposalState || "pending";
   if (disposalState === "handled" || disposalState === "ignored") return false;
+  // 服务端判定整组不可处置（多份受保护数据、副本全在隔离区等）时绝不提供
+  // 勾选：预览只会把它跳过，勾了也只会得到一份空清单。
+  if (group.actionable === false) return false;
   return group.status === "confirmed" && group.physicalCount >= 2;
 }
 
@@ -194,7 +192,7 @@ export function selectedGroups() {
 
 /** 过滤条件变化后把看不见的组从选择里摘掉，绝不处置屏幕外的组。 */
 export function pruneSelection() {
-  if (state.selected.size === 0) return;
+  if (state.selected.size === 0 && state.keeperChoices.size === 0) return;
   const visible = new Set(filteredGroups().map((group) => group.id));
   let dropped = 0;
   state.selected.forEach((id) => {
@@ -203,7 +201,21 @@ export function pruneSelection() {
       dropped += 1;
     }
   });
-  if (dropped > 0) toast(`已取消 ${dropped} 个不在当前筛选内的勾选`);
+  // 逐组改选同样随筛选剪枝：屏幕外的组保留着改选，用户切回来时会发现
+  // 「自己没改过却选了别的副本」，与勾选残留一样危险。
+  let keeperDropped = 0;
+  state.keeperChoices.forEach((_, id) => {
+    if (!visible.has(id)) {
+      state.keeperChoices.delete(id);
+      keeperDropped += 1;
+    }
+  });
+  if (dropped > 0 || keeperDropped > 0) {
+    const parts = [];
+    if (dropped > 0) parts.push(`已取消 ${dropped} 个不在当前筛选内的勾选`);
+    if (keeperDropped > 0) parts.push(`已清除 ${keeperDropped} 个逐组保留选择`);
+    toast(parts.join("；"));
+  }
 }
 
 export function selectionStats() {
@@ -211,8 +223,9 @@ export function selectionStats() {
   let files = 0;
   let bytes = 0;
   groups.forEach((group) => {
+    // 与卡片、预览、执行同一口径：按「当前这把 keeper」算移走数与可释放量。
     files += removalCountFor(group);
-    bytes += group.savingsBytes;
+    bytes += freedForGroup(group);
   });
   return { groups: groups.length, files, bytes };
 }
@@ -268,20 +281,28 @@ export function selectFiltered(limit) {
 
 // ---------- 组卡 ----------
 
+/** 保护类别文案；判定本身完全来自服务端 protection 字段，前端只翻译。 */
+const PROTECTION_TEXT = { hard: "系统目录", soft: "程序数据目录", program_data: "程序数据" };
+
 /**
- * 把组内文件按物理簇分组。
+ * 组内物理簇：优先用后端 clusters / clusterMeta（M4 已交付）。
  *
- * 后端视图目前不返回 fileId / clusters（M4-B2 未交付），所以这里只能按
- * 路径分组 —— 也就是「一个路径一个簇」。同一物理文件的多个硬链接因此会
- * 显示成多行，而不是合并成「1 个物理簇」；但保留/移走的判定来自后端的
- * keepers / removalCounts（后端按 fileId 算），所以数字仍然正确。
- * 等后端补上 clusters 后，这里直接用它即可。
+ * 返回 [{ files, meta, index }]，只保留有可见文件的簇。旧报告没有 clusters
+ * 时退回「一文件一簇」，meta 为 null，前端不提供逐组改选（不猜保护规则）。
  */
-function fileClusters(group) {
-  if (Array.isArray(group.clusters) && group.clusters.length > 0) {
-    return group.clusters;
+function groupClusters(group) {
+  const payload = Array.isArray(group.clusters) ? group.clusters : null;
+  const meta = Array.isArray(group.clusterMeta) ? group.clusterMeta : null;
+  if (payload) {
+    return payload
+      .map((files, index) => ({
+        files: Array.isArray(files) ? files : [],
+        meta: meta && meta[index] ? meta[index] : null,
+        index,
+      }))
+      .filter((cluster) => cluster.files.length > 0);
   }
-  return group.files.map((file) => [file]);
+  return group.files.map((file, index) => ({ files: [file], meta: null, index }));
 }
 
 function keepPathFor(group) {
@@ -289,10 +310,128 @@ function keepPathFor(group) {
   return Object.prototype.hasOwnProperty.call(keepers, state.keep) ? keepers[state.keep] : null;
 }
 
-function clusterContains(cluster, path) {
-  if (!path) return false;
+function clusterIndexFor(clusters, path) {
+  if (!path) return -1;
   const key = path.toLowerCase();
-  return cluster.some((file) => file.path.toLowerCase() === key);
+  return clusters.findIndex((cluster) => cluster.files.some((file) => file.path.toLowerCase() === key));
+}
+
+/**
+ * freedByKeeper 的 key 固定是「按最短名称策略在该簇内选出的代表路径」
+ * （后端 report_view 的写法），与当前全局策略无关。这里把 key 映射回簇
+ * 下标，卡片、抽屉与预览才能共用同一份数字。
+ */
+function freedByCluster(group, clusters) {
+  const map = new Map();
+  const freed = group.freedByKeeper || {};
+  Object.keys(freed).forEach((path) => {
+    const index = clusterIndexFor(clusters, path);
+    if (index >= 0) map.set(index, freed[path]);
+  });
+  return map;
+}
+
+/** 与后端 apply.choose_keep 同一套比较键；仅用于显示「这一簇保留哪条路径」。 */
+function keeperSortKey(file, mode) {
+  const name = file.name || basename(file.path);
+  if (mode === "newest") return [file.mtime ? Date.parse(file.mtime) : 0, file.path];
+  return [String(file.normalizedName || name).length, name.length, name.toLowerCase(), file.path.toLowerCase()];
+}
+
+function compareKeys(a, b) {
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] < b[i]) return -1;
+    if (a[i] > b[i]) return 1;
+  }
+  return 0;
+}
+
+/**
+ * 簇内代表路径：与预览返回的 keepPath 用同一条规则（shortest 取最小、
+ * newest 取最大），避免「卡片说保留 A、预览说保留 B」这种同簇不同名的错觉。
+ */
+function representativePath(files, mode) {
+  if (!files || files.length === 0) return null;
+  const pickMax = mode === "newest";
+  let best = files[0];
+  let bestKey = keeperSortKey(best, mode);
+  files.slice(1).forEach((file) => {
+    const key = keeperSortKey(file, mode);
+    const cmp = compareKeys(key, bestKey);
+    if ((pickMax && cmp > 0) || (!pickMax && cmp < 0)) {
+      best = file;
+      bestKey = key;
+    }
+  });
+  return best.path;
+}
+
+/**
+ * 解析「当前这把 keeper」：逐组改选 → 全局策略 → 后端推荐。
+ *
+ * 全局策略选中的簇可能不可作 keeper（组内有受保护簇时普通簇必须保留，
+ * 策略也可能选中隔离区副本）。后端 freedByKeeper 只收录可作 keeper 的簇，
+ * 不在此列时回退 recommendedKeep —— 它来自与预览/执行同一个 resolver。
+ */
+function resolveKeeper(group, clusters) {
+  const explicit = state.keeperChoices.get(group.id);
+  let index = clusterIndexFor(clusters, explicit);
+  if (index >= 0) {
+    return { index, path: representativePath(clusters[index].files, state.keep), explicit: true };
+  }
+  const freed = freedByCluster(group, clusters);
+  const policyPath = keepPathFor(group);
+  index = clusterIndexFor(clusters, policyPath);
+  if (index >= 0 && (freed.size === 0 || freed.has(index))) {
+    return { index, path: representativePath(clusters[index].files, state.keep), explicit: false };
+  }
+  index = clusterIndexFor(clusters, group.recommendedKeep);
+  if (index >= 0) {
+    return { index, path: representativePath(clusters[index].files, state.keep), explicit: false };
+  }
+  index = clusters.findIndex((cluster) => !(cluster.meta && cluster.meta.unstable));
+  if (index < 0 && clusters.length > 0) index = 0;
+  return {
+    index,
+    path: index >= 0 ? representativePath(clusters[index].files, state.keep) : null,
+    explicit: false,
+  };
+}
+
+/** 卡片、抽屉与预览共用的逐组 keeper 信息。 */
+export function keeperInfoFor(group) {
+  const clusters = groupClusters(group);
+  const keeper = resolveKeeper(group, clusters);
+  const cluster = keeper.index >= 0 ? clusters[keeper.index] : null;
+  return {
+    ...keeper,
+    clusterPaths: cluster ? cluster.files.map((file) => file.path) : [],
+    clusterMeta: cluster ? cluster.meta : null,
+  };
+}
+
+/** 按当前 keeper 可释放的字节数（与预览 freed、执行结果同源）。 */
+export function freedForGroup(group) {
+  const clusters = groupClusters(group);
+  const keeper = resolveKeeper(group, clusters);
+  const freed = freedByCluster(group, clusters);
+  if (freed.has(keeper.index)) return freed.get(keeper.index);
+  return group.savingsBytes || 0;
+}
+
+/** 按当前 keeper 将移走的文件数；旧视图缺字段时退回后端的 removalCounts。 */
+function removalCountFor(group) {
+  const clusters = groupClusters(group);
+  const keeper = resolveKeeper(group, clusters);
+  if (keeper.index >= 0) {
+    return clusters.reduce(
+      (sum, cluster, index) =>
+        index === keeper.index || (cluster.meta && cluster.meta.unstable) ? sum : sum + cluster.files.length,
+      0
+    );
+  }
+  const counts = group.removalCounts || {};
+  return counts[state.keep] != null ? counts[state.keep] : Math.max(0, group.files.length - 1);
 }
 
 /** 一次只定位一个文件：请求期间禁用本次按钮，失败给出后端 message。 */
@@ -376,9 +515,11 @@ function buildGroupCard(group) {
     head.append(el("span", `badge badge-${disposalState}`, DISPOSAL_TEXT[disposalState] || disposalState));
   }
 
-  const keepPath = keepPathFor(group);
+  const keeper = keeperInfoFor(group);
+  const keepPath = keeper.path;
   const keepName = keepPath ? basename(keepPath) : "";
   const removals = removalCountFor(group);
+  const freed = freedForGroup(group);
   const main = el("span", "group-main");
   const title = keepName
     ? `「${keepName}」等 ${group.files.length} 个内容相同的文件`
@@ -388,14 +529,14 @@ function buildGroupCard(group) {
   if (keepPath) {
     sub.append(document.createTextNode(`保留 ${keepName} · 移走 ${removals} 份 · `));
   }
-  sub.append(el("span", "save" + (group.savingsBytes > 0 ? "" : " zero"), `可释放 ${formatBytes(group.savingsBytes)}`));
+  sub.append(el("span", "save" + (freed > 0 ? "" : " zero"), `可释放 ${formatBytes(freed)}`));
   main.append(sub);
   head.append(main);
 
   const metrics = el("span", "group-metrics");
   [
     ["大小", formatBytes(group.size)],
-    ["可节省", formatBytes(group.savingsBytes)],
+    ["可节省", formatBytes(freed)],
   ].forEach(([label, value]) => {
     const metric = el("span", "metric");
     metric.append(el("span", "metric-label", label));
@@ -407,10 +548,10 @@ function buildGroupCard(group) {
 
   const body = el("div", "group-body");
   body.hidden = !state.openGroups.has(group.id);
-  body.append(buildEvidence(group, keepPath));
+  body.append(buildEvidence(group, keeper));
 
   if (state.openGroups.has(group.id)) {
-    body.append(buildSideBySide(group, keepPath));
+    body.append(buildSideBySide(group, keeper));
     body.append(buildGroupFooter(group, disposalState));
   }
 
@@ -424,8 +565,8 @@ function buildGroupCard(group) {
     if (open) {
       // 展开时才渲染逐文件表格：几百组同时展开会明显卡顿
       body.replaceChildren();
-      body.append(buildEvidence(group, keepPath));
-      body.append(buildSideBySide(group, keepPath));
+      body.append(buildEvidence(group, keeper));
+      body.append(buildSideBySide(group, keeper));
       body.append(buildGroupFooter(group, disposalState));
     }
   });
@@ -435,33 +576,47 @@ function buildGroupCard(group) {
   return card;
 }
 
-function buildEvidence(group, keepPath) {
+function buildEvidence(group, keeper) {
   const wrap = el("div", "evidence");
   wrap.append(el("span", "evidence-text", evidenceText(group)));
-  if (keepPath) {
-    wrap.append(el("span", "evidence-keep", `按「${KEEP_TEXT[state.keep]}」保留：${keepPath}`));
+  if (!keeper.path) return wrap;
+  const policyPath = keepPathFor(group);
+  // 全局策略选中的簇不可作 keeper 时（组内有受保护副本），显示的是后端
+  // resolver 强制保留的那一份，文案不能再说成「按策略保留」。
+  const forced = !keeper.explicit && Boolean(policyPath) && policyPath.toLowerCase() !== keeper.path.toLowerCase();
+  if (keeper.explicit) {
+    const line = el("div", "evidence-choice");
+    line.append(el("span", "evidence-keep", `已改选保留：${keeper.path}`));
+    line.append(
+      button("恢复全局策略", "ghost-btn tiny", () => {
+        state.keeperChoices.delete(group.id);
+        renderResults();
+      })
+    );
+    wrap.append(line);
+  } else if (forced) {
+    wrap.append(el("span", "evidence-keep", `受保护副本必须保留：${keeper.path}`));
+  } else {
+    wrap.append(el("span", "evidence-keep", `按「${KEEP_TEXT[state.keep]}」保留：${keeper.path}`));
   }
   return wrap;
 }
 
-/** 并排「将保留 / 将移走」；硬链接整簇一起展示。 */
-function buildSideBySide(group, keepPath) {
-  const clusters = fileClusters(group);
-  const keep = clusters.find((cluster) => clusterContains(cluster, keepPath)) || clusters[0] || [];
-  const others = clusters.filter((cluster) => cluster !== keep);
+/** 并排「将保留 / 将移走」；每个物理簇一个「保留这份」单选（硬链接整簇一起保留）。 */
+function buildSideBySide(group, keeper) {
+  const clusters = groupClusters(group);
+  if (clusters.length === 0) return el("p", "hint", "没有可展示的文件。");
+  const keepIndex = keeper.index;
 
   const wrap = el("div", "compare");
   const left = el("div", "compare-col keep");
-  left.append(el("h4", null, `将保留（${keep.length} 个路径）`));
-  keep.forEach((file) => left.append(buildFileRow(file, "keep")));
-  if (keep.length === 0) left.append(el("p", "hint", "没有可保留的文件。"));
+  left.append(el("h4", null, `将保留（${clusters[keepIndex].files.length} 个路径）`));
+  left.append(buildClusterBlock(group, clusters[keepIndex], true));
 
   const right = el("div", "compare-col remove");
-  const removable = group.disposalState === "handled" ? [] : others;
-  // 后端视图没有 fileId，这里只能一文件一簇；数量以后端 removalCounts 为准，
-  // 否则「移走 1 份」的卡片展开后写「2 个物理簇」会自相矛盾。
+  const removable = group.disposalState === "handled" ? [] : clusters.filter((_, index) => index !== keepIndex);
   right.append(el("h4", null, `将移走（${removalCountFor(group)} 份）`));
-  removable.forEach((cluster) => cluster.forEach((file) => right.append(buildFileRow(file, "remove"))));
+  removable.forEach((cluster) => right.append(buildClusterBlock(group, cluster, false)));
   if (group.files.some((file) => file.shared)) {
     right.append(el("p", "hint", "标「硬链接」的路径与保留项是同一份数据，不会单独占用空间。"));
   }
@@ -470,6 +625,65 @@ function buildSideBySide(group, keepPath) {
   }
   wrap.append(left, right);
   return wrap;
+}
+
+/** 簇级「保留这份」单选 + 该簇全部路径。可选性只读服务端的 canKeep/actionable。 */
+function buildClusterBlock(group, cluster, isKeep) {
+  const meta = cluster.meta;
+  const block = el("div", "cluster" + (isKeep ? " cluster-keep" : ""));
+  const head = el("div", "cluster-head");
+
+  const choice = el("label", "cluster-choice");
+  const radio = document.createElement("input");
+  radio.type = "radio";
+  radio.name = `keeper-${group.id}`;
+  radio.checked = isKeep;
+  radio.disabled = !meta || !isDisposable(group) || meta.canKeep === false;
+  if (radio.disabled) choice.classList.add("disabled");
+  radio.addEventListener("change", () => {
+    if (!radio.checked) return;
+    // 发簇内任一成员路径即可：服务端按物理簇解析，保留的是整簇。
+    state.keeperChoices.set(group.id, cluster.files[0].path);
+    renderResults();
+  });
+  choice.append(radio, document.createTextNode("保留这份"));
+  head.append(choice);
+
+  if (cluster.files.length > 1) {
+    head.append(el("span", "tag tag-shared", `${cluster.files.length} 个路径 · 同一份数据`));
+  }
+  if (meta && meta.protected) {
+    head.append(el("span", "tag tag-protected", `受保护 · ${PROTECTION_TEXT[meta.protected] || meta.protected}`));
+  }
+  if (meta && meta.inTrash) head.append(el("span", "tag tag-intrash", "隔离区副本"));
+  if (meta && meta.unstable) head.append(el("span", "tag tag-unstable", "不稳定"));
+  const reason = clusterChoiceBlockedReason(group, meta);
+  if (reason) head.append(el("span", "cluster-reason", reason));
+  if (meta && meta.freedIfKept != null) {
+    head.append(el("span", "cluster-freed", `保留它可释放 ${formatBytes(meta.freedIfKept)}`));
+  }
+  block.append(head);
+  cluster.files.forEach((file) => block.append(buildFileRow(file, isKeep ? "keep" : "remove")));
+  return block;
+}
+
+/** 单选为什么不可用：只翻译服务端字段，不在前端重算保护规则。 */
+function clusterChoiceBlockedReason(group, meta) {
+  if (!meta) return "";
+  if (!isDisposable(group)) {
+    const disposalState = group.disposalState || "pending";
+    if (disposalState === "handled" || disposalState === "partial") return "已处置，不能改选";
+    if (disposalState === "ignored") return "已忽略，不能改选";
+    if (state.capabilities && !state.capabilities.canApply) return "当前结果不可清理，只读";
+    return "";
+  }
+  if (group.actionable === false) return group.blockReason || "该组不可处置";
+  if (meta.canKeep === false) {
+    if (meta.inTrash) return "隔离区副本不能作为保留项";
+    if (meta.protected) return "受保护副本只能保留";
+    return "组内有受保护副本，必须保留它";
+  }
+  return "";
 }
 
 function buildGroupFooter(group, disposalState) {
@@ -484,7 +698,7 @@ function buildGroupFooter(group, disposalState) {
   } else if (!isDisposable(group) && group.status === "confirmed") {
     note.textContent = state.capabilities && !state.capabilities.canApply
       ? "当前结果不可清理（见顶部提示）。"
-      : "该组没有可移动的重复文件（硬链接或不稳定），无需处置。";
+      : group.blockReason || "该组没有可移动的重复文件（硬链接或不稳定），无需处置。";
   }
   if (note.textContent) wrap.append(note);
 
@@ -577,7 +791,31 @@ function renderEmpty(empty) {
   }
 }
 
+/**
+ * 报告身份变了（切结果 / 重扫覆盖）就丢弃逐组改选；仍存在但路径已不在
+ * 报告里的改选也一并清掉，避免预览时才收到 invalid_keeper。
+ */
+function syncKeeperScope() {
+  const view = state.view;
+  const stamp = view ? `${view.reportPath}|${(view.scan && view.scan.startedAt) || ""}` : null;
+  if (stamp !== state.keeperStamp) {
+    state.keeperChoices.clear();
+    state.keeperStamp = stamp;
+  }
+  if (!view || state.keeperChoices.size === 0) return;
+  const byId = new Map(view.groups.map((group) => [group.id, group]));
+  state.keeperChoices.forEach((path, groupId) => {
+    const group = byId.get(groupId);
+    const key = String(path).toLowerCase();
+    const known =
+      group &&
+      groupClusters(group).some((cluster) => cluster.files.some((file) => file.path.toLowerCase() === key));
+    if (!known) state.keeperChoices.delete(groupId);
+  });
+}
+
 export function renderResults() {
+  syncKeeperScope();
   const list = $("groupList");
   list.replaceChildren();
   renderOverview();
@@ -776,7 +1014,14 @@ export function initResults() {
 
   $("keepSelect").addEventListener("change", () => {
     state.keep = $("keepSelect").value;
+    // 改全局策略 = 从这一刻起「按策略重算」：逐组改选不持久化，也不该
+    // 悄悄盖过用户刚选的策略，统一清空并明确告知。
+    const cleared = state.keeperChoices.size;
+    state.keeperChoices.clear();
     renderResults();
+    if (cleared > 0) {
+      toast(`已按「${KEEP_TEXT[state.keep]}」重算保留项（清除 ${cleared} 处逐组改选）`);
+    }
   });
 
   $("bigOnlyBtn").addEventListener("click", () => {
