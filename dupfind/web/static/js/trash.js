@@ -10,7 +10,7 @@
 
 import { $, el, formatBytes, formatTime, toast } from "./dom.js";
 import { api } from "./api.js";
-import { hasReport, state, trashForView } from "./state.js";
+import { hasReport, state, trashErrorForView, trashForView } from "./state.js";
 
 const REASON_TEXT = {
   not_found: "隔离区目录还不存在：完成一次处置后会自动创建。",
@@ -105,7 +105,17 @@ export async function refreshTrash() {
   scope.textContent = "";
 
   if (!trash) {
-    stats.append(el("p", "hint", "还没有当前结果：隔离区入口按当前扫描的盘符派生，先加载一份结果。"));
+    // 有结果却没有隔离区路径 = 后端找不到同盘可写位置，不能再用盘符猜一个。
+    const reason = trashErrorForView();
+    stats.append(
+      el(
+        "p",
+        "hint",
+        reason
+          ? `无法确定默认隔离区：${reason}`
+          : "还没有当前结果：先加载一份结果，隔离区路径由结果所在磁盘决定。"
+      )
+    );
     state.trash = null;
     $("emptyBtn").disabled = true;
     $("restoreAllBtn").disabled = true;
@@ -133,7 +143,8 @@ export async function refreshTrash() {
   let restoreError = null;
   if (reportPath) {
     try {
-      const params = new URLSearchParams({ reportPath, trash });
+      // 用后端返回的路径（绝对化后的）而不是请求参数：两处必须是同一个字符串。
+      const params = new URLSearchParams({ reportPath, trash: center.trash || trash });
       restorePreview = await api(`/api/restore/preview?${params.toString()}`);
     } catch (error) {
       restoreError = error;
@@ -144,6 +155,8 @@ export async function refreshTrash() {
   const allBatches = Array.isArray(center.batches) ? center.batches : [];
   state.trash = {
     path: center.trash || trash,
+    // 界面显示后端实际返回的路径：它才是预览/执行会用的那一个。
+    // （正常情况下与请求参数相同；后端做了绝对化/统一格式时以它为准。）
     exists: Boolean(center.exists),
     reason: center.reason || null,
     message: center.message || null,
@@ -159,6 +172,8 @@ export async function refreshTrash() {
     restoreBytes: restorePreview ? restorePreview.totalBytes || 0 : null,
     restoreAlready: restorePreview ? restorePreview.totalAlready || 0 : 0,
   };
+  // 页面顶部显示后端实际返回的隔离区路径：预览/执行用的就是它。
+  $("trashPath").textContent = state.trash.path || "—";
 
   const reportKey = reportPath ? pathKey(reportPath) : "";
   const ownBatches = allBatches.filter((batch) => batchOwnership(batch, reportKey) === "own");

@@ -64,7 +64,10 @@ def main(argv: list[str] | None = None) -> int:
     app = create_app(ScanTaskManager(report_dir), bind_host=args.host)
     print(f"dupfind web 启动中：http://{args.host}:{port}")
     print(f"报告目录：{report_dir}")
-    print("处置的文件先移入 <盘符>:\\_dupfind_trash，清空隔离区后才真正释放空间。")
+    print(
+        "处置的文件先移入同盘隔离区（默认 <盘符>:\\_dupfind_trash，"
+        "盘符根不可写时自动回退），清空隔离区后才真正释放空间。"
+    )
     config = uvicorn.Config(app, host=args.host, port=port, log_level="warning")
     server = uvicorn.Server(config)
     app.state.shutdown = lambda: setattr(server, "should_exit", True)
