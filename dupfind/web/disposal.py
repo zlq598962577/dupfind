@@ -1147,7 +1147,11 @@ def build_restore_preview(
     manifest_signature = None
     if trash_path is not None:
         try:
-            entries = _selected_manifest_entries(trash_path, report_key, target_set)
+            # 签名必须与令牌的执行组集合一致：unsafe 组不会签进令牌，执行端
+            # 也只按 safe 组重算签名，这里带上它们会让令牌永远复核失败。
+            entries = _selected_manifest_entries(
+                trash_path, report_key, target_set - unsafe
+            )
         except RestoreError:
             entries = []
         manifest_signature = manifests_digest(entries)
@@ -1356,12 +1360,21 @@ def _trash_fingerprint_payload(
 
     返回 ``(fingerprint, error)``：指纹不可得时 ``fingerprint=None`` 并给出
     机器可读原因（``trash_invalid``/``truncated``），前端据此禁用还原按钮。
+
+    优先选「有可直接还原/已在原处文件」的隔离区；只有在完全没有这类文件时，
+    才退回「只有冲突文件」的隔离区 —— 后者在「保留两者」下仍可执行，不能
+    因为默认 skip 口径把它当成空批次而拒绝签发令牌。
     """
-    for bucket in trashes:
-        if not bucket["exists"]:
-            continue
-        if not bucket["files"] and not bucket["alreadyRestored"]:
-            continue
+    candidates = [
+        bucket
+        for bucket in trashes
+        if bucket["exists"] and (bucket["files"] or bucket["alreadyRestored"])
+    ]
+    if not candidates:
+        candidates = [
+            bucket for bucket in trashes if bucket["exists"] and bucket["conflicts"]
+        ]
+    for bucket in candidates:
         try:
             inspection = inspect_trash(bucket["path"])
             fingerprint = trash_fingerprint(inspection)

@@ -541,3 +541,124 @@ def test_empty_purge_requires_matching_keep_manifests(client, report_path, tmp_p
     task = _wait(client, accepted.json()["id"])
     assert task["state"] == "succeeded"
     assert not list(trash.glob("manifest-*.json"))
+
+
+# ---------------------------------------------------------------------------
+# 预览令牌：safe 组子集、冲突「保留两者」令牌、只有冲突文件的批次
+# ---------------------------------------------------------------------------
+
+
+def test_restore_token_covers_only_safe_groups(client, report_path, data, tmp_path):
+    """unsafe 组不能签进令牌：带上它执行端会整批拒绝，而预览本就排除了它。
+
+    签名也必须按 safe 组集合计算，否则执行端锁内重算永远对不上。
+    """
+    trash = tmp_path / "trash"
+    _apply_all(client, report_path, trash)
+    manifest = next(trash.glob("manifest-*.json"))
+    payload = json.loads(manifest.read_text(encoding="utf-8"))
+    for action in payload["actions"]:
+        if action["groupId"] == 1:
+            action["src"] = str(tmp_path / "outside" / "moved.pdf")
+            break
+    manifest.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    body = _restore_preview(client, report_path, trash).json()
+    assert body["unsafeGroupIds"] == [1]
+    assert body["groupIds"] == [1, 2]
+    assert body["restoreToken"] is not None, body.get("restoreTokenError")
+    assert body["restoreToken"]["effectiveGroupIds"] == [2]
+
+    response = client.post(
+        "/api/restore",
+        json={"trash": str(trash), "restoreId": body["restoreId"], "restoreToken": body["restoreToken"]},
+    )
+    assert response.status_code == 200, response.text
+    task = _wait(client, response.json()["id"])
+    assert task["state"] == "succeeded", task
+    assert task["restoredFiles"] == 1
+    assert (data / "pics" / "照片 - 副本.zip").is_file()
+    assert not (data / "docs" / "报告 - 副本.pdf").exists(), "unsafe 组不能被还原"
+
+
+def test_restore_preview_issues_rename_token_alongside_skip(
+    client, report_path, data, tmp_path
+):
+    """默认 skip 预览遇到冲突文件时附带 rename 令牌：切换策略不必二次预览。"""
+    trash = tmp_path / "trash"
+    _apply_all(client, report_path, trash)
+    conflict = write_file(data / "docs" / "报告 - 副本.pdf", size=100)
+
+    body = _restore_preview(client, report_path, trash, groupIds=[1]).json()
+    assert body["restoreToken"]["onConflict"] == "skip"
+    rename_token = body["restoreTokens"]["rename"]
+    assert rename_token["onConflict"] == "rename"
+    assert rename_token["effectiveGroupIds"] == body["restoreToken"]["effectiveGroupIds"]
+    assert rename_token["digest"] != body["restoreToken"]["digest"]
+
+    response = client.post(
+        "/api/restore",
+        json={"trash": str(trash), "restoreId": rename_token["digest"], "restoreToken": rename_token},
+    )
+    assert response.status_code == 200, response.text
+    task = _wait(client, response.json()["id"])
+    assert task["state"] == "succeeded", task
+    assert conflict.stat().st_size == 100, "rename 不能覆盖原文件"
+    assert (data / "docs" / "报告 - 副本.restored-1.pdf").is_file()
+
+
+def test_restore_preview_skips_rename_token_without_conflicts(
+    client, report_path, tmp_path
+):
+    """没有冲突文件时不签 rename 令牌：不白白占存储，也不让前端误以为可改名。"""
+    trash = tmp_path / "trash"
+    _apply_all(client, report_path, trash)
+    body = _restore_preview(client, report_path, trash, groupIds=[1]).json()
+    assert body["restoreToken"] is not None
+    assert "rename" not in (body.get("restoreTokens") or {})
+
+
+def test_restore_preview_conflict_only_batch_issues_token(
+    client, report_path, data, tmp_path
+):
+    """整批都只有冲突文件时也要签令牌：默认 skip 下「将还原 0 个」但选
+    「保留两者」仍可执行，不能因为 files/alreadyRestored 都为 0 而拒绝。"""
+    trash = tmp_path / "trash"
+    _apply_all(client, report_path, trash)
+    for path in (
+        data / "docs" / "报告 - 副本.pdf",
+        data / "docs" / "报告 - 副本(2).pdf",
+        data / "pics" / "照片 - 副本.zip",
+    ):
+        write_file(path, size=100)
+
+    body = _restore_preview(client, report_path, trash).json()
+    assert body["totalFiles"] == 0
+    assert body["trashFingerprint"] is not None, body.get("trashFingerprintError")
+    assert body["restoreToken"] is not None, body.get("restoreTokenError")
+    rename_token = body["restoreTokens"]["rename"]
+
+    response = client.post(
+        "/api/restore",
+        json={"trash": str(trash), "restoreId": rename_token["digest"], "restoreToken": rename_token},
+    )
+    assert response.status_code == 200, response.text
+    task = _wait(client, response.json()["id"])
+    assert task["state"] == "succeeded", task
+    assert task["restoredFiles"] == 3
+    assert task["failedFiles"] == 0
+
+
+def test_restore_preview_duplicate_with_conflicts_stays_idempotent(
+    client, report_path, data, tmp_path
+):
+    """同一份预览重复请求（含 rename 变体）覆盖同两条记录，不越积越多。"""
+    trash = tmp_path / "trash"
+    _apply_all(client, report_path, trash)
+    write_file(data / "docs" / "报告 - 副本.pdf", size=100)
+
+    first = _restore_preview(client, report_path, trash, groupIds=[1]).json()
+    second = _restore_preview(client, report_path, trash, groupIds=[1]).json()
+    assert first["restoreId"] == second["restoreId"]
+    assert first["restoreTokens"]["rename"]["digest"] == second["restoreTokens"]["rename"]["digest"]
+    assert len(client.app.state.restores) == 2

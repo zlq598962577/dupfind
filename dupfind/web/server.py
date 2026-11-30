@@ -411,6 +411,46 @@ def _restore_matches(prepared: PreparedRestore, token: RestoreToken) -> bool:
     return token.to_dict() == prepared.token.to_dict()  # type: ignore[attr-defined]
 
 
+def _issue_restore_token(
+    store: PreparedRestoreStore,
+    *,
+    document,
+    preview: dict,
+    report_fingerprint,
+    on_conflict: str,
+    group_ids: list[int],
+) -> tuple[RestoreToken | None, str | None]:
+    """签发一份还原令牌，并把执行上下文登记进进程内存储。
+
+    返回 ``(token, error)``。签发失败（截断、无 marker、跨隔离区、策略非法）
+    只返回可读原因，不能把只读预览变成 5xx；同一份预览的第二份令牌同理。
+    """
+    try:
+        token = build_restore_token(
+            document,
+            preview,
+            on_conflict=on_conflict,
+            group_ids=group_ids,
+            report_fingerprint=report_fingerprint,
+        )
+    except ContractError as exc:
+        return None, exc.message
+    prepared = PreparedRestore(
+        token=token,
+        trash=preview["trashFingerprint"]["path"],
+        report_path=str(document.path),
+        on_conflict=on_conflict,
+        group_ids=tuple(sorted(group_ids)),
+        dry_run=False,
+        # 以令牌 digest 作键：重复预览（含跨站 GET 触发的）覆盖同一条，
+        # 而不是每次新增一条把别人的预览挤掉。同一份令牌本来就只该
+        # 对应一个执行上下文。
+        restore_id=token.digest,
+    )
+    store.put(prepared)
+    return token, None
+
+
 def _selection(payload: PreviewPayload) -> tuple[list[int] | None, dict[int, str]]:
     """从请求里取出（组集合, 显式 keeper 映射）。
 
@@ -917,6 +957,11 @@ def create_app(
         预览同时签发 ``RestoreToken``：执行端只认它，锁内重算隔离区指纹与
         manifest 签名比对。预览不完整（截断/指纹不可得）时 ``restoreToken``
         为 ``null``，并给出 ``restoreTokenError`` 说明原因。
+
+        令牌只绑定 ``groupIds - unsafeGroupIds``：unsafe 组照签会让执行端
+        的组归属复核整批失败，而前端本来就会把它们排除。默认 ``skip`` 预览
+        遇到冲突文件时，响应额外带 ``restoreTokens.rename``（同一次预览签发
+        的另一份令牌）；前端切换「保留两者」直接用它执行，不需要二次预览。
         """
         mode = onConflict.lower()
         if mode not in CONFLICT_MODES:
@@ -957,34 +1002,55 @@ def create_app(
             preview = build_restore_preview(document, state, groupIds)
         except RestoreScopeError as exc:
             raise ContractError(ErrorCode.CONFIG_INVALID, str(exc)) from exc
-        token, error = None, None
+        # 令牌只覆盖可安全执行的组：unsafe 组仍要在预览里显示，但不能签进
+        # 令牌 —— 执行端会重新校验组归属，把它们带上只会让整批 409。
+        unsafe_ids = set(preview.get("unsafeGroupIds") or [])
+        safe_ids = [group_id for group_id in preview["groupIds"] if group_id not in unsafe_ids]
+        variants: dict[str, RestoreToken] = {}
+        error: str | None = None
         if preview["groupIds"]:
-            try:
-                token = build_restore_token(
-                    document,
-                    preview,
-                    on_conflict=mode,
-                    group_ids=preview["groupIds"],
+            if not safe_ids:
+                error = "选中的组都与当前结果不一致，没有可安全还原的组；请重新加载报告后再试"
+            else:
+                token, error = _issue_restore_token(
+                    app.state.restores,
+                    document=document,
+                    preview=preview,
                     report_fingerprint=snapshot.fingerprint,
+                    on_conflict=mode,
+                    group_ids=safe_ids,
                 )
-            except ContractError as exc:
-                error = exc.message
-        if token is not None:
-            prepared = PreparedRestore(
-                token=token,
-                trash=preview["trashFingerprint"]["path"],
-                report_path=str(document.path),
-                on_conflict=mode,
-                group_ids=tuple(sorted(preview["groupIds"])),
-                dry_run=False,
-                # 以令牌 digest 作键：重复预览（含跨站 GET 触发的）覆盖同一条，
-                # 而不是每次新增一条把别人的预览挤掉。同一份令牌本来就只该
-                # 对应一个执行上下文。
-                restore_id=token.digest,
-            )
-            app.state.restores.put(prepared)
-            preview["restoreId"] = prepared.restore_id
-        preview["restoreToken"] = token.to_dict() if token is not None else None
+                if token is not None:
+                    variants[mode] = token
+                    # 同一份预览再附一份「保留两者」令牌：弹窗里切换冲突
+                    # 策略时直接用它执行，不必二次预览，预览数字与执行令牌
+                    # 同源。没有冲突文件时不签，避免白白多占一条存储。
+                    conflicts = any(
+                        int(bucket.get("conflicts") or 0) > 0
+                        for bucket in preview["trashes"]
+                    )
+                    if mode == "skip" and conflicts:
+                        rename_token, _ = _issue_restore_token(
+                            app.state.restores,
+                            document=document,
+                            preview=preview,
+                            report_fingerprint=snapshot.fingerprint,
+                            on_conflict="rename",
+                            group_ids=safe_ids,
+                        )
+                        if rename_token is not None:
+                            variants["rename"] = rename_token
+        primary = variants.get(mode)
+        if primary is not None:
+            preview["restoreId"] = primary.digest
+            preview["restoreToken"] = primary.to_dict()
+        else:
+            # 保持旧响应形状：未签发令牌时没有 restoreId 字段。
+            preview["restoreToken"] = None
+        if variants:
+            preview["restoreTokens"] = {
+                key: value.to_dict() for key, value in variants.items()
+            }
         preview["restoreTokenError"] = error
         preview["restoreExpiresInSeconds"] = PLAN_TOKEN_TTL_SECONDS
         return preview

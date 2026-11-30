@@ -521,6 +521,13 @@ export async function confirmRestore(groupIds, trashOverride) {
     preview = await api(`/api/restore/preview?${params.toString()}`);
   } catch (error) {
     if (seq !== restoreSeq) return;
+    if (error.code && (GATE_CODES.has(error.code) || isStalePlan(error))) {
+      // 报告/状态已变化：刷新结果视图与还原入口，而不是让页面继续
+      // 显示上一份状态下的按钮。
+      toast(`无法预览还原：${error.message}（已刷新结果）`, true);
+      await reloadReport();
+      return;
+    }
     toast(`无法预览还原：${error.message}`, true);
     return;
   }
@@ -534,6 +541,39 @@ export async function confirmRestore(groupIds, trashOverride) {
   const baseIds = requested || previewGroups;
   const effectiveIds = baseIds.filter((id) => !unsafe.has(id));
   const allRequestedUnsafe = baseIds.length > 0 && effectiveIds.length === 0;
+  // 执行只认预览签发的令牌（契约 §6）。默认 skip 预览遇到冲突文件时，
+  // 后端会在同一次响应里附带 rename 令牌；弹窗里切换「保留两者」直接换
+  // 令牌执行，保证执行内容与用户看到的预览数字来自同一次枚举。
+  const tokenVariants =
+    preview.restoreTokens && typeof preview.restoreTokens === "object"
+      ? preview.restoreTokens
+      : {};
+  const tokenFor = (mode) => {
+    const variant = tokenVariants[mode];
+    if (
+      variant &&
+      variant.kind === "restore_token" &&
+      variant.digest &&
+      Array.isArray(variant.effectiveGroupIds) &&
+      variant.trash &&
+      variant.trash.path
+    ) {
+      return variant;
+    }
+    const primary = preview.restoreToken;
+    if (
+      primary &&
+      primary.kind === "restore_token" &&
+      primary.digest &&
+      (primary.onConflict || "skip") === mode &&
+      Array.isArray(primary.effectiveGroupIds) &&
+      primary.trash &&
+      primary.trash.path
+    ) {
+      return primary;
+    }
+    return null;
+  };
   const totalAlready = preview.totalAlready || 0;
   const totalRejected = preview.totalRejected || 0;
   // 可还原的隔离区：可直接还原的文件、已在原处的文件，以及（选「保留两者」
@@ -624,13 +664,19 @@ export async function confirmRestore(groupIds, trashOverride) {
   const refreshRestoreButton = () => {
     const candidates = (preview.trashes || []).filter(bucketUsableWith);
     const pending = preview.totalFiles + (onConflict === "rename" ? totalConflicts : 0);
+    const token = tokenFor(onConflict);
     const blockedNow =
       candidates.length !== 1 ||
+      !token ||
       (preview.crossTrashGroupIds || []).length > 0 ||
       allRequestedUnsafe ||
       Boolean(preview.truncated);
     restoreButton.dataset.blocked = blockedNow ? "1" : "0";
-    restoreButton.disabled = blockedNow || effectiveIds.length === 0 || (pending === 0 && totalAlready === 0);
+    restoreButton.disabled =
+      blockedNow ||
+      !token ||
+      token.effectiveGroupIds.length === 0 ||
+      (pending === 0 && totalAlready === 0);
   };
   conflictChoices.forEach(([value, label, hint]) => {
     const option = el("label", "choice");
@@ -663,7 +709,8 @@ export async function confirmRestore(groupIds, trashOverride) {
 
   const emptyHint = el("p", "hint", "");
   const multiHint = el("p", "hint error-text", "检测到多个隔离区都有可还原文件，Web 一次只能还原一个；请用 CLI 分别还原。");
-  nodes.push(emptyHint, multiHint);
+  const tokenHint = el("p", "hint error-text", "");
+  nodes.push(emptyHint, multiHint, tokenHint);
   const refreshHints = () => {
     const candidates = (preview.trashes || []).filter(bucketUsableWith);
     emptyHint.hidden = candidates.length !== 0;
@@ -672,14 +719,34 @@ export async function confirmRestore(groupIds, trashOverride) {
         ? "原位置已有同名文件：选择「保留两者」可改名还原。"
         : "没有可还原的文件。";
     multiHint.hidden = candidates.length <= 1;
+    // 没有对应模式的令牌就不能执行。已有专门提示的情形（截断/跨区/unsafe）
+    // 不重复刷一行；其余（缺 marker、rename 令牌缺失）在这里说明原因。
+    const missingToken = !tokenFor(onConflict);
+    const alreadyExplained =
+      Boolean(preview.truncated) ||
+      (preview.crossTrashGroupIds || []).length > 0 ||
+      allRequestedUnsafe;
+    tokenHint.hidden = !missingToken || alreadyExplained;
+    if (!tokenHint.hidden) {
+      if (!preview.restoreToken) {
+        tokenHint.textContent = `无法安全执行还原：${
+          preview.restoreTokenError || "本次预览没有签发还原令牌"
+        }。请重新预览或改用 CLI。`;
+      } else {
+        tokenHint.textContent = "本次预览没有为「保留两者」签发令牌；请重新预览后再执行。";
+      }
+    }
   };
   restoreButton.addEventListener("click", () => {
     const target = (preview.trashes || []).find(bucketUsableWith);
-    if (!target) {
-      toast("没有可还原的文件", true);
+    const token = tokenFor(onConflict);
+    if (!target || !token) {
+      toast("还原预览已失效，请重新预览", true);
       return;
     }
-    startRestore(target.path, effectiveIds, reportPath, onConflict);
+    // payload 的 groupIds 必须与令牌 effectiveGroupIds 完全一致（契约 §6.2
+    // 第 2 条）；trash 也用令牌里冻结的那个隔离区。
+    startRestore(token.trash.path, token, reportPath, requested);
   });
   refreshRestoreButton();
   refreshHints();
@@ -689,7 +756,7 @@ export async function confirmRestore(groupIds, trashOverride) {
   openModal("确认还原", nodes, foot);
 }
 
-async function startRestore(trash, groupIds, reportPath, onConflict) {
+async function startRestore(trash, token, reportPath, reopenIds) {
   // 已进入执行：confirmRestore 设置的「取消后把旧进度框还回去」不再适用。
   // 不复位的话，执行完成后关闭任何弹窗（包括浏览面板）都会把旧进度框重新弹出来。
   restoreReturnProgress = false;
@@ -698,23 +765,73 @@ async function startRestore(trash, groupIds, reportPath, onConflict) {
     toast("结果已切换，请重新打开还原预览", true);
     return;
   }
-  if (!groupIds || groupIds.length === 0) {
+  const groupIds = token && Array.isArray(token.effectiveGroupIds)
+    ? token.effectiveGroupIds
+    : [];
+  if (!token || !token.digest || groupIds.length === 0) {
     closeModal();
-    toast("没有可还原的组", true);
+    toast("没有可执行的还原令牌，请重新预览", true);
     return;
   }
   closeModal();
   showProgressModal("restore");
   try {
-    const body = { trash, reportPath, groupIds, onConflict: onConflict || "skip", dryRun: false };
+    // 只发令牌：reportPath/onConflict/dryRun 等 legacy 字段不再参与执行，
+    // 组集合与冲突策略都由预览时冻结的令牌决定（契约 §6）。trash 只是
+    // 请求模型的必填项，服务端执行用的是令牌里登记的那个隔离区。
+    const body = {
+      trash,
+      restoreId: token.digest,
+      restoreToken: token,
+      groupIds,
+    };
     const task = await api("/api/restore", { method: "POST", body });
     state.disposalTaskId = task.id;
     renderDisposalProgress(task);
     pollDisposal(task.id);
   } catch (error) {
     $("progressModal").hidden = true;
-    toast(`还原失败：${error.message}`, true);
+    await handleRestoreError(error, { reportPath, reopenIds, trash });
   }
+}
+
+/**
+ * 执行还原失败的统一处理：令牌失效或隔离区/报告变化（409/422）时，
+ * 说明原因、刷新结果视图，并按原范围重新打开还原预览入口。
+ *
+ * 预览是唯一签发点，旧令牌一旦与环境不一致就不能再执行；自动重开
+ * 预览让用户在新状态上重新核对，而不是对着已关闭的进度框无从下手。
+ */
+async function handleRestoreError(error, context) {
+  const ctx = context || {};
+  if (error.code === "trash_busy") {
+    // 隔离区忙是「稍后再试」：后端把令牌回存了，预览不作废。
+    toast(`${error.message}（预览仍然有效，稍后再试即可）`, true);
+    return;
+  }
+  if (error.code && GATE_CODES.has(error.code)) {
+    toast(error.message, true);
+    await reloadReport();
+    return;
+  }
+  const refreshable =
+    error.code === PREVIEW_REQUIRED ||
+    isStalePlan(error) ||
+    error.status === 409 ||
+    error.status === 422;
+  if (refreshable) {
+    toast(`${error.message}（已刷新结果，并重新打开还原预览）`, true);
+    await reloadReport();
+    if (
+      ctx.reopenIds !== undefined &&
+      state.view &&
+      state.view.reportPath === ctx.reportPath
+    ) {
+      confirmRestore(ctx.reopenIds, ctx.trash);
+    }
+    return;
+  }
+  toast(`还原失败：${error.message}`, true);
 }
 
 export function restoreReportScope() {
