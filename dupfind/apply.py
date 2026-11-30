@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 
 from .console import say
 from .ignore import IgnoreList
+from .judgement import PathJudgement
 from .protection import ProtectionPolicy, default_policy, protected_reason
 from .report import ReportDocument, ReportFile, ReportGroup
 from .report_filter import cluster_files, cluster_occupancy, effective_group
@@ -189,7 +190,10 @@ def _is_protected_cluster(
     cluster: list[ReportFile],
     cache: CanonicalCache | None = None,
     policy: ProtectionPolicy | None = None,
+    judgement: PathJudgement | None = None,
 ) -> bool:
+    if judgement is not None:
+        return any(judgement.protected_reason(item.path) is not None for item in cluster)
     return any(protected_reason(item.path, cache, policy) is not None for item in cluster)
 
 
@@ -208,7 +212,14 @@ def _is_in_trash(path: str, trash: str | None, cache: CanonicalCache | None = No
         return False
 
 
-def _trash_cluster(cluster: list[ReportFile], trash: str | None, cache: CanonicalCache | None = None) -> bool:
+def _trash_cluster(
+    cluster: list[ReportFile],
+    trash: str | None,
+    cache: CanonicalCache | None = None,
+    judgement: PathJudgement | None = None,
+) -> bool:
+    if judgement is not None:
+        return any(judgement.in_trash(item.path) for item in cluster)
     return any(_is_in_trash(item.path, trash, cache) for item in cluster)
 
 
@@ -220,6 +231,8 @@ def plan_group(
     *,
     keep_path: str | None = None,
     policy: ProtectionPolicy | None = None,
+    judgement: PathJudgement | None = None,
+    clusters: list[list[ReportFile]] | None = None,
 ) -> tuple[list[ReportFile], list[list[ReportFile]], str | None]:
     """返回 (保留簇, 待删簇列表, 问题)。
 
@@ -237,21 +250,31 @@ def plan_group(
     removals 里减掉这个文件」：选中的路径必须属于报告里的一个完整物理簇，
     且该簇仍要通过受保护/隔离区/忽略等全部校验，否则返回问题让调用方跳过
     该组（契约 §13 要求执行层重跑判定）。
+
+    ``judgement`` 给出时，保护/隔离区判定改走该缓存 —— 它绑定创建时的
+    policy 与 trash，调用方传入的 ``policy``/``trash`` 只用于其他逻辑，二者
+    必须同源。``clusters`` 给出时必须是该组已按物理身份聚好的完整簇（与
+    ``physical_clusters`` 同义，已跳过 unstable）；执行端不传这两个参数。
     """
     active = policy if policy is not None else default_policy()
-    clusters = physical_clusters(group)
+    # ``clusters`` 由调用方给出时直接复用（视图层已经聚过簇），避免同一批
+    # 文件按物理身份再聚一次；执行端不传，行为不变。
+    if clusters is None:
+        clusters = physical_clusters(group)
     if len(clusters) < 2:
         if not clusters:
             return [], [], "组内没有可处置文件"
         return [], [], "组内只有一份物理数据（硬链接），无可节省空间"
 
-    protected = [cluster for cluster in clusters if _is_protected_cluster(cluster, cache, active)]
+    protected = [
+        cluster for cluster in clusters if _is_protected_cluster(cluster, cache, active, judgement)
+    ]
     if len(protected) >= 2:
         return [], [], "组内有多份位于受保护目录的数据，无法安全处置"
 
     if keep_path is not None:
         keep, problem = _resolve_explicit_keeper(
-            group, clusters, keep_path, protected, trash, cache, active
+            group, clusters, keep_path, protected, trash, cache, active, judgement
         )
         if problem is not None:
             return [], [], problem
@@ -259,12 +282,16 @@ def plan_group(
         # 受保护簇强制保留，但它本身可能就在隔离区里（例如默认隔离区放在
         # %LOCALAPPDATA%，又恰好被扫描到）。此时把活副本移进隔离区、keeper
         # 又是隔离区里的那份，用户随后 empty 就把唯一数据删光。
-        usable = [cluster for cluster in protected if not _trash_cluster(cluster, trash, cache)]
+        usable = [
+            cluster for cluster in protected if not _trash_cluster(cluster, trash, cache, judgement)
+        ]
         if not usable:
             return [], [], "组内受保护的副本都位于隔离区，无可安全处置的文件"
         keep = usable[0]
     else:
-        outside = [cluster for cluster in clusters if not _trash_cluster(cluster, trash, cache)]
+        outside = [
+            cluster for cluster in clusters if not _trash_cluster(cluster, trash, cache, judgement)
+        ]
         if not outside:
             return [], [], "组内所有副本都已位于隔离区，无可安全处置的文件"
         keep = choose_keep_cluster(outside, mode)
@@ -277,7 +304,11 @@ def plan_group(
             except TrashError as exc:
                 return [], [], str(exc)
             # 受保护簇已作为 keep 排除；这里命中说明 keep 选错或数据异常
-            reason = protected_reason(item.path, cache, active)
+            reason = (
+                judgement.protected_reason(item.path)
+                if judgement is not None
+                else protected_reason(item.path, cache, active)
+            )
             if reason is not None:
                 return [], [], f"拒绝处置受保护路径：{reason}"
     return keep, removals, None
@@ -291,6 +322,7 @@ def _resolve_explicit_keeper(
     trash: str | None,
     cache: CanonicalCache | None,
     policy: ProtectionPolicy,
+    judgement: PathJudgement | None = None,
 ) -> tuple[list[ReportFile], str | None]:
     """把用户选的路径解析成一个完整物理簇，并重跑全部安全判定。
 
@@ -312,7 +344,7 @@ def _resolve_explicit_keeper(
     keep = matched[0]
     # 1) 隔离区副本不能作 keeper：否则活文件被移进隔离区、keeper 又在隔离区，
     #    用户随后 empty 就把唯一的数据删光。
-    if _trash_cluster(keep, trash, cache):
+    if _trash_cluster(keep, trash, cache, judgement):
         return [], "不能保留隔离区里的副本作为保留项"
     # 2) 有受保护簇时它必须被保留；用户选普通簇作 keeper 等于要把程序数据移走。
     if protected and keep is not protected[0]:
@@ -358,6 +390,9 @@ def build_plan(
     plan = DisposalPlan(mode=mode)
     cache = CanonicalCache()
     policy = options.protection if options.protection is not None else default_policy()
+    # 一次计划一个判定缓存：全选处置时同一文件只判定一次，本会话实测
+    # 可把「保护/隔离区」判定的 realpath 次数从按文件降到按目录。
+    judgement = PathJudgement(policy, options.trash_dir, cache)
 
     for group in document.groups:
         if selected is not None and group.id not in selected:
@@ -384,6 +419,7 @@ def build_plan(
             cache=cache,
             keep_path=chosen.get(group.id),
             policy=policy,
+            judgement=judgement,
         )
         if problem is not None:
             plan.skipped.append((group.id, problem))
@@ -702,7 +738,12 @@ def _apply_with_strategy(group: ReportGroup, options: ApplyOptions, executor: _E
         say(f"[跳过组 #{group.id}] 组内文件位于忽略目录")
         return
     keep, removals, problem = plan_group(
-        effective, mode, trash=options.trash_dir, policy=options.protection
+        effective,
+        mode,
+        trash=options.trash_dir,
+        policy=options.protection,
+        # 与 build_plan 同一判定缓存：交互模式重算的 keeper 必须与计划一致
+        judgement=PathJudgement(options.protection, options.trash_dir),
     )
     if problem is not None:
         say(f"[跳过组 #{group.id}] {problem}")
@@ -834,14 +875,20 @@ def _choose_group_files(
     if len(clusters) < 2:
         say(f"[跳过组 #{group.id}] 组内只有一份物理数据，无可节省空间")
         return "skip"
+    # 与 build_plan / 预览同一判定缓存，交互选择看到的分组与计划一致
+    judgement = PathJudgement(options.protection, options.trash_dir)
     protected = [
-        cluster for cluster in clusters if _is_protected_cluster(cluster, policy=options.protection)
+        cluster
+        for cluster in clusters
+        if _is_protected_cluster(cluster, policy=options.protection, judgement=judgement)
     ]
     if len(protected) >= 2:
         say(f"[跳过组 #{group.id}] 组内有多份位于受保护目录的数据，无法安全处置")
         return "skip"
 
-    in_trash = [cluster for cluster in clusters if _trash_cluster(cluster, options.trash_dir)]
+    in_trash = [
+        cluster for cluster in clusters if _trash_cluster(cluster, options.trash_dir, judgement=judgement)
+    ]
     say(f"\n组 #{group.id}（保留其中一份物理数据，其余整簇移走）：")
     for index, cluster in enumerate(clusters, start=1):
         head = cluster[0].path

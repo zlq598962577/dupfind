@@ -154,6 +154,7 @@ def clusters_with_meta(
     trash: str | None = None,
     ignore: IgnoreList | None = None,
     cache=None,
+    judgement=None,
 ) -> GroupMeta:
     """逐簇标注保护/隔离区/忽略状态，并算出每个 keeper 的可释放量。
 
@@ -161,7 +162,11 @@ def clusters_with_meta(
     与 ``build_plan`` 的执行结果同源，不能各算一遍。
 
     ``cache`` 是 ``safety.CanonicalCache``：批量调用方（一次视图/一次预览）
-    必须传入，否则每个文件都要一次 realpath。
+    必须传入，否则每个文件都要一次 realpath。``judgement`` 是
+    ``judgement.PathJudgement``（目录级判定缓存）：给了就复用它，避免同一
+    文件在视图、聚簇与 ``plan_group`` 里被重复判定；不给时行为不变。
+    注意它绑定创建时的 policy 与 trash，传入的 ``policy``/``trash`` 必须与
+    之同源（同时给出不同值会被静默忽略）。
     """
     from .apply import choose_keep, plan_group
     from .protection import default_policy, protected_reason
@@ -170,9 +175,20 @@ def clusters_with_meta(
     meta = GroupMeta(group_id=group.id)
     clusters = cluster_files(group.files)
     for cluster in clusters:
-        reasons = [protected_reason(item.path, cache, active) for item in cluster]
-        protected = next((reason for reason in reasons if reason is not None), None)
-        in_trash = _cluster_in_trash(cluster, trash)
+        if judgement is not None:
+            protected = next(
+                (
+                    reason
+                    for reason in (judgement.protected_reason(item.path) for item in cluster)
+                    if reason is not None
+                ),
+                None,
+            )
+            in_trash = any(judgement.in_trash(item.path) for item in cluster)
+        else:
+            reasons = [protected_reason(item.path, cache, active) for item in cluster]
+            protected = next((reason for reason in reasons if reason is not None), None)
+            in_trash = _cluster_in_trash(cluster, trash)
         ignored = bool(ignore is not None and any(ignore.contains(item.path) for item in cluster))
         meta.clusters.append(
             ClusterMeta(
@@ -210,7 +226,15 @@ def clusters_with_meta(
         files=[item for cluster in usable for item in cluster.files],
     )
     keep, removals, problem = plan_group(
-        effective, "shortest", trash=trash, policy=active, cache=cache
+        effective,
+        "shortest",
+        trash=trash,
+        policy=active,
+        cache=cache,
+        judgement=judgement,
+        # 复用本函数已经聚好的簇：plan_group 内部再聚一次纯属重复计算，
+        # 全盘报告（数万文件）上会多花一秒以上。
+        clusters=[cluster.files for cluster in usable],
     )
     if problem is not None:
         meta.block_reason = problem

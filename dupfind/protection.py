@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import ntpath
 import os
+import re
 from dataclasses import dataclass
 
 from .config import Config
@@ -277,7 +278,10 @@ def _program_data_name_reason(path: str) -> str | None:
     与软保护的差别：软保护来自环境变量（``%LOCALAPPDATA%``），这条只看名字，
     因此自定义位置的程序数据目录（``D:\\SomeApp\\ProgramData``）也能识别。
     """
-    for part in str(path).split(ntpath.sep):
+    # Windows 路径两种分隔符都合法：只按 ``\`` 分段会让 ``D:/x/AppData/y``
+    # 这类写法漏判，而目录级缓存按 normpath 归一后两者共用一个结果 —— 判定
+    # 必须与写法无关，否则结果会取决于报告里哪种写法先出现。
+    for part in re.split(r"[\\/]", str(path)):
         if part.lower() in PROGRAM_DATA_DIR_NAMES:
             return f"程序数据目录({part})"
     return None

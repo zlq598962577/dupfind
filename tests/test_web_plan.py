@@ -255,10 +255,27 @@ def test_plan_from_token_rejects_protected_explicit_keeper(tmp_path, report_path
     other = max(first.removals, key=lambda path: len(os.path.basename(path)))
     real = plan_module.plan_group
 
-    def fake(group, mode="shortest", trash=None, cache=None, *, keep_path=None, policy=None):
+    def fake(
+        group,
+        mode="shortest",
+        trash=None,
+        cache=None,
+        *,
+        keep_path=None,
+        policy=None,
+        judgement=None,
+    ):
         if keep_path == other:
             return [], [], "拒绝处置受保护路径：测试"
-        return real(group, mode, trash=trash, cache=cache, keep_path=keep_path, policy=policy)
+        return real(
+            group,
+            mode,
+            trash=trash,
+            cache=cache,
+            keep_path=keep_path,
+            policy=policy,
+            judgement=judgement,
+        )
 
     plan_module.plan_group = fake
     try:
@@ -363,18 +380,19 @@ def test_plan_from_token_rejects_protected_removal(tmp_path, monkeypatch):
     trash = tmp_path / "trash"
     document, _, token = _token_for(report, _options(trash))
 
-    # 让「保留项」在判定时变成受保护路径：resolver 会改选另一簇
-    import dupfind.apply as apply_module
+    # 让「待移动」那一簇在解析时变成受保护路径：resolver 会改选它当
+    # keeper，与令牌不符。plan_from_token 现在与预览共用 PathJudgement，
+    # 所以要打在判定缓存的方法上，而不是 apply 模块的裸函数。
+    from dupfind.judgement import PathJudgement
 
-    real = apply_module.protected_reason
+    real = PathJudgement.protected_reason
 
-    def fake(path, cache=None, policy=None):
-        # 保护「待移动」那一簇：resolver 会改选它当 keeper，与令牌不符
+    def fake(self, path):
         if os.path.normcase(str(path)) == os.path.normcase(str(move)):
             return "测试保护"
-        return real(path, cache, policy)
+        return real(self, path)
 
-    monkeypatch.setattr(apply_module, "protected_reason", fake)
+    monkeypatch.setattr(PathJudgement, "protected_reason", fake)
     with pytest.raises(ContractError) as caught:
         plan_from_token(document, token, trash=str(trash))
     assert caught.value.code is ErrorCode.PLAN_CHANGED

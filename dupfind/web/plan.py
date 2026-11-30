@@ -27,6 +27,7 @@ from ..contracts import (
     ReportFingerprint,
 )
 from ..ignore import IgnoreList
+from ..judgement import PathJudgement
 from ..protection import ProtectionPolicy, default_policy
 from ..report import ReportDocument, ReportFile, ReportGroup
 from ..report_filter import cluster_files, cluster_occupancy, effective_group
@@ -166,6 +167,9 @@ def plan_from_token(
     """
     plan = DisposalPlan(mode=token.policy)
     cache = CanonicalCache()
+    # 与预览端（build_plan）使用同一套判定缓存：执行前重建必须给出与预览
+    # 完全相同的 keeper/removals，判定源不一致会让令牌永远对不上。
+    judgement = PathJudgement(policy, trash, cache)
     for item, token_group in zip(token.items, token.groups, strict=True):
         report_group = _report_group(document, token_group.group_id)
         if report_group.status != "confirmed":
@@ -192,6 +196,7 @@ def plan_from_token(
             cache=cache,
             policy=policy,
             keep_path=item.keep_path,
+            judgement=judgement,
         )
         if problem is not None:
             raise ContractError(

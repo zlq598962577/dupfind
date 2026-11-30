@@ -82,16 +82,9 @@ class CanonicalCache:
     def canonical(self, path: str) -> str:
         text = _strip_extension_prefix(str(path).strip())
         parent, name = ntpath.split(text)
-        if not parent:
+        if not parent or self._file_level(parent, name):
             return _canonical_full(text)
         key = os.path.normcase(os.path.normpath(parent))
-        drive, rest = ntpath.splitdrive(key)
-        if (
-            not rest.strip("\\")
-            or "~" in name
-            or name != name.rstrip(" .")
-        ):
-            return _canonical_full(text)
         resolved_parent = self._dirs.get(key)
         if resolved_parent is None:
             try:
@@ -100,6 +93,29 @@ class CanonicalCache:
                 resolved_parent = os.path.normcase(os.path.normpath(os.path.abspath(parent)))
             self._dirs[key] = resolved_parent
         return ntpath.join(resolved_parent, os.path.normcase(name))
+
+    def resolves_file_level(self, path: str) -> bool:
+        """该路径是否必须逐文件完整解析（不能复用父目录缓存）。
+
+        与 :meth:`canonical` 的回退条件共用 :meth:`_file_level`：盘符根下的
+        文件（``pagefile.sys`` 这类受保护文件）、8.3 短名（``PROGRA~1``）、
+        尾随空格/点（Windows 不允许出现，出现即伪造）。
+
+        视图层用它判断能否按目录缓存保护/隔离区判定 —— 这类路径的判定
+        可能因文件名而异，必须逐文件算。
+        """
+        text = _strip_extension_prefix(str(path).strip())
+        parent, name = ntpath.split(text)
+        return self._file_level(parent, name)
+
+    @staticmethod
+    def _file_level(parent: str, name: str) -> bool:
+        """``parent``/``name`` 已由调用方 split，避免重复解析（热路径）。"""
+        if not parent:
+            return True
+        key = os.path.normcase(os.path.normpath(parent))
+        _, rest = ntpath.splitdrive(key)
+        return not rest.strip("\\") or "~" in name or name != name.rstrip(" .")
 
     def canonical_directory(self, path: str) -> str:
         """目录路径的规约结果，完整解析目录自身。
