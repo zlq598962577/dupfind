@@ -1,6 +1,8 @@
 /* 扫描向导：文件夹选择、查找方式、进度、完成页覆盖账与跳过面板。 */
 
-import { $, el, toast, formatBytes, formatDuration, formatTime, parseSize } from "./dom.js";
+import {
+  $, el, button, toast, formatBytes, formatDuration, formatTime, parseSize, openModal, closeModal,
+} from "./dom.js";
 import { api } from "./api.js";
 import { PHASE_TEXT, POLL_INTERVAL, state, scanModeFromInputs } from "./state.js";
 import { recentRoots, rememberRoot } from "./theme.js";
@@ -23,6 +25,31 @@ export function setRoot(path) {
 export function initScan() {
   $("startBtn").addEventListener("click", startScan);
   $("cancelBtn").addEventListener("click", cancelScan);
+  $("browseBtn").addEventListener("click", openBrowser);
+  // 浏览面板复用通用 modal：✕、遮罩与 Esc 也会关闭它。通用关闭监听在
+  // disposal.js 里（无条件 closeModal），所以这里不能只在冒泡阶段「复位」
+  // 状态——那样面板已经被关掉了。遮罩的关闭由这里自己完成。
+  const forgetBrowser = () => {
+    if (!browseOpen) return;
+    resetBrowser();
+    closeModal();
+    $("browseBtn").focus();
+  };
+  $("modalCloseBtn").addEventListener("click", forgetBrowser);
+  $("modalBackdrop").addEventListener("click", forgetBrowser);
+  // 双击「浏览…」时第二击会落在刚出现的遮罩上。捕获阶段拦下窗口期内的
+  // 遮罩点击，阻止它到达 disposal.js 的通用关闭监听，否则面板一闪即关。
+  document.addEventListener(
+    "click",
+    (event) => {
+      if (!browseOpen || event.target !== $("modalBackdrop")) return;
+      if (Date.now() - browseOpenedAt < DOUBLE_CLICK_GUARD_MS) event.stopPropagation();
+    },
+    true
+  );
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") forgetBrowser();
+  });
   $("rootInput").addEventListener("input", () => setRoot($("rootInput").value));
   $("noHashInput").addEventListener("change", () => {
     // 跳过校验与「按内容核对」互斥：勾上就切到最快模式，避免两个开关互相矛盾
@@ -68,6 +95,178 @@ function renderRecentRoots() {
     node.addEventListener("click", () => setRoot(root));
     wrap.append(node);
   });
+}
+
+// ---------- 文件夹浏览（GET /api/browse） ----------
+
+/** 浏览面板开着时：复位状态、放弃迟到的响应，把焦点还给入口按钮。 */
+let browseOpen = false;
+let browseSeq = 0;
+let browsePath = null;
+let browseOpenedAt = 0;
+/** 打开后这段时间内忽略遮罩点击：双击「浏览…」的第二击会落在刚出现的遮罩上。 */
+const DOUBLE_CLICK_GUARD_MS = 250;
+
+function resetBrowser() {
+  browseOpen = false;
+  browseSeq += 1;
+}
+
+function closeBrowser() {
+  resetBrowser();
+  closeModal();
+  $("browseBtn").focus();
+}
+
+function chooseCurrent(chooseBtn) {
+  if (!browsePath) return;
+  const target = browsePath;
+  resetBrowser();
+  setRoot(target);
+  closeModal();
+  toast(`已选择文件夹：${target}`);
+  $("browseBtn").focus();
+}
+
+function openBrowser() {
+  // 其他确认框开着时不抢占：焦点可能从背景 Tab 到入口按钮
+  if (!$("modal").hidden) return;
+  browseOpen = true;
+  browsePath = null;
+  browseOpenedAt = Date.now();
+  loadBrowse(null);
+}
+
+/**
+ * 加载并渲染浏览面板。path 省略时显示盘符与常用位置。
+ * 每次请求带序号：快速连点下钻时，旧响应不能覆盖新目录。
+ */
+async function loadBrowse(path) {
+  const seq = ++browseSeq;
+  // 首次打开把焦点放在「取消」；层间导航把焦点留在面板里，键盘用户可以继续下钻。
+  const firstOpen = $("modal").hidden;
+  const container = el("div", "browse");
+  container.tabIndex = -1;
+  container.append(el("p", "hint", "正在读取文件夹…"));
+
+  const cancelBtn = el("button", "ghost-btn", "取消");
+  cancelBtn.type = "button";
+  cancelBtn.addEventListener("click", closeBrowser);
+
+  const chooseBtn = el("button", "primary-btn", "选择此文件夹");
+  chooseBtn.type = "button";
+  chooseBtn.disabled = true;
+  chooseBtn.addEventListener("click", () => chooseCurrent(chooseBtn));
+
+  openModal("选择文件夹", [container], [cancelBtn, chooseBtn]);
+  if (firstOpen) cancelBtn.focus();
+
+  let data = null;
+  let error = null;
+  try {
+    data = await api(path ? `/api/browse?path=${encodeURIComponent(path)}` : "/api/browse");
+  } catch (caught) {
+    error = caught;
+  }
+  if (seq !== browseSeq || !browseOpen) return;
+
+  if (error) {
+    renderBrowseError(container, error, chooseBtn);
+    return;
+  }
+  browsePath = data.path || null;
+  chooseBtn.disabled = !browsePath;
+  renderBrowse(container, data);
+  if (!firstOpen) container.focus();
+}
+
+function renderBrowseError(container, error, chooseBtn) {
+  container.replaceChildren();
+  container.append(el("p", "hint error-text", `无法读取文件夹：${error.message}`));
+  if (browsePath) {
+    // 失败时停在最后一次成功的位置，选择按钮仍可用；必须让用户看到会选中什么。
+    container.append(el("p", "hint", `仍可选择上一次成功打开的文件夹：${browsePath}`));
+  }
+  const actions = el("div", "browse-actions");
+  actions.append(button("返回盘符与常用位置", "secondary-btn small", () => loadBrowse(null)));
+  container.append(actions);
+  chooseBtn.disabled = !browsePath;
+}
+
+/** 子目录路径由当前路径 + 名字拼出，不依赖后端 path 字段的具体格式。 */
+function joinPath(base, name) {
+  return `${String(base || "").replace(/[\\/]+$/, "")}\\${name}`;
+}
+
+function browseSection(title, items, onPick) {
+  const section = el("div", "browse-section");
+  section.append(el("h3", null, title));
+  const chips = el("div", "browse-chips");
+  (items || []).forEach((item) => {
+    const node = el("button", "quick-root", item.label);
+    node.type = "button";
+    node.title = item.path;
+    node.addEventListener("click", () => onPick(item.path));
+    chips.append(node);
+  });
+  if (!items || items.length === 0) chips.append(el("span", "hint", "没有可用的位置"));
+  section.append(chips);
+  return section;
+}
+
+function renderBrowse(container, data) {
+  container.replaceChildren();
+
+  const head = el("div", "browse-head");
+  const current = el("code", "browse-current", data.path || "此电脑");
+  current.title = data.path || "";
+  if (!data.path) {
+    head.append(current);
+  } else {
+    // 盘符根（parent 为 null）没有上一级；相对盘符路径 "F:" 是旧后端的残留，
+    // 回传会被解析成服务进程的当前目录，一并当作首屏。
+    const parent = data.parent && !/^[A-Za-z]:$/.test(data.parent) ? data.parent : null;
+    const up = el("button", "secondary-btn small", parent ? "↑ 上一级" : "← 盘符与常用位置");
+    up.type = "button";
+    up.addEventListener("click", () => loadBrowse(parent));
+    head.append(up, current);
+  }
+  container.append(head);
+
+  if (!data.path) {
+    // 首屏：盘符与常用位置，让用户不用打字
+    container.append(browseSection("盘符", data.volumes, (target) => loadBrowse(target)));
+    container.append(browseSection("常用位置", data.places, (target) => loadBrowse(target)));
+    return;
+  }
+
+  if (data.directories.length === 0) {
+    container.append(el("p", "browse-empty", "这个文件夹里没有子文件夹。可以直接选择当前文件夹。"));
+  } else {
+    const list = el("div", "browse-list");
+    data.directories.forEach((dir) => {
+      const target = joinPath(data.path, dir.name);
+      const row = el("button", "browse-row");
+      row.type = "button";
+      row.title = target;
+      row.append(el("span", "browse-name", dir.name));
+      if (dir.skipped) {
+        // 与扫描同一份目录黑名单：这里只提示「默认会跳过」，不禁止进入或选择
+        const tag = el("span", "tag tag-suggest", "默认会跳过");
+        tag.title = dir.skipReason || "";
+        row.append(tag);
+      }
+      row.append(el("span", "browse-go", "›"));
+      row.addEventListener("click", () => loadBrowse(target));
+      list.append(row);
+    });
+    container.append(list);
+  }
+  if (data.truncated) {
+    container.append(
+      el("p", "hint warn-text", "目录太多，只列出了前一部分；可以直接选择当前文件夹，或换一层再找。")
+    );
+  }
 }
 
 // ---------- 进度 ----------

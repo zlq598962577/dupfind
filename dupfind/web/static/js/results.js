@@ -295,6 +295,23 @@ function clusterContains(cluster, path) {
   return cluster.some((file) => file.path.toLowerCase() === key);
 }
 
+/** 一次只定位一个文件：请求期间禁用本次按钮，失败给出后端 message。 */
+async function revealFile(file, trigger) {
+  if (!hasReport()) return;
+  trigger.disabled = true;
+  try {
+    await api("/api/reveal", {
+      method: "POST",
+      body: { reportPath: state.view.reportPath, path: file.path },
+    });
+    toast(`已在资源管理器中定位：${file.name || basename(file.path)}`);
+  } catch (error) {
+    toast(`无法定位：${error.message}`, true);
+  } finally {
+    trigger.disabled = false;
+  }
+}
+
 function buildFileRow(file, role) {
   const row = el("div", `file-row role-${role}`);
   const pathCell = el("div", "file-path");
@@ -311,6 +328,7 @@ function buildFileRow(file, role) {
   meta.append(el("span", "file-cell", formatTime(file.mtime)));
 
   const tools = el("div", "file-tools");
+  tools.append(button("定位", "ghost-btn tiny", (event) => revealFile(file, event.currentTarget)));
   tools.append(button("复制路径", "ghost-btn tiny", () => copyText(file.path)));
 
   row.append(pathCell, meta, tools);
