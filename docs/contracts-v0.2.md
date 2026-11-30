@@ -700,7 +700,7 @@ M6 保护策略未落地前，`current_protection_version()` 用空 soft/scanSki
 | `GET /api/trash?trash=&reportPath=` | 隔离区中心只读快照：`fileCount`/`bytes`/`reclaimableBytes`/`manifestCount`/`batches`（逻辑批次，快照+journal 合并）/`fingerprint`。非法隔离区返回 `reason=trash_invalid` 而不是 500。 |
 | `GET /api/empty/preview?trash=&keepManifests=` | 清空预览：文件数、可释放、逻辑批次、`unregisteredFiles`（未登记文件，默认保留的产品决策留给 UI）、`fingerprint`。纯 GET、零副作用。 |
 | `POST /api/empty` | `{trash, confirm, purgeManifests?, fingerprint?}`。带 `fingerprint` 时**锁内**重算 `TrashFingerprint.same_as`，不一致 → `trash_changed`（预览后别的窗口又移入了文件）。 |
-| `GET /api/restore/preview` | 除既有字段外新增 `trashFingerprint`/`trashFingerprintError`/`manifestSignature`/`restoreId`/`restoreToken`/`restoreTokenError`。`truncated` 现在也包含「状态回填被 `MANIFEST_SCAN_LIMIT` 截断」。 |
+| `GET /api/restore/preview` | 除既有字段外新增 `trashFingerprint`/`trashFingerprintError`/`manifestSignature`/`restoreId`/`restoreToken`/`restoreTokenError`/`restoreTokens`。`restoreTokens` 是 `{skip, rename?}`：同一次预览对**可安全还原的组**（`groupIds - unsafeGroupIds`）签发 skip 令牌；该批存在冲突时额外签发 rename 令牌，二者 `groupIds`/`trash`/指纹相同、`digest` 不同，前端切换「保留两者」无需二次预览。`restoreToken` 仍指向主令牌（skip，或纯冲突批次的 rename）；无可签令牌时为 null 并在 `restoreTokenError` 说明。令牌与 `manifestSignature` 只覆盖 safe 组。`truncated` 现在也包含「状态回填被 `MANIFEST_SCAN_LIMIT` 截断」。 |
 | `POST /api/restore` | 优先走令牌：`{trash, restoreId?, restoreToken}`；锁内重算隔离区身份与 manifest 签名，任何变化 → `restore_changed`。无令牌的旧请求体仍可用（保留旧状态码），但锁内同样重跑组归属校验。 |
 | `POST /api/reveal` | `{reportPath, path}`，只 `explorer /select,<path>`；路径必须属于该报告的结果且 canonical 在扫描根下，不启动文件本身。 |
 | `GET /api/meta`、`GET /api/config` | 新增 `protection` 摘要（`enabled/soft/scanSkip/exempt/builtinVersion/allowOverride:false`），只读、无放行入口。 |

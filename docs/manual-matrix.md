@@ -310,7 +310,7 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 - 已由 `tests/test_restore.py::test_restore_conflict_rename_preserves_both`、`test_move_back_does_not_overwrite_existing_target`、`test_restore_rename_retries_after_target_appears` 覆盖不覆盖已有目标与改名重试。
 - 已由 `tests/test_m3_trash_center.py::test_restore_with_token_restores_selected_group` 覆盖令牌还原选定组。
 - 刷新后导航入口、浏览器 F5 体验与冲突弹窗文案：**需人工执行**。
-- 当前前端还原走 legacy 请求，不使用 restoreToken，见 D8；这是实现差异，不能把令牌测试当成前端已验证。
+- 前端还原已切到 restoreToken 链路（D8 已解决）：预览签发令牌，执行只发 `{trash, restoreId, restoreToken, groupIds}`；预览后变化 → 409/422 提示并刷新。浏览器实测见 D8。
 
 ---
 
@@ -1303,12 +1303,19 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 - 证据：`dupfind/web/static/js/disposal.js::confirmEmpty`；`tests/test_m3_trash_center.py::test_empty_preview_reports_unregistered_files`、`test_empty_preview_is_read_only`、`tests/test_negative_trash.py::test_empty_rejects_fingerprint_after_mtime_change`。
 - 决策：接 `/api/empty/preview` 并在执行时带 fingerprint，或明确接受“restore preview + 后端锁内复核”的降级。
 
-### D8 Web 还原走 legacy 请求，不使用 restoreToken
+### D8 Web 还原已切到 restoreToken 链路（本批已解决，2026-11-30）
 
-- 现状：`disposal.js::confirmRestore` 发送 `{trash, reportPath, groupIds, onConflict, dryRun:false}`，没有 restoreToken；后端 `/api/restore` 仍保留 legacy 路径，令牌路径有单次、指纹、跨盘等测试。
-- 影响：J4 的还原功能可用，但 PLAN M3 的令牌约束（单次、预览后磁盘变化复核）没有在 Web 前端生效；不能用令牌测试证明前端安全。
-- 证据：`tests/test_m3_trash_center.py::test_restore_with_token_restores_selected_group`、`tests/test_negative_restore.py` 多条令牌用例；`dupfind/web/static/js/disposal.js` 的 legacy payload。
-- 决策：前端切到令牌路径，或在验收中明确 legacy 路径仍受后端锁/报告校验保护。
+- 原问题：`disposal.js::confirmRestore` 发送 `{trash, reportPath, groupIds, onConflict, dryRun:false}`，没有 restoreToken；PLAN M3 的令牌约束（单次、预览后磁盘变化复核）在 Web 前端不生效。
+- 现状（已修复）：预览拿到令牌后，执行只发送 `{trash, restoreId, restoreToken, groupIds}`；`trash` 取自 `token.trash.path`，`groupIds` 取自 `token.groupIds`，前端不再自行拼装执行参数。报告或隔离区在预览后变化时，后端返回 409 `restore_changed`/`report_changed`/`preview_required`（或 422 `trash_invalid`），前端提示可读原因并刷新结果、重新打开还原预览。
+- 后端小扩展（契约兼容，不新增错误码）：
+  - `GET /api/restore/preview` 新增 `restoreTokens: {skip, rename?}`——同一次预览对 safe 组签发 skip 令牌；存在冲突时**额外**签发 rename 令牌，使「保留两者」无需二次预览即可执行。
+  - 令牌与 `manifestSignature` 只覆盖 safe 组（`groupIds - unsafeGroupIds`），避免 unsafe 组让整批 409；`preview.restoreToken` 仍指向主令牌（skip，或纯冲突批次的 rename）。
+  - 只有冲突文件、`totalFiles==0` 的批次也签发令牌：隔离区指纹兜底选 `conflicts>0` 的桶。
+- 证据：
+  - 后端：`dupfind/web/server.py::_issue_restore_token`、`restore_preview`；`dupfind/web/disposal.py::_trash_fingerprint_payload`、`build_restore_preview`。
+  - 前端：`dupfind/web/static/js/disposal.js` 的 `confirmRestore`（令牌选择 + `refreshRestoreButton` + `tokenHint`）、`startRestore`、`handleRestoreError`。
+  - 测试：`tests/test_m3_trash_center.py::test_restore_token_covers_only_safe_groups`、`test_restore_preview_issues_rename_token_alongside_skip`、`test_restore_preview_skips_rename_token_without_conflicts`、`test_restore_preview_conflict_only_batch_issues_token`、`test_restore_preview_duplicate_with_conflicts_stays_idempotent`。
+- 浏览器实测（D 盘真实文件系统）：处置一组 → 还原成功；制造同名冲突 → 「保留两者」生成 `<stem>.restored-N<ext>` 且原文件不变；预览后 CLI 改动隔离区 → 409 提示并刷新；从进度框打开还原预览再取消 → 进度框三个按钮完整恢复。
 
 ### D9 三条 strict xfail 缺陷已在本批修复（2026-11-30）
 
