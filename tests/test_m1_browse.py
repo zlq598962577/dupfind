@@ -58,6 +58,34 @@ def test_browse_without_path_returns_volumes_and_places():
     assert isinstance(body["places"], list)
 
 
+def test_browse_drive_root_has_no_parent(tmp_path):
+    """盘符根的 dirname 是 "F:"（相对盘符路径），回传会被解析成服务 cwd。
+
+    契约：盘符根没有可浏览的上一级，parent 必须是 null。否则「上一级」会
+    把用户带进服务进程的工作目录，而不是盘符列表。
+    """
+    from dupfind.web.browse import browse
+
+    root = tmp_path.drive + "\\"
+    body = browse(root)
+    assert body["path"] == root
+    assert body["parent"] is None
+
+
+def test_browse_entry_paths_are_browsable(tree):
+    """``directories[].path`` 必须能原样回传，不能带 ``\\\\?\\`` 扩展前缀。
+
+    ``os.scandir(long_path(...))`` 的 ``entry.path`` 带前缀，直接返回会让
+    下一次 ``/api/browse`` 请求 422，所有客户端都只能自己拼字符串绕过。
+    """
+    from dupfind.web.browse import browse
+
+    for item in browse(str(tree))["directories"]:
+        assert not item["path"].startswith("\\\\?\\")
+        again = browse(item["path"])
+        assert again["path"] == item["path"]
+
+
 def test_browse_truncates(tmp_path, tree):
     from dupfind.web.browse import browse
 
@@ -94,6 +122,13 @@ def test_browse_endpoint_rejects_bad_path(client):
     response = client.get("/api/browse", params={"path": "relative"})
     assert response.status_code == 422
     assert response.json()["detail"]["code"] == "config_invalid"
+
+
+def test_browse_endpoint_drive_root_parent_is_null(client, tmp_path):
+    root = tmp_path.drive + "\\"
+    response = client.get("/api/browse", params={"path": root})
+    assert response.status_code == 200, response.text
+    assert response.json()["parent"] is None
 
 
 @pytest.fixture

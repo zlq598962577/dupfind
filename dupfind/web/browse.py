@@ -166,17 +166,21 @@ def browse(
                         continue
                 except OSError:
                     continue
+                # entry.path 来自 os.scandir(long_path(...))，带 ``\\?\`` 扩展
+                # 前缀；原样返回会让客户端下一次请求被 _validate_directory
+                # 拒绝（422），所有调用方都得自己做字符串拼接。
+                target = ntpath.join(absolute, entry.name)
                 # junction/符号链接会把用户带到目录之外（隔离区、系统目录），
                 # 既不列出也不允许继续下钻。
-                if _is_reparse(entry.path):
+                if _is_reparse(target):
                     continue
                 # 「默认会跳过」必须与扫描的**目录黑名单**同源（.git/node_modules
                 # 等），而不只是 Temp：用户在选文件夹时就该看到哪些不会进扫描。
-                skip = None if inside_skip else _skip_reason(active, entry.path, entry.name)
+                skip = None if inside_skip else _skip_reason(active, target, entry.name)
                 entries.append(
                     {
                         "name": entry.name,
-                        "path": entry.path,
+                        "path": target,
                         "skipped": skip is not None,
                         "skipReason": skip,
                     }
@@ -187,7 +191,9 @@ def browse(
         raise BrowseError(f"无法读取目录: {absolute}") from exc
     entries.sort(key=lambda item: item["name"].lower())
     parent = ntpath.dirname(absolute.rstrip("\\"))
-    if ntpath.normcase(parent) == ntpath.normcase(absolute):
+    # 盘符根（F:\）的 dirname 是 "F:"：它是相对盘符路径，不是可浏览目录，
+    # 回传会被 abspath 解析成服务进程的当前目录。契约上盘符根没有上一级。
+    if not ntpath.isabs(parent) or ntpath.normcase(parent) == ntpath.normcase(absolute):
         parent = None
     return {
         "path": absolute,
