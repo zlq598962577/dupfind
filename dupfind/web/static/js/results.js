@@ -6,7 +6,7 @@ import {
 import { api } from "./api.js";
 import {
   BIG_ITEM_BYTES, DISPOSAL_TEXT, KEEP_TEXT, MAX_BATCH_GROUPS, OTHER_CATEGORIES,
-  PAGE_SIZE, STATUS_TEXT, gateMessage, hasReport, matchesCategory, state,
+  PAGE_SIZE, PROTECTION_TEXT, STATUS_TEXT, gateMessage, hasReport, matchesCategory, state,
 } from "./state.js";
 import { syncSelectionBar } from "./disposal.js";
 import { reloadReport } from "./reports.js";
@@ -77,6 +77,12 @@ function renderOverview() {
     note.append(el("span", "hint", parts.join(" · ")));
     if (state.view.coverage == null) {
       note.append(el("span", "tag tag-suggest", "旧结果没有覆盖记录"));
+    }
+    const protectedGroups = summary.protectedGroups || 0;
+    if (protectedGroups > 0) {
+      const tag = el("span", "tag tag-protect", `${protectedGroups} 组含受保护文件，处置时保留`);
+      tag.title = "受保护文件不会被移动；含受保护簇的组只移走普通副本";
+      note.append(tag);
     }
   }
 
@@ -171,18 +177,70 @@ export function filteredGroups() {
   return sortGroups(groups);
 }
 
-/** 可勾选处置：确认组、至少两个物理簇、未处置/未忽略，且门禁允许清理。 */
 /** 按当前保留策略要移走的文件数；removalCounts 缺失时退回「总数 - 1 个物理簇」。 */
 function removalCountFor(group) {
   const counts = group.removalCounts || {};
   return counts[state.keep] != null ? counts[state.keep] : Math.max(0, group.files.length - 1);
 }
 
+/**
+ * 可勾选处置：确认组、至少两个物理簇、未处置/未忽略，且后端判定可安全处置。
+ *
+ * ``actionable`` / ``movableClusters`` 是后端唯一依据：保护、隔离区、忽略目录、
+ * 硬链接都在里面（M4/M6）。前端**不再自行判断受保护路径** —— 全受保护组的
+ * ``movableClusters`` 为 0，绝不能进入批量清单；混合组仍有可移动的普通簇，
+ * 可以勾选，由后端强制保留受保护簇、只移走普通副本。
+ */
 export function isDisposable(group) {
   if (!state.capabilities || !state.capabilities.canApply) return false;
   const disposalState = group.disposalState || "pending";
   if (disposalState === "handled" || disposalState === "ignored") return false;
-  return group.status === "confirmed" && group.physicalCount >= 2;
+  if (group.status !== "confirmed" || group.physicalCount < 2) return false;
+  // 旧视图没有这些字段时退回物理簇判断，行为与之前一致
+  if (group.actionable === false) return false;
+  const movable = group.movableClusters != null ? group.movableClusters : group.physicalCount;
+  return movable >= 1;
+}
+
+/** 组内受保护文件数；后端字段缺失时按文件逐条数。 */
+function protectedCount(group) {
+  if (group.protectedFiles != null) return group.protectedFiles;
+  return (group.files || []).filter((file) => file.protection).length;
+}
+
+/** 全受保护：有受保护文件且一个可移动的物理簇都没有。 */
+function isFullyProtected(group) {
+  return protectedCount(group) > 0 && group.movableClusters === 0;
+}
+
+/** 后端已判定不能处置的确认组（受保护/隔离区/忽略/硬链接），返回原因。 */
+function blockReasonFor(group) {
+  if (group.status !== "confirmed") return "";
+  if ((group.disposalState || "pending") !== "pending") return "";
+  if (group.actionable !== false) return "";
+  return group.blockReason || "组内没有可安全处置的副本";
+}
+
+/** 受保护文件撞上了哪些保护位置；clusterMeta 的原因文本比枚举更具体。 */
+function protectionSources(group) {
+  const reasons = (group.clusterMeta || []).map((row) => row.protected).filter(Boolean);
+  if (reasons.length === 0) {
+    (group.files || []).forEach((file) => {
+      if (file.protection) reasons.push(PROTECTION_TEXT[file.protection] || "受保护位置");
+    });
+  }
+  return Array.from(new Set(reasons));
+}
+
+/** 受保护文件的解释文案：默认可见的组卡副行与展开后的判定依据共用。 */
+function protectionText(group) {
+  const count = protectedCount(group);
+  const sources = protectionSources(group);
+  const where = sources.length > 0 ? `：${sources.join("、")}` : "";
+  if (isFullyProtected(group) || group.actionable === false) {
+    return `组内 ${count} 个文件位于受保护位置${where}，不会移动，也无法勾选处置。`;
+  }
+  return `组内 ${count} 个文件位于受保护位置${where}，处置时保留，只移走普通副本。`;
 }
 
 export function selectedGroups() {
@@ -190,6 +248,26 @@ export function selectedGroups() {
   // 只算「现在仍可处置」的组：门禁关闭或组已处置/忽略后，残留的 id
   // 不能再撑起操作栏，否则用户点下去只会被后端拒绝。
   return state.view.groups.filter((group) => state.selected.has(group.id) && isDisposable(group));
+}
+
+/**
+ * 视图刷新后把已不可处置的组从选择里摘掉。
+ *
+ * 保护版本、忽略清单、处置状态或门禁都可能让一个组在勾选之后变得不可处置
+ * （例如另一处刚把它忽略）。残留的 id 不能继续撑起操作栏——预览只认
+ * ``selected``，不清理就会把不可处置组发给后端再被跳过。
+ */
+export function pruneUnselectable() {
+  if (!hasReport() || state.selected.size === 0) return;
+  const selectable = new Set(state.view.groups.filter(isDisposable).map((group) => group.id));
+  let dropped = 0;
+  state.selected.forEach((id) => {
+    if (!selectable.has(id)) {
+      state.selected.delete(id);
+      dropped += 1;
+    }
+  });
+  if (dropped > 0) toast(`已取消 ${dropped} 个不可处置的勾选`);
 }
 
 /** 过滤条件变化后把看不见的组从选择里摘掉，绝不处置屏幕外的组。 */
@@ -257,7 +335,7 @@ export function selectFiltered(limit) {
     toast(
       remaining > 0
         ? `剩下的 ${remaining} 组已经都在清单里了`
-        : "当前筛选结果里没有可勾选的组（确认组、未处置、未忽略）"
+        : "当前筛选结果里没有可勾选的组（确认组、未处置、未忽略、无保护拦截）"
     );
   } else if (capped) {
     toast(`已加入 ${added} 组，已达一次 ${MAX_BATCH_GROUPS} 组上限`);
@@ -284,7 +362,19 @@ function fileClusters(group) {
   return group.files.map((file) => [file]);
 }
 
+/**
+ * 「将保留」的路径。
+ *
+ * 含受保护文件的组必须保留受保护簇（``plan_group`` 的强制规则），
+ * ``recommendedKeep`` 与执行同源；只有无保护组才按用户的 keep 策略取
+ * ``keepers``。前端不自行挑选 keeper，也不把受保护文件列进「将移走」。
+ */
 function keepPathFor(group) {
+  if (protectedCount(group) > 0) {
+    if (group.recommendedKeep) return group.recommendedKeep;
+    const meta = (group.clusterMeta || []).find((row) => row.protected);
+    if (meta && Array.isArray(meta.paths) && meta.paths.length > 0) return meta.paths[0];
+  }
   const keepers = group.keepers || {};
   return Object.prototype.hasOwnProperty.call(keepers, state.keep) ? keepers[state.keep] : null;
 }
@@ -319,6 +409,11 @@ function buildFileRow(file, role) {
   code.title = file.path;
   pathCell.append(code);
   const tags = el("div", "file-tags");
+  if (file.protection) {
+    const tag = el("span", "tag tag-protect", "受保护，将保留");
+    tag.title = PROTECTION_TEXT[file.protection] || "受保护位置";
+    tags.append(tag);
+  }
   if (file.shared) tags.append(el("span", "tag tag-shared", "硬链接"));
   if (file.unstable) tags.append(el("span", "tag tag-unstable", "不稳定"));
   if (tags.children.length > 0) pathCell.append(tags);
@@ -355,7 +450,10 @@ function buildGroupCard(group) {
   head.type = "button";
   head.setAttribute("aria-expanded", state.openGroups.has(group.id) ? "true" : "false");
 
-  if (isDisposable(group)) {
+  const protectedN = protectedCount(group);
+  const disposable = isDisposable(group);
+  const blockReason = blockReasonFor(group);
+  if (disposable) {
     const check = el("input", "group-check");
     check.type = "checkbox";
     check.checked = state.selected.has(group.id);
@@ -366,6 +464,14 @@ function buildGroupCard(group) {
       card.classList.toggle("selected", check.checked);
     });
     head.append(check);
+  } else if (protectedN > 0 && group.status === "confirmed" && disposalState === "pending") {
+    // 受保护导致的不可勾选：保留复选框但禁用，用户能看出「这一组本来有处置入口」。
+    const check = el("input", "group-check group-check-disabled");
+    check.type = "checkbox";
+    check.disabled = true;
+    check.title = blockReason || "组内含受保护文件，不可勾选";
+    check.setAttribute("aria-label", `第 ${group.id} 组不可勾选：${check.title}`);
+    head.append(check);
   } else {
     head.append(el("span", "group-check-spacer"));
   }
@@ -374,6 +480,11 @@ function buildGroupCard(group) {
   head.append(el("span", "tag tag-category", state.categoryLabels[group.category] || group.category));
   if (disposalState !== "pending") {
     head.append(el("span", `badge badge-${disposalState}`, DISPOSAL_TEXT[disposalState] || disposalState));
+  }
+  if (protectedN > 0) {
+    const tag = el("span", "tag tag-protect", isFullyProtected(group) ? "全受保护" : `受保护 · ${protectedN}`);
+    tag.title = protectionText(group);
+    head.append(tag);
   }
 
   const keepPath = keepPathFor(group);
@@ -385,21 +496,30 @@ function buildGroupCard(group) {
     : `${group.files.length} 个文件 · 每个 ${formatBytes(group.size)}`;
   main.append(el("span", "group-title", title));
   const sub = el("span", "group-sub");
-  if (keepPath) {
-    sub.append(document.createTextNode(`保留 ${keepName} · 移走 ${removals} 份 · `));
+  if (blockReason) {
+    // 未展开也要能看到「为什么不能勾选」，而不是只给一个灰色复选框
+    sub.append(el("span", "group-block", `不可处置：${blockReason}`));
+  } else {
+    // 已处置 / 已忽略的组不再承诺「移走 N 份」，否则展开后写「将移走 0 份」会自相矛盾
+    if (keepPath && disposalState === "pending") {
+      sub.append(document.createTextNode(`保留 ${keepName} · 移走 ${removals} 份 · `));
+    }
+    sub.append(el("span", "save" + (group.savingsBytes > 0 ? "" : " zero"), `可释放 ${formatBytes(group.savingsBytes)}`));
+    if (protectedN > 0) {
+      sub.append(el("span", "protect-note", " · 受保护文件将保留"));
+    }
   }
-  sub.append(el("span", "save" + (group.savingsBytes > 0 ? "" : " zero"), `可释放 ${formatBytes(group.savingsBytes)}`));
   main.append(sub);
   head.append(main);
 
   const metrics = el("span", "group-metrics");
   [
     ["大小", formatBytes(group.size)],
-    ["可节省", formatBytes(group.savingsBytes)],
+    ["可节省", blockReason ? "—" : formatBytes(group.savingsBytes)],
   ].forEach(([label, value]) => {
     const metric = el("span", "metric");
     metric.append(el("span", "metric-label", label));
-    metric.append(el("span", "metric-value" + (label === "可节省" ? " save" : ""), value));
+    metric.append(el("span", "metric-value" + (label === "可节省" && !blockReason ? " save" : ""), value));
     metrics.append(metric);
   });
   head.append(metrics);
@@ -438,35 +558,65 @@ function buildGroupCard(group) {
 function buildEvidence(group, keepPath) {
   const wrap = el("div", "evidence");
   wrap.append(el("span", "evidence-text", evidenceText(group)));
-  if (keepPath) {
+  if (keepPath && protectedCount(group) === 0) {
     wrap.append(el("span", "evidence-keep", `按「${KEEP_TEXT[state.keep]}」保留：${keepPath}`));
   }
+  if (protectedCount(group) > 0) {
+    wrap.append(el("span", "evidence-protect", protectionText(group)));
+    if (keepPath && !blockReasonFor(group)) {
+      wrap.append(el("span", "evidence-keep", `保留受保护文件：${keepPath}`));
+    }
+  }
   return wrap;
+}
+
+/** 与后端 clusterMeta 对齐，找出被标记为受保护的物理簇（不自己判断路径）。 */
+function protectedClusterOf(group, clusters) {
+  const meta = (group.clusterMeta || []).find((row) => row.protected);
+  if (!meta) return null;
+  const paths = new Set((meta.paths || []).map((path) => path.toLowerCase()));
+  return clusters.find((cluster) => cluster.some((file) => paths.has(file.path.toLowerCase()))) || null;
 }
 
 /** 并排「将保留 / 将移走」；硬链接整簇一起展示。 */
 function buildSideBySide(group, keepPath) {
   const clusters = fileClusters(group);
-  const keep = clusters.find((cluster) => clusterContains(cluster, keepPath)) || clusters[0] || [];
+  const protectedN = protectedCount(group);
+  // 受保护组必须保留受保护簇：推荐保留与执行同源；找不到时退回路径匹配。
+  let keep = protectedN > 0 ? protectedClusterOf(group, clusters) : null;
+  if (!keep) keep = clusters.find((cluster) => clusterContains(cluster, keepPath)) || clusters[0] || [];
   const others = clusters.filter((cluster) => cluster !== keep);
+  const blocked = group.actionable === false;
+  const suppressed = group.disposalState === "handled" || group.disposalState === "ignored";
 
   const wrap = el("div", "compare");
   const left = el("div", "compare-col keep");
-  left.append(el("h4", null, `将保留（${keep.length} 个路径）`));
-  keep.forEach((file) => left.append(buildFileRow(file, "keep")));
-  if (keep.length === 0) left.append(el("p", "hint", "没有可保留的文件。"));
+  // 不可处置的组没有 keeper：列出全部文件让用户看到组内还有什么，
+  // 而不是拿一个「推荐保留」却根本不会执行。
+  const keepFiles = blocked ? clusters.flat() : keep;
+  left.append(el("h4", null, blocked
+    ? "组内文件（不会移动）"
+    : protectedN > 0
+      ? `将保留（受保护 · ${keep.length} 个路径）`
+      : `将保留（${keep.length} 个路径）`));
+  keepFiles.forEach((file) => left.append(buildFileRow(file, "keep")));
+  if (keepFiles.length === 0) left.append(el("p", "hint", "没有可保留的文件。"));
 
   const right = el("div", "compare-col remove");
-  const removable = group.disposalState === "handled" ? [] : others;
+  const removable = blocked || suppressed ? [] : others;
   // 后端视图没有 fileId，这里只能一文件一簇；数量以后端 removalCounts 为准，
   // 否则「移走 1 份」的卡片展开后写「2 个物理簇」会自相矛盾。
-  right.append(el("h4", null, `将移走（${removalCountFor(group)} 份）`));
+  right.append(el("h4", null, `将移走（${blocked ? 0 : removalCountFor(group)} 份）`));
   removable.forEach((cluster) => cluster.forEach((file) => right.append(buildFileRow(file, "remove"))));
   if (group.files.some((file) => file.shared)) {
     right.append(el("p", "hint", "标「硬链接」的路径与保留项是同一份数据，不会单独占用空间。"));
   }
   if (removable.length === 0) {
-    right.append(el("p", "hint", group.disposalState === "handled" ? "这一组已经处置过了。" : "没有可移走的副本。"));
+    let hint = "没有可移走的副本。";
+    if (group.disposalState === "handled") hint = "这一组已经处置过了。";
+    else if (group.disposalState === "ignored") hint = "该组已被忽略，不会处置。";
+    else if (blocked) hint = group.blockReason || "没有可安全移走的副本。";
+    right.append(el("p", "hint", hint));
   }
   wrap.append(left, right);
   return wrap;
@@ -482,9 +632,12 @@ function buildGroupFooter(group, disposalState) {
   } else if (group.status === "shared") {
     note.textContent = "该组为硬链接，不占用额外空间，无需处置。";
   } else if (!isDisposable(group) && group.status === "confirmed") {
-    note.textContent = state.capabilities && !state.capabilities.canApply
-      ? "当前结果不可清理（见顶部提示）。"
-      : "该组没有可移动的重复文件（硬链接或不稳定），无需处置。";
+    const reason = blockReasonFor(group);
+    note.textContent = reason
+      ? `该组不可处置：${reason}`
+      : state.capabilities && !state.capabilities.canApply
+        ? "当前结果不可清理（见顶部提示）。"
+        : "该组没有可移动的重复文件（硬链接或不稳定），无需处置。";
   }
   if (note.textContent) wrap.append(note);
 
@@ -580,6 +733,8 @@ function renderEmpty(empty) {
 export function renderResults() {
   const list = $("groupList");
   list.replaceChildren();
+  // 每次重绘先对齐选择：报告刷新/忽略/处置后，已选组可能已经不可处置
+  pruneUnselectable();
   renderOverview();
   renderBanners();
 

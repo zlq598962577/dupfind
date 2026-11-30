@@ -12,6 +12,12 @@ export const PROGRAM_CATEGORIES = new Set(["code", "config", "program"]);
 export const OTHER_CATEGORIES = new Set(["archive", "installer", "font", "other"]);
 
 export const STATUS_TEXT = { confirmed: "确认", suspect: "疑似", shared: "硬链接" };
+/** 保护类别（后端 files[].protection 的稳定枚举）→ 用户能理解的标签。 */
+export const PROTECTION_TEXT = {
+  hard: "系统保护",
+  soft: "程序数据保护",
+  program_data: "程序数据目录",
+};
 export const PHASE_TEXT = {
   scanning: "查看文件夹",
   grouping: "整理候选",
