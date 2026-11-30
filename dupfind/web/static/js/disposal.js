@@ -720,12 +720,37 @@ export function restoreReportScope() {
 
 // ---------- 清空 ----------
 
+/** Windows 路径比较：大小写不敏感、统一反斜杠、去掉尾部分隔符。 */
+function pathKey(path) {
+  return String(path || "").replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+}
+
+/** 把 /api/trash 的逻辑批次按 manifest 的 report 分成三类。 */
+function emptyBatchBuckets(center) {
+  const reportKey = state.view ? pathKey(state.view.reportPath) : "";
+  const own = [];
+  const other = [];
+  const unscoped = [];
+  const batches = center && Array.isArray(center.batches) ? center.batches : [];
+  batches.forEach((batch) => {
+    if (!batch.report) unscoped.push(batch);
+    else if (reportKey && pathKey(batch.report) === reportKey) own.push(batch);
+    else other.push(batch);
+  });
+  return { own, other, unscoped };
+}
+
+function actionsOf(batches) {
+  return batches.reduce((sum, batch) => sum + (batch.actions || 0), 0);
+}
+
 /**
  * 清空确认：给事实，用「按钮 + 勾选」，不要求输入 DELETE（产品已拍板）。
  *
- * 数字来自 /api/restore/preview，只覆盖「本结果可还原的文件」；清空会连同
- * 未登记文件与其他结果的批次一起删除，而那些不在这个数字里。所以这里
- * 必须把口径写清楚，绝不把它当成「隔离区总大小」。
+ * 数字来自 /api/empty/preview（文件系统口径）：清空删的是隔离区里的全部
+ * payload，包括未登记文件与其他结果的批次。主数字是唯一空间口径
+ * （可释放），批次归属另取 /api/trash 的逻辑批次按 manifest 的 report 分类。
+ * 「本结果可还原」不在这里出现：它只是全量的子集，不能冒充清空范围。
  */
 export async function confirmEmpty(trash) {
   const target = trash || trashForView();
@@ -734,43 +759,88 @@ export async function confirmEmpty(trash) {
     return;
   }
   $("progressModal").hidden = true;
+
   let facts = null;
+  let factsError = null;
   try {
-    facts = await api(`/api/restore/preview?reportPath=${encodeURIComponent(state.view ? state.view.reportPath : "")}&trash=${encodeURIComponent(target)}`);
+    const params = new URLSearchParams({ trash: target, keepManifests: "true" });
+    facts = await api(`/api/empty/preview?${params.toString()}`);
+  } catch (error) {
+    factsError = error.message;
+  }
+  // 批次归属只用于分区展示；取不到不影响主数字，但会如实提示
+  let center = null;
+  try {
+    center = await api(`/api/trash?trash=${encodeURIComponent(target)}`);
   } catch (ignored) {
-    facts = null;
+    center = null;
   }
 
   const nodes = [];
   nodes.push(el("p", "danger-lead", "清空隔离区会永久删除其中全部文件，不会进入 Windows 回收站，也无法恢复。"));
   nodes.push(previewRow("隔离区", target));
 
-  const summary = el("div", "preview-summary danger");
-  const files = facts ? facts.totalFiles || 0 : 0;
-  const bytes = facts ? facts.totalBytes || 0 : 0;
-  summary.append(el("strong", null, `本结果可还原 ${files} 个文件`));
-  summary.append(el("span", "preview-big", `${formatBytes(bytes)}`));
-  nodes.push(summary);
-  if (facts) {
-    nodes.push(
-      previewRow("统计口径", "本结果可还原的文件（按隔离区记录逐条核对），不是隔离区总大小")
-    );
-    if (facts.totalOtherReportManifests) {
+  if (!facts) {
+    nodes.push(el("p", "hint error-text", `无法预览清空：${factsError || "未知错误"}`));
+    nodes.push(el("p", "hint", "看不到将删除多少文件时不允许清空。请稍后重试，或用 CLI 检查隔离区。"));
+  } else {
+    const files = facts.fileCount || 0;
+    const summary = el("div", "preview-summary danger");
+    summary.append(el("strong", null, `将永久删除 ${files} 个文件`));
+    summary.append(el("span", "preview-big", `释放 ${facts.reclaimableText || formatBytes(facts.reclaimableBytes || 0)}`));
+    nodes.push(summary);
+    nodes.push(previewRow("统计口径", "隔离区全量：按文件系统枚举，清空删除的就是这些文件"));
+
+    const buckets = emptyBatchBuckets(center);
+    const batchLine = (items) =>
+      items.length ? `${items.length} 份批次 · ${actionsOf(items)} 个动作记录` : "0 份";
+    const block = el("div", "preview-block");
+    block.append(el("h3", null, "清空会删掉哪些东西"));
+    const table = el("div", "preview-table");
+    [
+      ["可归属本结果的批次", center ? batchLine(buckets.own) : "无法读取批次信息"],
+      ["其他结果的批次", center ? batchLine(buckets.other) : "无法读取批次信息"],
+      ["未登记文件", `${facts.unregisteredFiles || 0} 个 · ${formatBytes(facts.unregisteredBytes || 0)}`],
+    ].forEach(([label, value]) => {
+      const line = el("div", "preview-line");
+      line.append(el("span", "preview-key", label));
+      line.append(el("span", "preview-num", value));
+      table.append(line);
+    });
+    if (buckets.unscoped.length) {
+      const line = el("div", "preview-line");
+      line.append(el("span", "preview-key", "无法归属的批次"));
+      line.append(el("span", "preview-num", `${buckets.unscoped.length} 份（旧记录或缺少报告路径）`));
+      table.append(line);
+    }
+    block.append(table);
+    nodes.push(block);
+
+    if (buckets.own.length) {
       nodes.push(
-        previewRow("其他结果批次", `${facts.totalOtherReportManifests} 份，会被一并删除`)
+        el("p", "hint warn-text", `属于本结果的 ${buckets.own.length} 份批次记录也会随清空一并删除；之后只能重新扫描。`)
       );
     }
-    if (facts.truncated) {
-      nodes.push(el("p", "hint error-text", "隔离区记录超出统计上限，上面的数字只是下限；建议用 CLI 清空。"));
+    if (!center) {
+      nodes.push(el("p", "hint warn-text", "无法读取批次归属，上面的批次分类不可用；文件总数与未登记文件数仍然有效。"));
     }
-  } else {
-    nodes.push(el("p", "hint warn-text", "无法读取隔离区记录，下面的数字不可用。"));
-  }
-  const otherBatches = facts ? facts.totalOtherReportManifests || 0 : 0;
-  if (files > 0 || otherBatches > 0) {
-    nodes.push(
-      el("p", "hint warn-text", "隔离区里没有处置记录的文件（未登记文件）以及无法归属到本结果的文件，同样会被永久删除，且不在上面的数字里。")
-    );
+    if (facts.truncated) {
+      nodes.push(
+        el("p", "hint error-text", "隔离区文件数超过 Web 统计上限，上面的数字只是下限，无法安全清空；请按页面提示用 CLI 分批处理。")
+      );
+    } else if (facts.fingerprintError) {
+      nodes.push(
+        el("p", "hint warn-text", `清空指纹不可用（${facts.fingerprintError}）：执行前无法复核隔离区是否又发生了变化。`)
+      );
+    }
+
+    // 逻辑大小与物理占用只进折叠的技术详情，不作为界面承诺（产品口径）
+    const tech = el("details", "preview-block");
+    tech.append(el("summary", "hint", "技术详情"));
+    tech.append(previewRow("逻辑大小", formatBytes(facts.logicalBytes || 0)));
+    tech.append(previewRow("物理占用", formatBytes(facts.bytes || 0)));
+    if (facts.skippedLinks) tech.append(previewRow("跳过链接", `${facts.skippedLinks} 个（不跟随，避免越界删除）`));
+    nodes.push(tech);
   }
 
   const ack = el("label", "ack-row");
@@ -781,18 +851,23 @@ export async function confirmEmpty(trash) {
   ack.append(ackInput, ackText);
   nodes.push(ack);
 
+  const blocked = !facts || Boolean(facts.truncated);
   const cancel = button("取消", "ghost-btn", closeModal);
-  const go = el("button", "primary-btn danger", "永久删除隔离区内容");
+  const go = el("button", "primary-btn danger", facts ? `永久删除 ${facts.fileCount || 0} 个文件` : "永久删除隔离区内容");
   go.type = "button";
   go.disabled = true;
   ackInput.addEventListener("change", () => {
-    go.disabled = !ackInput.checked;
+    go.disabled = !ackInput.checked || blocked;
   });
   go.addEventListener("click", async () => {
+    if (!facts || facts.truncated) return;
     closeModal();
     showProgressModal("empty");
     try {
-      const task = await api("/api/empty", { method: "POST", body: { trash: target, confirm: true } });
+      const body = { trash: target, confirm: true };
+      // 带指纹让后端在锁内复核：预览之后别的窗口又移入/还原了文件时拒绝清空
+      if (facts.fingerprint) body.fingerprint = facts.fingerprint;
+      const task = await api("/api/empty", { method: "POST", body });
       state.disposalTaskId = task.id;
       renderDisposalProgress(task);
       pollDisposal(task.id);
