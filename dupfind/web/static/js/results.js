@@ -79,6 +79,12 @@ function renderOverview() {
     if (state.view.coverage == null) {
       note.append(el("span", "tag tag-suggest", "旧结果没有覆盖记录"));
     }
+    const protectedGroups = summary.protectedGroups || 0;
+    if (protectedGroups > 0) {
+      const tag = el("span", "tag tag-protect", `${protectedGroups} 组含受保护文件，处置时保留`);
+      tag.title = "受保护文件不会被移动；含受保护簇的组只移走普通副本";
+      note.append(tag);
+    }
   }
 
   const chips = $("typeChips");
@@ -212,14 +218,15 @@ function blockReasonFor(group) {
   return group.blockReason || "组内没有可安全处置的副本";
 }
 
-/** 受保护文件撞上了哪些保护位置；clusterMeta 的原因文本比枚举更具体。 */
+/** 受保护文件撞上了哪些保护位置；两个来源都是枚举码，必须翻成中文。 */
 function protectionSources(group) {
-  const reasons = (group.clusterMeta || []).map((row) => row.protected).filter(Boolean);
-  if (reasons.length === 0) {
+  const codes = (group.clusterMeta || []).map((row) => row.protected).filter(Boolean);
+  if (codes.length === 0) {
     (group.files || []).forEach((file) => {
-      if (file.protection) reasons.push(PROTECTION_TEXT[file.protection] || "受保护位置");
+      if (file.protection) codes.push(file.protection);
     });
   }
+  const reasons = codes.map((code) => PROTECTION_TEXT[code] || "受保护位置");
   return Array.from(new Set(reasons));
 }
 
@@ -540,6 +547,11 @@ function buildFileRow(file, role) {
   code.title = file.path;
   pathCell.append(code);
   const tags = el("div", "file-tags");
+  if (file.protection) {
+    const tag = el("span", "tag tag-protect", "受保护，将保留");
+    tag.title = PROTECTION_TEXT[file.protection] || "受保护位置";
+    tags.append(tag);
+  }
   if (file.shared) tags.append(el("span", "tag tag-shared", "硬链接"));
   if (file.unstable) tags.append(el("span", "tag tag-unstable", "不稳定"));
   if (tags.children.length > 0) pathCell.append(tags);
