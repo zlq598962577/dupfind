@@ -1,7 +1,7 @@
 /* 处置流程：清理清单抽屉、预览弹窗、计划令牌、409 重预览、进度、还原与清空确认。 */
 
 import {
-  $, el, button, toast, formatBytes, formatDuration,
+  $, el, button, toast, formatBytes, formatDuration, basename,
   openModal, closeModal, openDrawer, closeDrawer, previewRow, previewTable,
 } from "./dom.js";
 import { api, isStalePlan, PREVIEW_REQUIRED, GATE_CODES } from "./api.js";
@@ -9,7 +9,7 @@ import {
   DISPOSAL_PHASE_TEXT, DISPOSAL_TITLE_TEXT, KEEP_TEXT, MAX_BATCH_GROUPS,
   POLL_INTERVAL, gateMessage, hasReport, state, trashErrorForView, trashForView,
 } from "./state.js";
-import { selectionStats, selectedGroups } from "./results.js";
+import { freedForGroup, keeperInfoFor, selectionStats, selectedGroups } from "./results.js";
 import { reloadReport } from "./reports.js";
 
 // 从处置进度框打开还原确认框时，取消后要把进度框（含「清空隔离区」）还回去
@@ -47,10 +47,16 @@ export function renderDrawer() {
   }
   groups.forEach((group) => {
     const row = el("div", "drawer-row");
-    const keepPath = (group.keepers || {})[state.keep] || null;
+    // 与预览/执行同一口径：逐组改选优先，其次全局策略，最后服务端推荐。
+    const keeper = keeperInfoFor(group);
     const main = el("div", "drawer-row-main");
-    main.append(el("span", "drawer-row-title", `${group.files.length} 个文件 · ${formatBytes(group.size)} · 可释放 ${formatBytes(group.savingsBytes)}`));
-    if (keepPath) main.append(el("code", "drawer-row-keep", `保留 ${keepPath}`));
+    main.append(el("span", "drawer-row-title", `${group.files.length} 个文件 · ${formatBytes(group.size)} · 可释放 ${formatBytes(freedForGroup(group))}`));
+    if (keeper.path) {
+      main.append(el("code", "drawer-row-keep", `保留 ${keeper.path}${keeper.explicit ? "（逐组改选）" : ""}`));
+      if (keeper.clusterPaths.length > 1) {
+        main.append(el("span", "hint", `同一份数据还有 ${keeper.clusterPaths.length - 1} 个路径，整簇一起保留`));
+      }
+    }
     row.append(main);
     row.append(
       button("移出", "ghost-btn small", () => {
@@ -85,9 +91,10 @@ export function renderDrawer() {
 
 export async function previewDisposal() {
   if (!hasReport()) return;
-  const ids = Array.from(state.selected);
-  if (ids.length === 0) return;
-  if (ids.length > MAX_BATCH_GROUPS) {
+  // 与抽屉/操作栏同一集合：只处置此刻仍可处置的勾选，残留 id 不进预览。
+  const groups = selectedGroups();
+  if (groups.length === 0) return;
+  if (groups.length > MAX_BATCH_GROUPS) {
     toast(`一次最多 ${MAX_BATCH_GROUPS} 组，请分批处理`, true);
     return;
   }
@@ -95,13 +102,22 @@ export async function previewDisposal() {
     toast(gateMessage() || "当前结果不能预览处置", true);
     return;
   }
+  // 逐组改选以 items 形状发给后端（M4）：没改选的组只发 groupId，
+  // 保留项仍由服务端按全局策略与保护规则决定，前端不重复推导。
+  const items = groups.map((group) => {
+    const item = { groupId: group.id };
+    const chosen = state.keeperChoices.get(group.id);
+    if (chosen) item.keepPath = chosen;
+    return item;
+  });
+  const changedCount = groups.filter((group) => state.keeperChoices.has(group.id)).length;
   $("actionPreviewBtn").disabled = true;
   try {
     const preview = await api("/api/apply/preview", {
       method: "POST",
       body: {
         reportPath: state.view.reportPath,
-        groupIds: ids,
+        items,
         keep: state.keep,
         trash: trashForView(),
         minSavings: $("minSavingsInput").value.trim() || "0",
@@ -113,7 +129,7 @@ export async function previewDisposal() {
     const plan = preview.planId && preview.planToken
       ? { planId: preview.planId, planToken: preview.planToken }
       : null;
-    showPreview(preview, plan);
+    showPreview(preview, plan, { changedCount });
   } catch (error) {
     toast(`无法生成预览：${error.message}`, true);
   } finally {
@@ -122,7 +138,82 @@ export async function previewDisposal() {
   }
 }
 
-function showPreview(preview, plan) {
+/**
+ * 逐组明细：每组保留哪一份、移走哪些文件、释放多少、为什么跳过。
+ *
+ * 内容在展开时才建 DOM：100 组 × 上百个待移动路径全量渲染会让弹窗卡顿，
+ * 而 summary 已给出 keeper 与数量，够用户先扫一遍。
+ */
+function buildPreviewGroups(preview) {
+  const rows = Array.isArray(preview.groups) ? preview.groups : [];
+  if (rows.length === 0) return null;
+  const block = el("div", "preview-block");
+  const head = el("div", "preview-groups-head");
+  head.append(el("h3", null, `逐组明细（${rows.length}）`));
+  head.append(el("span", "hint", "点开核对每组保留哪一份、将移走哪些文件"));
+  block.append(head);
+
+  const list = el("div", "preview-groups");
+  rows.forEach((row, index) => {
+    const item = el("details", "preview-group");
+    const summary = el("summary", "preview-group-head");
+    summary.append(el("span", "preview-group-id", `#${row.groupId}`));
+    if (row.skipped) {
+      summary.append(el("span", "preview-group-skip", `跳过：${row.skippedReason || row.skipped}`));
+      item.append(summary);
+      list.append(item);
+      return;
+    }
+    summary.append(el("span", "preview-group-keep", `保留 ${basename(row.keepPath || "") || "—"}`));
+    summary.append(
+      el("span", "preview-group-num", `移走 ${row.filesToMove} 个 · 释放 ${row.freedText || formatBytes(row.freedBytes)}`)
+    );
+    item.append(summary);
+    item.addEventListener("toggle", () => {
+      if (!item.open || item.dataset.rendered) return;
+      item.dataset.rendered = "1";
+      item.append(buildPreviewGroupBody(row));
+    });
+    // 前两组默认展开：既不淹没弹窗，也让用户一眼看到明细长什么样。
+    // 展开内容同步建好，不依赖 toggle 事件在初始 open 时一定触发。
+    if (index < 2) {
+      item.open = true;
+      item.dataset.rendered = "1";
+      item.append(buildPreviewGroupBody(row));
+    }
+    list.append(item);
+  });
+  block.append(list);
+  return block;
+}
+
+function buildPreviewGroupBody(row) {
+  const body = el("div", "preview-group-body");
+  const keepPaths = Array.isArray(row.keepPaths) && row.keepPaths.length ? row.keepPaths : row.keepPath ? [row.keepPath] : [];
+  body.append(el("h4", "preview-group-sub", keepPaths.length > 1 ? `保留（${keepPaths.length} 个路径 · 同一份数据）` : "保留"));
+  const keepList = el("div", "preview-file-list");
+  keepPaths.forEach((path) => {
+    const line = el("div", "preview-file preview-file-keep");
+    line.append(el("code", "preview-file-path", path));
+    keepList.append(line);
+  });
+  body.append(keepList);
+
+  const removals = Array.isArray(row.removals) ? row.removals : [];
+  body.append(el("h4", "preview-group-sub", `将移走（${removals.length} 个文件）`));
+  const removalList = el("div", "preview-file-list");
+  removals.forEach((removal) => {
+    const line = el("div", "preview-file");
+    line.append(el("code", "preview-file-path", removal.path));
+    line.append(el("span", "preview-file-size", formatBytes(removal.size)));
+    removalList.append(line);
+  });
+  if (removals.length === 0) removalList.append(el("p", "hint", "没有待移动的文件。"));
+  body.append(removalList);
+  return body;
+}
+
+function showPreview(preview, plan, extras) {
   const nodes = [];
   const summary = el("div", "preview-summary");
   summary.append(el("strong", null, `${preview.groupCount} 组 · ${preview.fileCount} 个文件`));
@@ -130,6 +221,10 @@ function showPreview(preview, plan) {
   nodes.push(summary);
 
   nodes.push(previewRow("保留策略", KEEP_TEXT[preview.keepMode] || preview.keepMode));
+  const changedCount = (extras && extras.changedCount) || 0;
+  if (changedCount > 0) {
+    nodes.push(previewRow("逐组改选", `${changedCount} 组（下方逐组明细列出实际保留项）`));
+  }
   nodes.push(previewRow("隔离区", preview.trash));
   nodes.push(previewRow("说明", "文件先移入隔离区，磁盘空间要清空隔离区后才释放"));
   if (preview.estimatedSeconds > 0) {
@@ -156,23 +251,13 @@ function showPreview(preview, plan) {
     nodes.push(block);
   }
 
+  // 逐组明细（D5）：keeper / removals / freed / skipped 全部来自预览响应，
+  // 与计划令牌同源。这里替代旧的「前 12 组跳过」摘要，完整列出每一组。
+  const groupsBlock = buildPreviewGroups(preview);
+  if (groupsBlock) nodes.push(groupsBlock);
+
   nodes.push(previewTable("按目录", preview.byDirectory, "directory"));
   nodes.push(previewTable("按扩展名", preview.byExtension, "extension"));
-
-  if (preview.skipped && preview.skipped.length > 0) {
-    const block = el("div", "preview-block");
-    block.append(el("h3", null, `未纳入处置的组（${preview.skipped.length}）`));
-    const table = el("div", "preview-table");
-    preview.skipped.slice(0, 12).forEach((item) => {
-      const line = el("div", "preview-line");
-      line.append(el("span", "preview-key", `#${item.groupId}`));
-      line.append(el("span", "preview-num", item.reason));
-      table.append(line);
-    });
-    if (preview.skipped.length > 12) table.append(el("p", "hint", `…… 另有 ${preview.skipped.length - 12} 组`));
-    block.append(table);
-    nodes.push(block);
-  }
 
   const foot = [button("取消", "ghost-btn", closeModal)];
 
@@ -475,6 +560,11 @@ async function finishDisposal(task) {
   if (task.kind === "apply") {
     if (movedAnything) toast(`已移动 ${task.movedFiles} 个文件到隔离区（清空后才释放空间）`);
     state.selected.clear();
+    // 本次批次已执行完：逐组改选随之作废，否则还原后还会带着一批用户
+    // 早已忘记的选择，下一次预览就按旧 keeper 走。
+    (task.handledGroupIds || []).concat(task.partialGroupIds || []).forEach((id) => {
+      state.keeperChoices.delete(id);
+    });
     if (state.view) {
       await reloadReport({ keepFilters: true });
       if (task.remainingGroupIds && task.remainingGroupIds.length > 0) {
