@@ -184,8 +184,10 @@ def test_empty_rejects_fingerprint_mismatch_before_deleting(client, report_path,
     _apply_all(client, report_path, trash)
     preview = client.get("/api/empty/preview", params={"trash": str(trash)}).json()
 
-    # 预览之后又移入一个文件：指纹必须变化，清空被拒，磁盘零变化
-    late = trash / "C" / "late.bin"
+    # 预览之后又移入一个文件：指纹必须变化，清空被拒，磁盘零变化。
+    # 隔离区布局是 <trash>/<盘符>/<原路径>，盘符取实际临时目录所在盘，
+    # 不能写死 "C"（在 F: 盘跑测试会直接 FileNotFoundError）。
+    late = trash / tmp_path.drive[:1].upper() / "late.bin"
     late.write_bytes(b"q" * SIZE)
     before = sorted(str(path) for path in trash.rglob("*"))
 
@@ -297,7 +299,7 @@ def test_restore_token_survives_unrelated_payload_change(client, report_path, da
     _apply_all(client, report_path, trash)
     body = _restore_preview(client, report_path, trash, groupIds=[1]).json()
 
-    (trash / "C" / "unrelated.bin").write_bytes(b"u" * SIZE)
+    (trash / data.drive[:1].upper() / "unrelated.bin").write_bytes(b"u" * SIZE)
 
     response = client.post(
         "/api/restore",
