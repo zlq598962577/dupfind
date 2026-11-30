@@ -15,3 +15,5 @@ dupfind-ignore.json
 .screenshots/
 dupfind-report.json
 .pytest-tmp-*/
+# 会话/工具用 --basetemp 落进仓库时的下划线写法（并行测试会话会用到）
+.pytest_tmp_*/
