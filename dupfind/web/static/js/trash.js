@@ -17,22 +17,23 @@ const REASON_TEXT = {
   trash_invalid: "这个目录不是 dupfind 的隔离区（缺少身份标记或记录不合法），拒绝处理。",
 };
 
-let refreshing = false;
+let refreshSeq = 0;
 
 /** Windows 路径比较：大小写不敏感、统一反斜杠、去掉尾部分隔符。 */
 function pathKey(path) {
   return String(path || "").replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
 }
 
-function currentReportKey() {
-  return state.view ? pathKey(state.view.reportPath) : "";
+/** 后端 `_manifest_report_key` 只接受绝对盘符路径；相对路径的旧记录无从归属。 */
+function isAbsoluteReportPath(path) {
+  return /^[A-Za-z]:[\\/]/.test(String(path || ""));
 }
 
-/** 批次归属：manifest 的 report 与当前结果同一路径才算「本结果」。 */
+/** 批次归属：manifest 的 report 与当前结果同一路径才算「本结果」。
+ *  没有当前结果时无从判断，一律归「无法归属」，不能冒充「其他结果」。 */
 function batchOwnership(batch, reportKey) {
-  if (!batch.report) return "unscoped";
-  if (reportKey && pathKey(batch.report) === reportKey) return "own";
-  return "other";
+  if (!batch.report || !isAbsoluteReportPath(batch.report) || !reportKey) return "unscoped";
+  return pathKey(batch.report) === reportKey ? "own" : "other";
 }
 
 export function updateTrashNav() {
@@ -40,16 +41,20 @@ export function updateTrashNav() {
   // 文件不在其中）。数量为 0 时也要显示隔离区目录是否存在，否则隔离区里
   // 堆着别的批次时用户会以为它空了。
   const badge = $("trashNavCount");
-  const count = state.trash && state.trash.restoreFiles != null ? state.trash.restoreFiles : 0;
   const exists = Boolean(state.trash && state.trash.exists);
+  // null = 还没核对（未加载结果或还原预览失败），不能当成 0 断言「没有」。
+  const known = Boolean(hasReport() && state.trash && state.trash.restoreFiles != null);
+  const count = known ? state.trash.restoreFiles : 0;
   if (count > 0) {
     badge.hidden = false;
     badge.textContent = String(count);
     badge.title = "本结果可还原的文件数（不含其他结果批次与未登记文件）";
   } else if (exists) {
     badge.hidden = false;
-    badge.textContent = "·";
-    badge.title = "隔离区里有文件，但没有属于本结果的可还原文件";
+    badge.textContent = known ? "·" : "?";
+    badge.title = known
+      ? "隔离区里有文件，但没有属于本结果的可还原文件"
+      : "无法按记录核对本结果可还原的文件（还原预览失败或未加载结果）";
   } else {
     badge.hidden = true;
     badge.title = "";
@@ -72,7 +77,7 @@ function renderBatchRow(batch, reportKey) {
   const tagClass = ownership === "own" ? "tag tag-keep" : ownership === "unscoped" ? "tag tag-unstable" : "tag";
   const tagText = ownership === "own" ? "属于本结果" : ownership === "unscoped" ? "无法归属" : "其他结果";
   const tag = el("span", tagClass, tagText);
-  if (ownership === "unscoped") tag.title = "记录里没有报告路径（旧版本或缺少字段），无法判断属于哪份结果";
+  if (ownership === "unscoped") tag.title = "记录里没有可用的报告路径（旧版本、相对路径或未加载结果），无法判断属于哪份结果";
   head.append(tag);
   row.append(head);
 
@@ -86,8 +91,11 @@ function renderBatchRow(batch, reportKey) {
 }
 
 export async function refreshTrash() {
-  if (refreshing) return;
+  // 并发刷新只保留最后一次：序号不匹配的旧响应在 await 后直接丢弃，
+  // 避免旧隔离区 / 旧报告的数字覆盖新结果。
+  const seq = ++refreshSeq;
   const trash = trashForView();
+  const reportPath = hasReport() ? state.view.reportPath : null;
   $("trashPath").textContent = trash || "—";
   const stats = $("trashStats");
   const batches = $("trashBatches");
@@ -102,34 +110,35 @@ export async function refreshTrash() {
     $("emptyBtn").disabled = true;
     $("restoreAllBtn").disabled = true;
     updateTrashNav();
-    return;
+    return false;
   }
 
-  refreshing = true;
   let center;
   try {
     center = await api(`/api/trash?trash=${encodeURIComponent(trash)}`);
   } catch (error) {
+    if (seq !== refreshSeq) return false;
     state.trash = null;
     stats.append(el("p", "hint error-text", `无法读取隔离区：${error.message}`));
     scope.textContent = "隔离区全量口径不可用；为避免误删，清空按钮已禁用。";
     $("emptyBtn").disabled = true;
     $("restoreAllBtn").disabled = !hasReport();
-    refreshing = false;
     updateTrashNav();
-    return;
+    return false;
   }
+  if (seq !== refreshSeq) return false;
 
   // 本结果口径单独请求：它失败不影响全量数字的展示
   let restorePreview = null;
   let restoreError = null;
-  if (hasReport()) {
+  if (reportPath) {
     try {
-      const params = new URLSearchParams({ reportPath: state.view.reportPath, trash });
+      const params = new URLSearchParams({ reportPath, trash });
       restorePreview = await api(`/api/restore/preview?${params.toString()}`);
     } catch (error) {
       restoreError = error;
     }
+    if (seq !== refreshSeq) return false;
   }
 
   const allBatches = Array.isArray(center.batches) ? center.batches : [];
@@ -151,39 +160,50 @@ export async function refreshTrash() {
     restoreAlready: restorePreview ? restorePreview.totalAlready || 0 : 0,
   };
 
-  const reportKey = currentReportKey();
+  const reportKey = reportPath ? pathKey(reportPath) : "";
   const ownBatches = allBatches.filter((batch) => batchOwnership(batch, reportKey) === "own");
   const otherBatches = allBatches.filter((batch) => batchOwnership(batch, reportKey) === "other");
   const unscopedBatches = allBatches.filter((batch) => batchOwnership(batch, reportKey) === "unscoped");
+  // 非法隔离区的统计字段都是初始化的 0；显示 0 会被误读成「目录是空的」。
+  const invalid = center.reason === "trash_invalid";
 
   // 主数字：隔离区全量。空间只保留这一个口径（清空后可释放），
   // 「本结果可还原」只给文件数，避免两个空间数字并排误导。
   trashFigure(
     stats,
     "隔离区全量",
-    `${state.trash.fileCount} 个文件`,
-    state.trash.exists
-      ? `清空后可释放 ${formatBytes(state.trash.reclaimableBytes)}`
-      : "隔离区目录还不存在"
+    invalid ? "—" : `${state.trash.fileCount} 个文件`,
+    invalid
+      ? "目录不是合法隔离区，无法统计"
+      : state.trash.exists
+        ? `清空后可释放 ${formatBytes(state.trash.reclaimableBytes)}`
+        : "隔离区目录还不存在"
   );
-  if (hasReport()) {
+  if (reportPath) {
     trashFigure(
       stats,
       "本结果可还原",
       restorePreview ? `${state.trash.restoreFiles} 个` : "—",
-      restorePreview ? "按记录核对还能还原的文件；包含在全量里" : "无法按记录核对，见下方提示"
+      restorePreview
+        ? "按记录核对还能还原的文件（所有隔离区合计）"
+        : "无法按记录核对，见下方提示"
     );
   } else {
     trashFigure(stats, "本结果可还原", "—", "先加载一份结果后才能按记录核对");
   }
   const batchHint = [];
-  if (hasReport()) batchHint.push(`本结果 ${ownBatches.length} 份`);
+  if (reportPath) batchHint.push(`本结果 ${ownBatches.length} 份`);
   if (otherBatches.length) batchHint.push(`其他结果 ${otherBatches.length} 份`);
   if (unscopedBatches.length) batchHint.push(`无法归属 ${unscopedBatches.length} 份`);
-  trashFigure(stats, "逻辑批次", `${allBatches.length} 份`, batchHint.join(" · ") || "没有批次记录");
+  trashFigure(
+    stats,
+    "逻辑批次",
+    invalid ? "—" : `${allBatches.length} 份`,
+    invalid ? "目录不是合法隔离区，无法统计" : batchHint.join(" · ") || "没有批次记录"
+  );
 
-  scope.textContent = hasReport()
-    ? "口径说明：「隔离区全量」按文件系统枚举，清空删除的就是这些文件；「本结果可还原」按隔离区里的记录逐条核对，只含能归属当前结果的文件，是全量的子集。两个数字不能互相替代。"
+  scope.textContent = reportPath
+    ? "口径说明：「隔离区全量」按文件系统枚举，清空删除的就是这些文件；「本结果可还原」按隔离区里的记录逐条核对，只含能归属当前结果的文件，是跨隔离区的合计。两个数字不能互相替代。"
     : "当前没有可用的结果：只能看到隔离区全量；无法按记录核对「本结果可还原」。";
 
   if (center.reason === "trash_invalid") {
@@ -199,7 +219,7 @@ export async function refreshTrash() {
     );
   } else if (state.trash.fingerprintError) {
     stats.append(
-      el("p", "hint warn-text", `隔离区指纹不可用（${state.trash.fingerprintError}），清空前的锁内复核将无法进行。`)
+      el("p", "hint error-text", `隔离区指纹不可用（${state.trash.fingerprintError}），无法在执行前复核隔离区是否变化；清空已禁用，请用 CLI 显式处理。`)
     );
   }
   if (restorePreview && restorePreview.truncated) {
@@ -220,20 +240,23 @@ export async function refreshTrash() {
     allBatches.forEach((batch) => batches.append(renderBatchRow(batch, reportKey)));
   }
 
-  refreshing = false;
   updateTrashNav();
-  // 存在但不是合法隔离区、或枚举被截断时，后端会拒绝清空：按钮同步禁用，
-  // 不让用户点下去才看到错误。没有当前报告仍允许清空（隔离区里可能有
-  // 其他结果的批次与未登记文件）。
+  // 存在但不是合法隔离区、枚举被截断、或指纹不可用时，无法安全清空：
+  // 按钮同步禁用，不让用户点下去才看到错误。没有当前报告仍允许清空
+  // （隔离区里可能有其他结果的批次与未登记文件）。
   $("emptyBtn").disabled =
-    !state.trash.exists || state.trash.reason === "trash_invalid" || state.trash.truncated;
+    !state.trash.exists ||
+    state.trash.reason === "trash_invalid" ||
+    state.trash.truncated ||
+    Boolean(state.trash.fingerprintError);
   $("restoreAllBtn").disabled = !hasReport();
+  return true;
 }
 
 export function initTrash() {
-  $("trashRefreshBtn").addEventListener("click", () => {
-    refreshTrash();
-    toast("已刷新隔离区");
+  $("trashRefreshBtn").addEventListener("click", async () => {
+    const ok = await refreshTrash();
+    if (ok) toast("已刷新隔离区");
   });
   document.addEventListener("dupfind:trash-changed", () => refreshTrash());
   updateTrashNav();

@@ -26,15 +26,27 @@ export function initScan() {
   $("startBtn").addEventListener("click", startScan);
   $("cancelBtn").addEventListener("click", cancelScan);
   $("browseBtn").addEventListener("click", openBrowser);
-  // 浏览面板复用通用 modal：✕、遮罩与 Esc 也会关闭它，这里只负责复位
-  // 浏览状态并把焦点还给入口按钮（关闭动作本身由通用处理完成）。
+  // 浏览面板复用通用 modal：✕、遮罩与 Esc 也会关闭它。通用关闭监听在
+  // disposal.js 里（无条件 closeModal），所以这里不能只在冒泡阶段「复位」
+  // 状态——那样面板已经被关掉了。遮罩的关闭由这里自己完成。
   const forgetBrowser = () => {
     if (!browseOpen) return;
     resetBrowser();
+    closeModal();
     $("browseBtn").focus();
   };
   $("modalCloseBtn").addEventListener("click", forgetBrowser);
   $("modalBackdrop").addEventListener("click", forgetBrowser);
+  // 双击「浏览…」时第二击会落在刚出现的遮罩上。捕获阶段拦下窗口期内的
+  // 遮罩点击，阻止它到达 disposal.js 的通用关闭监听，否则面板一闪即关。
+  document.addEventListener(
+    "click",
+    (event) => {
+      if (!browseOpen || event.target !== $("modalBackdrop")) return;
+      if (Date.now() - browseOpenedAt < DOUBLE_CLICK_GUARD_MS) event.stopPropagation();
+    },
+    true
+  );
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") forgetBrowser();
   });
@@ -91,6 +103,9 @@ function renderRecentRoots() {
 let browseOpen = false;
 let browseSeq = 0;
 let browsePath = null;
+let browseOpenedAt = 0;
+/** 打开后这段时间内忽略遮罩点击：双击「浏览…」的第二击会落在刚出现的遮罩上。 */
+const DOUBLE_CLICK_GUARD_MS = 250;
 
 function resetBrowser() {
   browseOpen = false;
@@ -114,8 +129,11 @@ function chooseCurrent(chooseBtn) {
 }
 
 function openBrowser() {
+  // 其他确认框开着时不抢占：焦点可能从背景 Tab 到入口按钮
+  if (!$("modal").hidden) return;
   browseOpen = true;
   browsePath = null;
+  browseOpenedAt = Date.now();
   loadBrowse(null);
 }
 
@@ -125,7 +143,10 @@ function openBrowser() {
  */
 async function loadBrowse(path) {
   const seq = ++browseSeq;
+  // 首次打开把焦点放在「取消」；层间导航把焦点留在面板里，键盘用户可以继续下钻。
+  const firstOpen = $("modal").hidden;
   const container = el("div", "browse");
+  container.tabIndex = -1;
   container.append(el("p", "hint", "正在读取文件夹…"));
 
   const cancelBtn = el("button", "ghost-btn", "取消");
@@ -138,7 +159,7 @@ async function loadBrowse(path) {
   chooseBtn.addEventListener("click", () => chooseCurrent(chooseBtn));
 
   openModal("选择文件夹", [container], [cancelBtn, chooseBtn]);
-  cancelBtn.focus();
+  if (firstOpen) cancelBtn.focus();
 
   let data = null;
   let error = null;
@@ -156,19 +177,23 @@ async function loadBrowse(path) {
   browsePath = data.path || null;
   chooseBtn.disabled = !browsePath;
   renderBrowse(container, data);
+  if (!firstOpen) container.focus();
 }
 
 function renderBrowseError(container, error, chooseBtn) {
   container.replaceChildren();
   container.append(el("p", "hint error-text", `无法读取文件夹：${error.message}`));
+  if (browsePath) {
+    // 失败时停在最后一次成功的位置，选择按钮仍可用；必须让用户看到会选中什么。
+    container.append(el("p", "hint", `仍可选择上一次成功打开的文件夹：${browsePath}`));
+  }
   const actions = el("div", "browse-actions");
   actions.append(button("返回盘符与常用位置", "secondary-btn small", () => loadBrowse(null)));
   container.append(actions);
-  // 读取失败时停在最后一次成功的位置：用户仍可选择它
   chooseBtn.disabled = !browsePath;
 }
 
-/** 子目录路径用当前路径 + 名字拼：后端 entry.path 带 \\?\ 前缀，不能回传。 */
+/** 子目录路径由当前路径 + 名字拼出，不依赖后端 path 字段的具体格式。 */
 function joinPath(base, name) {
   return `${String(base || "").replace(/[\\/]+$/, "")}\\${name}`;
 }
@@ -198,12 +223,11 @@ function renderBrowse(container, data) {
   if (!data.path) {
     head.append(current);
   } else {
-    // 后端在盘符根返回 parent="F:"（不带斜杠），它不是可浏览的绝对目录，
-    // 直接请求会被解析成服务进程的当前目录。这里当作「没有上一级」。
+    // 盘符根（parent 为 null）没有上一级；相对盘符路径 "F:" 是旧后端的残留，
+    // 回传会被解析成服务进程的当前目录，一并当作首屏。
     const parent = data.parent && !/^[A-Za-z]:$/.test(data.parent) ? data.parent : null;
-    const up = el("button", "secondary-btn small", "↑ 上一级");
+    const up = el("button", "secondary-btn small", parent ? "↑ 上一级" : "← 盘符与常用位置");
     up.type = "button";
-    up.disabled = !parent;
     up.addEventListener("click", () => loadBrowse(parent));
     head.append(up, current);
   }
