@@ -87,11 +87,23 @@ export function hasReport() {
   return Boolean(state.view) && !state.loadError;
 }
 
-/** 当前报告所在盘的默认隔离区。每次现算：换盘后不能沿用上一次的隔离区。 */
+/** 当前报告使用的隔离区路径。
+ *
+ * 由后端在 /api/report 的 ``trash`` 字段里解析好：报告记录优先，盘符根
+ * 不可写时回退到同盘可写位置。前端不再自己拼 ``<盘符>:\\_dupfind_trash``，
+ * 否则标准用户扫 C 盘时「界面显示的路径」与「实际写入位置」会分裂。
+ * 每次现算：换报告后不能沿用上一次的隔离区。
+ */
 export function trashForView() {
-  const root = (state.view && state.view.root) || "";
-  const match = /^([A-Za-z]:)/.exec(root);
-  return match ? `${match[1].toUpperCase()}\\_dupfind_trash` : "";
+  if (!state.view) return "";
+  // 空字符串表示后端无法确定隔离区：不能拿盘符再猜一个「看起来能用」的路径。
+  return state.view.trash || "";
+}
+
+/** 后端无法解析默认隔离区时的原因；无当前结果或解析成功时返回 ""。 */
+export function trashErrorForView() {
+  if (!hasReport()) return "";
+  return (state.view && state.view.trashError) || "";
 }
 
 export function canOperate(kind) {

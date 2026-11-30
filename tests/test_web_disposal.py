@@ -161,6 +161,13 @@ def _isolated_default_trash(monkeypatch, tmp_path, request):
         "dupfind.web.disposal.default_trash_for",
         lambda root: str(tmp_path / "default-trash"),
     )
+    # server 模块按自己的名字解析默认隔离区（视图、处置预览、还原预览的
+    # 状态回填都走它），只 patch disposal 会让这些路径去探测宿主真实的
+    # <盘符>:\_dupfind_trash，测试就不再 hermetic。
+    monkeypatch.setattr(
+        "dupfind.web.server.default_trash_for",
+        lambda root: str(tmp_path / "default-trash"),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -608,6 +615,161 @@ def test_default_trash_for_uses_drive_root(tmp_path):
     from dupfind.web.disposal import default_trash_for
 
     assert default_trash_for(str(tmp_path)).endswith("_dupfind_trash")
+
+
+# ---------------------------------------------------------------------------
+# D3：默认隔离区由后端解析，前端消费 /api/report 的 trash 字段
+# ---------------------------------------------------------------------------
+
+
+def _record_trash_in_report(report_path: Path, trash: str) -> None:
+    """在报告里写入 ``scan.trash``（当前扫描不写；模拟未来/外部报告）。"""
+    payload = json.loads(report_path.read_text(encoding="utf-8"))
+    payload["scan"]["trash"] = trash
+    report_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
+def test_report_view_exposes_backend_resolved_trash(client, report_path, tmp_path, monkeypatch):
+    target = str(tmp_path / "resolved-trash")
+    monkeypatch.setattr("dupfind.web.server.default_trash_for", lambda root: target)
+
+    view = client.get("/api/report", params={"path": str(report_path)}).json()
+
+    assert view["trash"] == target
+    assert view["trashError"] is None
+
+
+def test_report_view_reports_unresolvable_trash(client, report_path, monkeypatch):
+    from dupfind.restore import RestoreError
+
+    def refuse(root):
+        raise RestoreError("隔离区必须与扫描根同盘，但没有同盘可写位置")
+
+    monkeypatch.setattr("dupfind.web.server.default_trash_for", refuse)
+
+    response = client.get("/api/report", params={"path": str(report_path)})
+
+    assert response.status_code == 200, "隔离区解析失败不能把整份结果变成错误页"
+    body = response.json()
+    assert body["trash"] is None
+    assert "同盘" in body["trashError"]
+
+
+def test_report_recorded_trash_takes_precedence(client, report_path, tmp_path, monkeypatch):
+    recorded = tmp_path / "recorded-trash"
+    _record_trash_in_report(report_path, str(recorded))
+    monkeypatch.setattr(
+        "dupfind.web.server.default_trash_for", lambda root: str(tmp_path / "other-trash")
+    )
+
+    view = client.get("/api/report", params={"path": str(report_path)}).json()
+    assert view["trash"] == str(recorded)
+
+    preview = client.post(
+        "/api/apply/preview", json={"reportPath": str(report_path), "keep": "shortest"}
+    )
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["trash"] == str(recorded)
+
+    center = client.get("/api/trash", params={"reportPath": str(report_path)}).json()
+    assert center["trash"] == str(recorded)
+
+
+def test_invalid_recorded_trash_disables_disposal_instead_of_guessing(
+    client, report_path
+):
+    _record_trash_in_report(report_path, "relative\\trash")
+
+    response = client.get("/api/report", params={"path": str(report_path)})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["trash"] is None
+    assert "绝对路径" in body["trashError"]
+
+
+def test_non_string_recorded_trash_disables_disposal_instead_of_guessing(
+    client, report_path
+):
+    payload = json.loads(report_path.read_text(encoding="utf-8"))
+    payload["scan"]["trash"] = 42
+    report_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    response = client.get("/api/report", params={"path": str(report_path)})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["trash"] is None
+    assert "绝对路径" in body["trashError"]
+
+
+def test_apply_preview_defaults_to_backend_trash(client, report_path, tmp_path, monkeypatch):
+    """请求不带 trash 时由后端决定：前端不再自己拼盘符路径。"""
+    target = str(tmp_path / "fallback-trash")
+    monkeypatch.setattr("dupfind.web.server.default_trash_for", lambda root: target)
+
+    response = client.post(
+        "/api/apply/preview",
+        json={"reportPath": str(report_path), "keep": "shortest"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["trash"] == target
+
+
+def test_apply_preview_rejects_unresolvable_default_trash(client, report_path, monkeypatch):
+    from dupfind.restore import RestoreError
+
+    def refuse(root):
+        raise RestoreError("盘符根不可写，且没有同盘回退位置")
+
+    monkeypatch.setattr("dupfind.web.server.default_trash_for", refuse)
+
+    response = client.post(
+        "/api/apply/preview", json={"reportPath": str(report_path), "keep": "shortest"}
+    )
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"]["code"] == "trash_invalid"
+    assert "无法确定默认隔离区" in response.json()["detail"]["message"]
+
+
+def test_report_view_backfills_state_from_backend_default_trash(
+    client, report_path, tmp_path, monkeypatch
+):
+    """状态文件丢失时，视图回填 manifest 必须使用后端解析的隔离区。
+
+    标准用户扫 C 盘时实际写入的是回退位置；若回填仍去读
+    ``<盘符>:\\_dupfind_trash``，页面会把这些组重新显示成「待处理」。
+    """
+    trash = tmp_path / "fallback-trash"
+    _apply_all(client, report_path, trash)
+    Path(str(report_path) + ".state.json").unlink()
+    monkeypatch.setattr("dupfind.web.server.default_trash_for", lambda root: str(trash))
+
+    view = client.get("/api/report", params={"path": str(report_path)}).json()
+
+    states = {group["id"]: group["disposalState"] for group in view["groups"]}
+    assert states == {1: "handled", 2: "handled"}
+
+
+def test_restore_preview_backfills_state_from_backend_default_trash(
+    client, report_path, tmp_path, monkeypatch
+):
+    """还原预览不带 trash 时，状态回填同样必须用后端解析的隔离区。
+
+    否则回填去读 ``<盘符>:\\_dupfind_trash``，看不到回退位置里的 manifest，
+    页面会把可还原的组报成「没有找到记录」。
+    """
+    trash = tmp_path / "fallback-trash"
+    _apply_all(client, report_path, trash)
+    Path(str(report_path) + ".state.json").unlink()
+    monkeypatch.setattr("dupfind.web.server.default_trash_for", lambda root: str(trash))
+
+    preview = _preview(client, report_path).json()
+
+    assert preview["totalFiles"] == 3
+    assert preview["missingGroupIds"] == []
 
 
 def test_concurrent_manifests_never_share_a_name(tmp_path):

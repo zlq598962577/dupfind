@@ -903,6 +903,13 @@ def restore_trash_candidates(document: ReportDocument, state: EffectiveState) ->
         candidates.append(default_trash_for(document.root))
     except RestoreError:
         pass
+    try:
+        recorded = recorded_trash(document)
+    except RestoreError:
+        recorded = None
+    if recorded is not None:
+        # 报告记录的隔离区也要扫：状态文件丢失后，Web 仍能按 manifest 回填。
+        candidates.append(recorded)
     for record in state.groups.values():
         if record.state not in ("handled", "partial") or not record.manifest:
             continue
@@ -1486,6 +1493,37 @@ def default_trash_for(root: str) -> str:
         raise RestoreError(str(exc)) from exc
 
 
+def recorded_trash(document: ReportDocument) -> str | None:
+    """报告里记录过的隔离区（``scan.trash``，可选字段）。
+
+    当前扫描不写这个字段；预留给「扫描时就固定隔离区」的报告。字段缺失或
+    为空返回 ``None``，由调用方回退到后端默认解析；字段存在但不合法时抛
+    ``RestoreError``，不能静默换成另一个位置 —— 那会让用户以为文件去了
+    报告指定的隔离区。
+    """
+    raw = getattr(document, "raw_scan", None)
+    if not isinstance(raw, dict):
+        return None
+    value = raw.get("trash")
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        # 报告写坏了：不能当作「没记录」然后悄悄换到默认位置 —— 用户会以为
+        # 文件去了报告指定的隔离区，实际却在别处。
+        raise RestoreError(f"报告记录的隔离区必须是本地绝对路径: {value!r}")
+    if not value.strip():
+        return None
+    return validate_trash_path(value)
+
+
+def report_trash(document: ReportDocument) -> str:
+    """这份报告默认使用的隔离区：报告记录优先，否则后端解析默认（含回退）。"""
+    recorded = recorded_trash(document)
+    if recorded is not None:
+        return recorded
+    return default_trash_for(document.root)
+
+
 # ---------------------------------------------------------------------------
 # 隔离区中心（M3-S6）
 # ---------------------------------------------------------------------------
@@ -1508,7 +1546,7 @@ def trash_center(trash: str | None = None, *, report_path: str | None = None) ->
             document = load_report(ntpath.abspath(report_path))
         except (OSError, ValueError, RestoreError) as exc:
             raise RestoreError(f"无法读取报告以确定默认隔离区: {exc}") from exc
-        root = default_trash_for(document.root)
+        root = report_trash(document)
     else:
         raise RestoreError("需要隔离区路径或报告路径")
     exists = os.path.isdir(root)
@@ -1671,6 +1709,8 @@ __all__ = [
     "build_restore_token",
     "default_trash_for",
     "groups_missing_from_trash",
+    "recorded_trash",
+    "report_trash",
     "restore_target_groups",
     "restore_trash_candidates",
     "scan_restore_scope",

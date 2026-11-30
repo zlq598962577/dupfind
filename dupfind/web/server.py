@@ -45,6 +45,7 @@ from .disposal import (
     build_restore_token,
     default_trash_for,
     groups_missing_from_trash,
+    recorded_trash,
     restore_target_groups,
     scan_restore_scope,
     trash_center,
@@ -230,8 +231,34 @@ def _apply_options(payload: PreviewPayload) -> ApplyOptions:
     )
 
 
+def _document_trash(document) -> str:
+    """这份报告使用的隔离区：报告记录优先，否则后端默认解析（含回退）。
+
+    前端不再自己拼 ``<盘符>:\\_dupfind_trash``：标准用户扫 C 盘时盘符根不可写，
+    后端会回退到同盘可写位置（``app_paths.resolve_default_trash``）。界面显示
+    的路径、预览和实际写入必须是同一个，否则用户会看着 ``C:\\_dupfind_trash``
+    却不知道文件进了用户目录。
+    """
+    recorded = recorded_trash(document)
+    if recorded is not None:
+        return recorded
+    # 必须通过本模块的名字调用：测试用它把默认隔离区钉到临时目录。
+    return default_trash_for(document.root)
+
+
 def _resolve_trash(payload: PreviewPayload, document) -> str:
-    trash = payload.trash.strip() or default_trash_for(document.root)
+    trash = payload.trash.strip()
+    if not trash:
+        try:
+            trash = _document_trash(document)
+        except RestoreError as exc:
+            # 「无法确定默认隔离区」不是路径参数写错，而是环境里找不到同盘
+            # 可写位置；用 trash_invalid 让前端提示换目录，而不是 500。
+            raise ContractError(
+                ErrorCode.TRASH_INVALID,
+                f"无法确定默认隔离区：{exc}",
+                current={"root": document.root},
+            ) from exc
     try:
         return validate_trash_path(trash)
     except RestoreError as exc:
@@ -616,13 +643,18 @@ def create_app(
         except ReportError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         ignore = _load_ignore()
-        state = load_effective_state(document)
-        # 视图要按与执行相同的隔离区判定「哪些副本已在隔离区」：默认隔离区
-        # 由报告盘符派生，与前端 trashForView() 同一规则。
+        # 隔离区由后端决定，并随视图返回：报告记录优先，盘符根不可写时回退到
+        # 同盘可写位置。视图判定、处置状态回填与前端后续的预览/还原/清空
+        # 必须用同一个路径，否则「界面显示的隔离区」与「实际写入的位置」会分裂。
         try:
-            view_trash = default_trash_for(document.root)
-        except RestoreError:
+            view_trash = _document_trash(document)
+            view_trash_error = None
+        except RestoreError as exc:
+            # 解析失败不能让整份结果打不开：视图仍可查看，只是不能清理；
+            # 前端据 trash=null / trashError 禁用入口并给出原因。
             view_trash = None
+            view_trash_error = str(exc)
+        state = load_effective_state(document, trash=view_trash)
         view = build_view(
             document,
             ignore=ignore,
@@ -630,6 +662,8 @@ def create_app(
             policy=_protection_policy(),
             trash=view_trash,
         )
+        view["trash"] = view_trash
+        view["trashError"] = view_trash_error
         view["snapshot"] = _snapshot_payload(report_path, document)
         return view
 
@@ -902,6 +936,15 @@ def create_app(
                 state_trash = validate_trash_path(trash)
             except RestoreError as exc:
                 raise ContractError(ErrorCode.CONFIG_INVALID, str(exc)) from exc
+        else:
+            # 未指定隔离区时也必须用后端解析的默认（含盘符根不可写的回退）。
+            # 否则状态回填会去读 <盘符>:\\_dupfind_trash，而实际写入的是回退
+            # 位置，页面就会把已处置的组重新显示成「待处理」。
+            try:
+                state_trash = _document_trash(document)
+            except RestoreError:
+                # 只读预览：拿不到默认隔离区时仍可展示状态文件里的记录。
+                state_trash = None
         state = load_effective_state(document, trash=state_trash)
         if not state.identity_ok:
             # 旧行为保留（409 + 字符串 detail）：前端 api() 两种形状都认，

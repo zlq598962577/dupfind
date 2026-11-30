@@ -7,7 +7,7 @@ import {
 import { api, isStalePlan, PREVIEW_REQUIRED, GATE_CODES } from "./api.js";
 import {
   DISPOSAL_PHASE_TEXT, DISPOSAL_TITLE_TEXT, KEEP_TEXT, MAX_BATCH_GROUPS,
-  POLL_INTERVAL, gateMessage, hasReport, state, trashForView,
+  POLL_INTERVAL, gateMessage, hasReport, state, trashErrorForView, trashForView,
 } from "./state.js";
 import { selectionStats, selectedGroups } from "./results.js";
 import { reloadReport } from "./reports.js";
@@ -770,7 +770,8 @@ export async function confirmEmpty(trash) {
   const seq = ++emptySeq;
   const target = trash || trashForView();
   if (!target) {
-    toast("无法确定隔离区位置", true);
+    const reason = trashErrorForView();
+    toast(reason ? `无法确定隔离区位置：${reason}` : "无法确定隔离区位置", true);
     return;
   }
   // 捕获发起时的结果：await 期间切换结果时，批次归属不能被新报告污染。
