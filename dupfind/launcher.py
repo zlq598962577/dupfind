@@ -13,7 +13,7 @@ import urllib.request
 import webbrowser
 
 from .app_paths import ensure_data_dirs, reports_dir
-from .web.__main__ import DEFAULT_HOST, DEFAULT_PORT, select_port
+from .web.__main__ import DEFAULT_HOST, DEFAULT_PORT, PORT_SCAN_RANGE, select_port
 
 #: 端口被别的程序占用是常态（8123 被各种开发服务器用）。只连得上不算
 #: 「dupfind 已在运行」—— 必须能从 /api/meta 读到 dupfind 的版本号。
@@ -48,11 +48,29 @@ def open_browser_later(url: str, delay: float = 1.2) -> None:
     timer.start()
 
 
+def find_running_port(preferred: int) -> int | None:
+    """返回已在运行的 dupfind 端口；没有则返回 None。
+
+    显式设置了 ``DUPFIND_PORT``（打包冒烟/自动化）时只认这个端口，避免误连
+    用户机器上别的实例。正常双击启动时扫描默认端口及后续 20 个端口：第一个
+    实例可能因为 8123 被占用而起在 8124，第二次双击必须能找到它，否则会
+    启动第二个服务，违反单实例承诺。
+    """
+    if os.environ.get(PORT_ENV, "").strip().isdigit():
+        return preferred if _is_dupfind(preferred) else None
+    for offset in range(PORT_SCAN_RANGE):
+        candidate = preferred + offset
+        if _is_dupfind(candidate):
+            return candidate
+    return None
+
+
 def main() -> int:
     ensure_data_dirs()
     preferred = _preferred_port()
-    if _is_dupfind(preferred):
-        webbrowser.open(f"http://{DEFAULT_HOST}:{preferred}")
+    running = find_running_port(preferred)
+    if running is not None:
+        webbrowser.open(f"http://{DEFAULT_HOST}:{running}")
         return 0
     port = select_port(DEFAULT_HOST, preferred)
     if port is None:

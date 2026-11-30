@@ -29,7 +29,7 @@ from ..protection import ProtectionPolicy
 from ..report import ReportError, load_report
 from ..report_state import load_effective_state, set_manual_group_state
 from ..restore import CONFLICT_MODES, EmptyOptions, RestoreError, RestoreOptions, inspect_trash, trash_fingerprint
-from ..trash import TrashError
+from ..trash import TrashError, drive_of
 from ..units import format_size, parse_size
 from .browse import BrowseError, browse
 from .disposal import (
@@ -829,6 +829,16 @@ def create_app(
             # 用 restore 而非 put：回存不能重置 TTL，否则快过期的计划凭空续命。
             app.state.plans.restore(prepared)
             raise ContractError(ErrorCode.TRASH_BUSY, str(exc)) from exc
+        except OSError as exc:
+            # 盘符不存在 / 父目录建不了 / 无权限：TrashLock.acquire 会在
+            # 起线程前抛 OSError。这是「换一个隔离区」而不是「稍后再试」，
+            # 必须走契约错误体，不能让 FastAPI 兜成 500。
+            app.state.plans.restore(prepared)
+            raise ContractError(
+                ErrorCode.TRASH_INVALID,
+                f"隔离区不可用：{exc}",
+                current={"trash": prepared.trash_dir},
+            ) from exc
         except BaseException:
             # 起线程前的意外失败：计划已在 claim 时被消耗，必须放回去，
             # 否则用户被迫重新预览。
@@ -971,7 +981,24 @@ def create_app(
         document = _load_document(report_path)
         snapshot, _ = load_report_snapshot(report_path)
         _require_same_report(token.report, snapshot.fingerprint)
+        # 契约 §14 第 22 条：隔离区必须与扫描根同盘。伪造报告可以把
+        # scan.root 挪到别的盘，让跨卷「还原」变成复制+删除；执行层必须
+        # 自己再查一次，不能只信预览。
+        if drive_of(document.root) != drive_of(target):
+            raise ContractError(
+                ErrorCode.TRASH_INVALID,
+                "隔离区必须与扫描根同盘",
+                current={"root": document.root, "trash": target},
+            )
         group_ids = frozenset(token.effective_group_ids)
+        # 契约 §6.2 第 2 条：执行请求的 groupIds 必须与令牌完全一致。
+        # 不核对的话，前端多选/旧脚本传错组也会按令牌静默执行。
+        if payload.groupIds is not None and frozenset(payload.groupIds) != group_ids:
+            raise ContractError(
+                ErrorCode.RESTORE_CHANGED,
+                "执行请求的组与预览令牌不一致，请重新预览",
+                current={"groupIds": sorted(group_ids)},
+            )
         options = RestoreOptions(
             dry_run=prepared.dry_run,
             on_conflict=token.on_conflict,
@@ -1048,6 +1075,9 @@ def create_app(
                 document = load_report(report_path)
             except ReportError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
+            # 与令牌路径同一约束：报告扫描根与隔离区必须同盘（契约 §14 第 22 条）。
+            if drive_of(document.root) != drive_of(target):
+                raise HTTPException(status_code=422, detail="隔离区必须与扫描根同盘")
             state = load_effective_state(document, trash=target)
             if not state.identity_ok:
                 raise HTTPException(

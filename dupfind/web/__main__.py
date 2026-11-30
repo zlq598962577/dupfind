@@ -41,7 +41,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--report-dir",
         default="",
-        help="扫描报告目录，默认 %LOCALAPPDATA%\\dupfind\\reports（开发时退回工作目录）",
+        # argparse 会用 % 做 help 格式化（%(prog)s 等），字面 % 必须写成 %%
+        help="扫描报告目录，默认 %%LOCALAPPDATA%%\\dupfind\\reports（开发时退回工作目录）",
     )
     args = parser.parse_args(argv)
 

@@ -1,8 +1,8 @@
 ; dupfind 安装脚本：标准用户免 UAC，装到 %LOCALAPPDATA%\Programs\dupfind
-; 编译：ISCC.exe packaging\dupfind.iss /DAppVersion=0.1.0
+; 编译：ISCC.exe packaging\dupfind.iss /DAppVersion=0.2.0
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.2.0"
 #endif
 
 #define AppName "dupfind"

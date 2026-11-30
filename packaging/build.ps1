@@ -1,7 +1,9 @@
-# 构建安装包：PyInstaller 打包 → Inno Setup 编译
+﻿# 构建安装包：PyInstaller 打包 → Inno Setup 编译
 # 用法：powershell -ExecutionPolicy Bypass -File packaging\build.ps1
 param(
-    [string]$Version = "0.1.0",
+    [string]$Version = "0.2.0",
+    # worktree / 外部虚拟环境场景：显式指定解释器，默认用仓库根的 .venv
+    [string]$Python = "",
     [switch]$SkipTests,
     [switch]$SkipSmoke
 )
@@ -10,9 +12,11 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 Set-Location $Root
 
-$Python = Join-Path $Root ".venv\Scripts\python.exe"
+if (-not $Python) {
+    $Python = Join-Path $Root ".venv\Scripts\python.exe"
+}
 if (-not (Test-Path $Python)) {
-    throw "找不到 .venv\Scripts\python.exe，请先创建虚拟环境并安装依赖"
+    throw "找不到 Python 解释器：$Python。请先创建虚拟环境，或用 -Python 指定解释器"
 }
 
 $Iscc = Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"
@@ -25,9 +29,9 @@ if (-not (Test-Path $Iscc)) {
 
 if (-not $SkipTests) {
     Write-Host "==> 运行测试" -ForegroundColor Cyan
-    & $Python -m pytest -q
+    & $Python -m pytest -q --basetemp="$Root\.pytest-tmp-build"
     if ($LASTEXITCODE -ne 0) { throw "测试失败，已中止打包" }
-    & (Join-Path $Root ".venv\Scripts\ruff.exe") check dupfind tests --select E,F,W,B,UP --ignore E501,B008
+    & $Python -m ruff check dupfind tests --select E,F,W,B,UP --ignore E501,B008
     if ($LASTEXITCODE -ne 0) { throw "ruff 未通过，已中止打包" }
 }
 
