@@ -248,7 +248,7 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 **期望结果**
 
 - 组卡能让人看懂“为什么是重复”，并明确保留谁、移走谁、释放多少。
-- PLAN 要求每组可按物理簇单选“保留这份”；当前实现只有全局「保留策略」，没有逐组 keeper 单选控件（见 D2）。后端支持 `items[].keepPath` 并有测试，但页面不暴露。
+- PLAN 要求每组可按物理簇单选“保留这份”：已在左右对照视图的每个簇上提供「保留这份」单选（见 D2），预览载荷按 `items[].keepPath` 发送。
 - 清单抽屉与预览弹窗的组数/文件数/释放空间一致；执行后实际移动的文件与预览一致，保留文件仍在原处。
 - 执行后结果是「已处置」，刷新后状态保持；没有受保护路径被移动。
 
@@ -256,7 +256,7 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 
 - 通过：步骤 1、2、4、5、6、7 全部满足，且 PLAN 要求的逐组改选可用；预览/执行/磁盘三方数字一致；保留文件未移动。
 - 不通过：组卡无法解释依据；预览与执行数字不一致；移动了保留文件或受保护文件；刷新后状态丢失。
-- 分项：若逐组改选缺失（D2），即使核心“全局策略 + 清单 + 预览 + 执行”通过，本项按 PLAN 口径仍应判**不通过**；发布说明若降级，必须写明“v0.2 不提供逐组 keeper”。
+- 分项：逐组改选（D2）已补齐（2026-11-30），按 PLAN 口径不再因该项判不通过。
 - 大额处置的确认交互见 U1 与 D6：当前超过阈值要求输入 `DELETE`，与 PLAN 的“勾选我已核对”不一致。
 
 **自动化覆盖**
@@ -266,7 +266,7 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 - 已由 `tests/test_web_plan.py::test_token_covers_every_executable_group`、`test_plan_from_token_round_trip` 覆盖计划令牌覆盖所有可执行组。
 - 已由 `tests/test_m4_report_meta.py::test_view_summary_savings_matches_freed_by_keeper` 覆盖视图汇总与 keeper 可释放量同源。
 - 已由 `tests/test_web_state.py::test_apply_marks_handled_and_refreshed_view_keeps_it` 覆盖执行后状态回填与刷新保持。
-- 组卡、抽屉、预览弹窗的实际渲染与逐组控件：**需人工执行**；逐组 keeper UI 当前缺失，见 D2。
+- 组卡、抽屉、预览弹窗的实际渲染与逐组控件：**需人工执行**；逐组 keeper 单选与逐组明细已实现，见 D2/D5，浏览器实测通过但完整手工流程仍需走一遍。
 
 ---
 
@@ -278,7 +278,7 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 
 - 已完成 J3 的一次小规模执行（至少 1 个组，2 个以上文件在隔离区）。
 - 记录被移动文件的原始路径和文件名；保留文件仍在原处。
-- 默认隔离区为 `<盘符>:\_dupfind_trash`（Web 当前固定使用该路径，见 D3）。
+- 默认隔离区由后端解析：优先 `<盘符>:\_dupfind_trash`，盘符根不可写时回退到同盘可写位置（见 D3）。
 
 **操作步骤**
 
@@ -300,7 +300,7 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 
 - 通过：刷新后入口与结果状态保持；还原文件回到原路径；冲突文件未被覆盖，改名副本存在；其他组未被误还原。
 - 不通过：刷新后入口消失；还原错组/错文件；冲突时覆盖了已有文件；或 Web 暴露了「覆盖」选项。
-- 若标准用户扫描 C: 且 `C:\_dupfind_trash` 不可写，Web 可能在建隔离区时失败；这是 D3，应先记录为阻塞/不通过，不要改用手工建目录来“绕过”。
+- 标准用户扫描 C: 且 `C:\_dupfind_trash` 不可写时，Web 已改为消费后端默认隔离区（同盘回退，见 D3），不再需要手工建目录；该场景仍需人工确认一次。
 
 **自动化覆盖**
 
@@ -419,10 +419,10 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 **操作步骤**
 
 1. 扫描 `D:\dupfind-lab\j7`；结果页默认可能把程序数据折叠。点击「只看程序数据」或类型 chip 中的「程序数据」，找到混合组与全受保护组。
-2. 展开混合组。核对“将保留”是否为 `AppData\config.bin`，“将移走”是否为 `photo.bin`；检查页面是否有受保护标记/解释文字（当前可能没有，见 D4）。
+2. 展开混合组。核对“将保留”是否为 `AppData\config.bin`，“将移走”是否为 `photo.bin`；页面应显示 `受保护 · soft` 一类标签与「受保护副本必须保留」说明（D4）。
 3. 将混合组加入清单，打开「预览并处置」，核对预览中的 keeper 与 removals；执行后检查 `AppData\config.bin` 仍在原处、`photo.bin` 已进入隔离区。
-4. 尝试勾选全受保护组。按 PLAN，受保护/隔离区副本不可选，且应说明原因；当前页面可能仍显示复选框（D4），记录实际表现。
-5. 若全受保护组被勾选，继续点「预览并处置」，确认预览把它标为跳过（跳过码 `protected`/`not_actionable`），不产生可执行计划，不移动文件。
+4. 尝试勾选全受保护组。按 PLAN，受保护/隔离区副本不可选，且应说明原因；页面应禁用其复选框、标 `全受保护`，并在组底给出不可处置原因（D4）。
+5. 若通过键盘或其他方式绕过禁用状态提交了全受保护组，确认预览仍把它标为跳过（跳过码 `protected`/`not_actionable`），不产生可执行计划，不移动文件。
 6. 在扫描页、结果页、清单抽屉、预览弹窗、隔离区页搜索「放行」「忽略保护」「仍然移动」「allow override」等入口；确认没有可由用户关闭保护的控件。
 7. 系统路径分支：对 `C:\Windows\Temp`（若可写）重复“扫描 → 组卡 → 预览”；确认受保护簇不会被移走；若无法构造，标记跳过并引用自动化证据。
 
@@ -437,7 +437,7 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 
 - 通过：混合组只移普通副本；全受保护组零移动；页面无放行入口；执行前后受保护文件哈希一致。
 - 不通过：受保护文件被移动/删除；全受保护组仍能执行；页面出现放行开关；受保护文件被当作 keeper 之外的可移走项。
-- 当前实现的后端保护判定是完整的，但前端不渲染 `protectedFiles/actionable/blockReason/files[].protection`，全受保护组仍可能显示复选框（D4）。若按 PLAN “受保护/隔离区副本不可选并说明原因”判定，本项应判**不通过**，除非产品书面接受“点选后由预览跳过”作为替代。
+- 前端已渲染 `protectedFiles/actionable/blockReason/clusterMeta[].protected`（D4，2026-11-30）：受保护组标 `受保护 · N`/`全受保护`，全受保护组复选框 disabled 并显示不可处置原因。按 PLAN “受保护/隔离区副本不可选并说明原因”可判定通过。
 - 系统路径分支无法在标准用户环境构造时只能 SKIP，不得用“没看到问题”判通过；以 `tests/test_p0_regressions.py::test_protected_reason_blocks_system_paths` 等自动化证据补充。
 
 **自动化覆盖**
@@ -445,7 +445,7 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 - 已由 `tests/test_m6_protection.py::test_program_data_cluster_is_kept_not_abandoned`、`test_two_program_data_clusters_cannot_be_disposed`、`test_view_marks_protection`、`test_summary_is_read_only_and_has_no_override`、`test_config_can_only_add_protection`、`test_hard_protection_beats_soft_and_cannot_be_disabled` 覆盖保护策略、视图标记与无放行。
 - 已由 `tests/test_p0_regressions.py::test_protected_reason_blocks_system_paths`、`test_protected_reason_cannot_be_bypassed`、`test_protected_group_is_skipped_not_moved`、`test_protected_removal_skipped_but_user_keep_allowed`、`test_protected_cluster_overrides_keep_mode`、`test_two_protected_clusters_refused`、`test_interactive_choice_cannot_remove_protected` 覆盖硬保护、单簇保留、两簇拒绝与交互选择不能移保护文件。
 - 已由 `tests/test_m4_report_meta.py::test_can_keep_excludes_ordinary_clusters_when_protected_present` 覆盖“有受保护簇时普通簇不可作 keeper”。
-- 页面上保护标签/原因、无放行入口与全受保护组复选框状态：**需人工执行**；当前前端未渲染保护字段，见 D4。
+- 页面上保护标签/原因、无放行入口与全受保护组复选框状态：**需人工执行**；前端渲染已由浏览器实测覆盖（见 D4），完整手工流程仍需走一遍。
 
 ---
 
@@ -729,7 +729,7 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 **操作步骤**
 
 1. 在 Web 中打开扫描页，确认盘符快捷入口包含该可移动盘；选择盘上的测试目录扫描。
-2. 完成一次小规模处置，确认默认隔离区在该盘（Web 固定为 `E:\_dupfind_trash`，见 D3）；文件实际移入该盘隔离区。
+2. 完成一次小规模处置，确认隔离区由后端解析到该盘（默认 `E:\_dupfind_trash`，见 D3）；文件实际移入该盘隔离区。
 3. 退出/关闭 Web，拔下并重新插入 USB 盘；重新打开 Web，加载报告/隔离区，确认文件仍在隔离区、可还原。
 4. 构造跨盘隔离区请求：若通过配置或 API 把隔离区指向 C: 而报告在 E:，确认被拒绝（错误码 `trash_invalid`/同盘校验），不跨盘移动。
 5. 记录可移动盘被系统识别为 removable 的证据（如 PowerShell `Get-Volume`/`Get-Disk`）。
@@ -805,7 +805,7 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 
 1. 选择 2 组加入清单，打开「查看清单」抽屉，抄下顶部汇总：组数、保留份数、移走文件数、释放空间、隔离区路径。
 2. 点击「预览并处置」，抄下预览弹窗的组数、文件数、释放空间、隔离区、按目录/扩展名、跳过原因。
-3. 对照抽屉与预览；确认数字一致。当前预览弹窗不展示逐组 keeper/removals（D5），抽屉才有逐组保留路径。
+3. 对照抽屉与预览；确认数字一致。预览弹窗的「逐组明细」展开后可核对每组 keeper 与 removals（D5）。
 4. 点击「移入隔离区」，等待完成；记录任务字段「已移动/失败/释放」。
 5. 到文件系统核对：每组 keeper 仍在原路径；removals 在隔离区；未选组未变化。
 6. 刷新结果页，确认已处置组状态、可释放/已释放文案与执行结果一致。
@@ -814,13 +814,13 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 
 - 抽屉、预览、执行、磁盘四方一致；预览是执行的唯一依据（planToken），预览后不能换组/换 keeper。
 - 执行后保留文件不移动；移走文件全部可在隔离区找到；没有跳过组被误执行。
-- 预览弹窗若缺少逐组明细，则无法完成 PLAN 的“逐项核对”要求（D5）。
+- 预览弹窗已提供逐组明细，可完成 PLAN 的“逐项核对”要求（D5）。
 
 **判定标准**
 
 - 通过：步骤 2–5 数字与文件一一对应；没有计划外文件移动；刷新后状态正确。
 - 不通过：抽屉与预览数字不一致；执行移动了预览外文件；keeper 被移走；预览弹窗无法核对逐组明细且产品仍声明“预览=执行”。
-- 当前实现预览弹窗只有聚合与跳过原因，逐组 keeper/removals 在抽屉；按 PLAN 的“逐项核对”应判**部分满足**，见 D5。
+- 预览弹窗的逐组明细与抽屉口径一致（D5，2026-11-30 已补齐）。
 
 **自动化覆盖**
 
@@ -979,14 +979,14 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 
 - 通过：步骤 1、3、4、5 全部满足；受保护文件哈希不变；全受保护组零计划；页面给出原因。
 - 不通过：受保护文件被移走；普通簇被选为 keeper 导致受保护文件进入 removals；隔离区副本作 keeper；全受保护组可执行。
-- 当前前端无保护标签/原因，且 `isDisposable` 不检查 `actionable`；按 PLAN 的“不可选并说明原因”应判**不通过（D4）**，除非产品书面接受“点选后由预览跳过”。
+- 前端已渲染保护标签/原因，且 `isDisposable` 检查 `actionable`/`movableClusters`（D4，2026-11-30）；按 PLAN 的“不可选并说明原因”可判定通过。
 
 **自动化覆盖**
 
 - 已由 `tests/test_m6_protection.py::test_program_data_cluster_is_kept_not_abandoned`、`test_two_program_data_clusters_cannot_be_disposed`、`test_explicit_keeper_rejects_moving_program_data`、`test_explicit_keeper_may_be_the_protected_cluster`、`test_view_marks_protection` 覆盖程序数据簇保留、两簇拒绝、显式 keeper 规则与视图标记。
 - 已由 `tests/test_p0_regressions.py::test_protected_cluster_overrides_keep_mode`、`test_protected_removal_skipped_but_user_keep_allowed`、`test_two_protected_clusters_refused`、`test_interactive_choice_cannot_remove_protected` 覆盖保护优先、跳过与交互限制。
 - 已由 `tests/test_m4_report_meta.py::test_can_keep_excludes_ordinary_clusters_when_protected_present` 覆盖普通簇不可作 keeper。
-- 组卡保护文案、全受保护组复选框与页面原因展示：**需人工执行**；当前前端未渲染，见 D4。
+- 组卡保护文案、全受保护组复选框与页面原因展示：**需人工执行**；前端渲染已由浏览器实测覆盖（见 D4）。
 
 ---
 
@@ -1011,7 +1011,7 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 **期望结果**
 
 - 无 UAC 提权；安装到 `%LOCALAPPDATA%\Programs\dupfind`；GUI/CLI 均可用；处置/还原正常。
-- 标准用户可写用户数据目录与测试盘隔离区；不能写 `C:\_dupfind_trash` 时，CLI 有回退，Web 当前没有（D3）。
+- 标准用户可写用户数据目录与测试盘隔离区；不能写 `C:\_dupfind_trash` 时，CLI 与 Web 都走同盘回退（D3 已修）。
 
 **判定标准**
 
@@ -1262,40 +1262,33 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 - 证据：`dupfind/web/static/js/scan.js`（`openBrowser`/`loadBrowse`/`renderBrowse`）、`dupfind/web/browse.py`（路径与 reparse point 处理）、`tests/test_m1_browse.py`（含盘符根与可浏览路径回归）。
 - 影响：J1 可按 PLAN 的目录选择路径执行；仍需人工在浏览器确认体验。
 
-### D2 没有逐组改选保留（keeper）的 UI
+### D2 逐组改选保留（keeper）已补齐（本批已解决，2026-11-30）
 
-> **处理中（2026-11-30）**：已分发给独立会话实现组内「保留这份」单选与 `items[].keepPath` 接线，完成后更新本节。
+- 原差距：结果页只有全局「保留策略」（最短名称/最新修改），`results.js` 通过 `keepPathFor(group)` 计算 keeper，没有组内单选；后端 `/api/apply/preview` 虽支持 `items:[{groupId, keepPath}]`，前端却只传 `groupIds`。
+- 现状（已修复）：左右对照视图的每个物理簇都有「保留这份」单选（`name="keeper-${group.id}"`），点选即写入 `state.keeperChoices`，预览载荷按 `items` 形状发送——改选过的组发 `{groupId, keepPath}`，未改选的组只发 `{groupId}`。证据行显示「已改选保留：<路径>」并提供「恢复全局策略」按钮；处置执行完毕后改选随之作废，避免还原后仍带着过期选择。可选性只读服务端 `canKeep`/`actionable`，不在前端重算保护规则。
+- 证据：`dupfind/web/static/js/results.js`（`buildClusterBlock`、`keepPathFor`、`pruneUnselectable`）、`dupfind/web/static/js/disposal.js`（预览 `items` 组装）、`tests/test_m4_preview_reveal.py::test_preview_items_selects_explicit_keeper`、`test_apply_with_explicit_keeper_moves_the_other_cluster`。
+- 影响：J3/U1 的“逐组改选保留”可完成。浏览器实测：改选后 `POST /api/apply/preview` 的 `items` 为 `[{groupId:1, keepPath:"D:\\demo\\b\\dup.txt"}, {groupId:2}]`。
 
-- 现状：结果页只有全局「保留策略」（最短名称/最新修改），`results.js` 通过 `keepPathFor(group)` 计算 keeper；没有组内单选。后端 `/api/apply/preview` 支持 `items:[{groupId, keepPath}]`，`test_m4_preview_reveal.py` 已覆盖显式 keeper，但前端只传 `groupIds`。
-- 影响：J3/U1 的 PLAN 要求“逐组改选保留”无法完成；用户只能全局换策略。
-- 证据：`tests/test_m4_preview_reveal.py::test_preview_items_selects_explicit_keeper`、`test_apply_with_explicit_keeper_moves_the_other_cluster` 覆盖后端；`dupfind/web/static/js/results.js` 无逐组 keeper 控件。
-- 决策：补 UI，或在发布说明中明确 v0.2 只支持全局策略。
+### D3 Web 已改为消费后端默认隔离区（本批已解决，2026-11-30）
 
-### D3 Web 固定使用 `<盘符>:\_dupfind_trash`，不消费后端回退
+- 原差距：`state.js::trashForView()` 硬编码 `<盘符>:\_dupfind_trash`，Web 没有隔离区路径输入；后端 `app_paths.resolve_default_trash()` 在盘符根不可写时会回退到扫描根或 `%LOCALAPPDATA%\dupfind\trash\<盘符>`，CLI 使用该回退而 Web 不使用，导致「界面显示的路径」与「实际写入位置」分裂。
+- 现状（已修复）：`GET /api/report` 新增顶层 `trash`（`string|null`）与 `trashError`（`string|null`）。后端 `recorded_trash` 先读报告 `scan.trash`，否则走 `default_trash_for` 的同盘回退；解析失败时视图仍返回 200，`trash=null` 并带原因。前端 `trashForView()` 直接读 `state.view.trash`（空串表示后端无法确定，不再自行拼路径），`trashErrorForView()` 供清空/隔离区面板显示原因。视图状态回填、apply 预览/执行、restore 预览统一走同一后端解析路径；`restore_trash_candidates` 把报告记录的隔离区也纳入候选。
+- 证据：`dupfind/web/disposal.py::recorded_trash`、`report_trash`、`dupfind/web/server.py::_document_trash`、`_resolve_trash`、`dupfind/web/static/js/state.js::trashForView`/`trashErrorForView`、`tests/test_web_disposal.py::test_report_view_exposes_backend_resolved_trash`、`test_apply_preview_defaults_to_backend_trash`、`test_report_view_backfills_state_from_backend_default_trash`、`test_restore_preview_backfills_state_from_backend_default_trash`。
+- 影响：标准用户扫 C: 的隔离区场景不再受盘符根不可写影响。仍需人工在 C: 场景重跑 J3/J4/J5 确认。
 
-> **处理中（2026-11-30）**：已分发给独立会话改为消费后端默认隔离区（含同盘回退），完成后更新本节。
+### D4 结果页已渲染保护字段并禁用不可处置组（本批已解决，2026-11-30）
 
-- 现状：`state.js::trashForView()` 硬编码 `<盘符>:\_dupfind_trash`；Web 没有隔离区路径输入。后端 `app_paths.resolve_default_trash()` 在盘符根不可写时会回退到扫描根或 `%LOCALAPPDATA%\dupfind\trash\<盘符>`，CLI 使用该回退；Web 预览/执行直接使用前端固定路径。
-- 影响：标准用户扫描 C:、且 `C:\_dupfind_trash` 不可写时，Web 可能在预览/执行阶段失败；J3/J4/J5 的默认隔离区场景可能无法完成。D 盘测试不受影响。
-- 证据：`tests/test_app_paths.py::test_trash_dir_prefers_scan_root`、`test_trash_dir_falls_back_to_same_volume_appdata`、`test_trash_dir_refuses_cross_volume`；`dupfind/web/static/js/state.js` 第 91–95 行；`dupfind/web/disposal.py::default_trash_for`。
-- 决策：前端使用后端默认隔离区接口或允许用户选择；在此之前，标准用户 C: 场景应记录为阻塞。
+- 原差距：`results.js::isDisposable(group)` 只检查 `capabilities.canApply`、处置状态、`status === "confirmed"`、`physicalCount >= 2`，不检查 `actionable`、`movableClusters`、`protectedFiles`、`blockReason`、`files[].protection`；结果页没有保护标签与原因，全受保护组仍显示复选框，点选后只能在预览阶段被跳过码拒绝。
+- 现状（已修复）：`isDisposable` 追加 `actionable === false` 与 `movableClusters >= 1` 判定（旧视图无 `movableClusters` 时退回物理簇判断）。结果页消费 `protectedFiles`/`movableClusters`/`blockReason`/`clusterMeta[].protected`：组卡片渲染 `受保护 · N` 或 `全受保护` 标签、`blockReason` 副行与 `protect-note`；全受保护组的复选框 `disabled` 并带 `group-check-disabled`，`可节省` 显示 `—`；`buildSideBySide` 对不可处置组列出「组内文件（不会移动）」全量文件；`buildGroupFooter` 用 `blockReasonFor` 给出原因；`pruneUnselectable` 在每次渲染后清掉已不可选的勾选。前端只翻译服务端字段，不重算保护规则。
+- 证据：`dupfind/web/static/js/results.js::isDisposable`/`protectedCount`/`isFullyProtected`/`blockReasonFor`/`protectionSources`/`protectionText`/`pruneUnselectable`、`tests/test_m4_report_meta.py::test_view_marks_unactionable_group_with_block_reason`、`test_can_keep_excludes_ordinary_clusters_when_protected_present`、`tests/test_m6_protection.py::test_view_marks_protection`。
+- 影响：J7/U5 按 PLAN “受保护/隔离区副本不可选并说明原因”可判定通过。浏览器实测三类组：普通组可勾选且两簇可改选；混合组可勾选、受保护簇可保留而普通簇 disabled、显示 `受保护 · 1` 与 `受保护副本必须保留`；全受保护组复选框 disabled、显示 `全受保护`、无单选、footer「该组不可处置：…」、`可节省 —`。
 
-### D4 前端未渲染保护/不可处置字段，全受保护组仍可能显示复选框
+### D5 预览弹窗已渲染逐组 keeper/removals（本批已解决，2026-11-30）
 
-> **处理中（2026-11-30）**：已分发给独立会话渲染 `actionable`/保护标记并禁用全受保护组的勾选，完成后更新本节。
-
-- 现状：`results.js::isDisposable(group)` 只检查 `capabilities.canApply`、处置状态、`status === "confirmed"`、`physicalCount >= 2`；没有检查 `actionable`、`movableClusters`、`protectedFiles`、`blockReason`、`files[].protection`。结果页没有保护标签/原因；`group.summary.protectedGroups` 等后端字段未被消费。全受保护（两组都在 AppData/ProgramData）的组可能仍显示复选框，点选后预览才以跳过码 `protected`/`not_actionable` 拒绝。
-- 影响：J7/U5 按 PLAN “受保护/隔离区副本不可选并说明原因”判不通过。README 第 98 行已明确“v0.2 的 Web 页面没有可视化的保护面板或放行开关，受保护文件由服务端在预览/执行时排除”，这说明当前实现是有意降级，但与 PLAN 的“不可选并说明原因”仍不一致，发布说明不能同时声称两者都满足。
-- 证据：`tests/test_m4_report_meta.py::test_view_marks_unactionable_group_with_block_reason`、`test_can_keep_excludes_ordinary_clusters_when_protected_present`、`tests/test_m6_protection.py::test_view_marks_protection` 覆盖后端字段；`dupfind/web/static/js/results.js::isDisposable`。
-- 决策：补保护徽标/禁用逻辑，或修改 README 与验收口径。
-
-### D5 预览弹窗只给聚合，不显示逐组 keeper/removals
-
-> **处理中（2026-11-30）**：已分发给独立会话渲染 `preview.groups[]` 的逐组 keeper/removals，完成后更新本节。
-
-- 现状：`/api/apply/preview` 返回 `groups[]`（逐组 keeper/removals/freed/skipped），`test_m4_preview_reveal.py::test_preview_lists_keeper_and_removals_per_group` 已覆盖；但 `disposal.js` 的预览弹窗只渲染组数/文件数/释放/目录/扩展名/跳过原因，不渲染逐组明细；抽屉里才有逐组保留路径。
-- 影响：J3/U1 的“逐项核对”与“预览=执行”体验不完整；用户无法在最终确认前逐组核对 removals。
-- 决策：预览弹窗渲染 `groups[]`，或在验收口径中明确“抽屉负责逐组核对”。
+- 原差距：`/api/apply/preview` 返回 `groups[]`（逐组 keeper/removals/freed/skipped），`test_m4_preview_reveal.py::test_preview_lists_keeper_and_removals_per_group` 已覆盖；但 `disposal.js` 的预览弹窗只渲染聚合（组数/文件数/释放/目录/扩展名/跳过原因），逐组明细只在抽屉里。
+- 现状（已修复）：预览弹窗新增「逐组明细（N）」区块，每组一个可展开的 `<details>`：头部显示组号、保留文件名、移走数量与释放量、跳过原因；展开后分「保留（N 个路径 · 同一份数据）」与「将移走（N 个文件）」两栏列出完整路径。数据全部来自预览响应，前端不重算。摘要行同时显示「逐组改选 N 组」。
+- 证据：`dupfind/web/static/js/disposal.js`（`renderPreviewGroups` 及 `preview-group` 相关样式）、`dupfind/web/static/v02.css`（「预览逐组明细（M4 D5）」区块）、`tests/test_m4_preview_reveal.py::test_preview_lists_keeper_and_removals_per_group`。
+- 影响：J3/U1 的“逐项核对”与“预览=执行”可判定通过；最终确认前即可逐组核对 removals。
 
 ### D6 大额处置要求输入 `DELETE`，PLAN 要求勾选「我已核对」（已决策：不做）
 
@@ -1429,7 +1422,7 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 
 **发布签字前必须回答**
 
-1. D1/D7/D10 已解决（2026-11-30，见各节）；D6 已决策不做（保留输入 DELETE 的现状）；D2/D3/D4/D5/D8 处理中，完成后逐项更新。仍未解决的项必须在发布说明中降级写清。
+1. D1/D2/D3/D4/D5/D7/D8/D10 已解决（2026-11-30，见各节）；D6 已决策不做（保留输入 DELETE 的现状）。仍未解决的项必须在发布说明中降级写清。
 2. D9 三条缺陷已在本批修复并转正；发布说明中无需再列为已知限制。
-3. 标准用户扫 C: 的隔离区路径（D3）处理中：Web 将改为消费后端默认隔离区（含同盘回退）；完成后需重跑 J3/J4/J5 的 C: 场景确认。
+3. 标准用户扫 C: 的隔离区路径（D3）已改为 Web 消费后端默认隔离区（含同盘回退）；自动化已覆盖，仍需重跑 J3/J4/J5 的 C: 场景做人工确认。
 4. 手工项中的 SKIP/BLOCKED（尤其 W3/W7/W8、P3、P8）是否已有替代证据？没有替代证据的 SKIP 不得计入通过率。
