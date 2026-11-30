@@ -4,6 +4,8 @@
 > 审计对象：`F:/AIWORKSPACE/work/dupfind/.claude/worktrees/inspiring-lamarr-1cb76f`
 > 审计方式：只读静态审查 + 一次全量 pytest 收集与执行。未修改 `dupfind/`、`tests/`、`conftest.py`、`web_fixtures.py`、`harness.py`、`report_fixtures.py` 的任何内容；本文件是唯一新增产物。
 > 解释器：`F:/AIWORKSPACE/work/dupfind/.venv/Scripts/python.exe`
+>
+> **后续更新（2026-11-30）**：审计之后 master 已到 `1c8b912`（新增 `tests/test_view_judgement.py`），当前 33 个 `test_*.py`、收集 **912 条**、全量 912 passed。正文中的 881 条 / 32 个文件是本次审计时的事实快照，不随之后续变动；引用当前规模时以 `pytest --collect-only` 为准。
 
 ## 0. 结论摘要
 

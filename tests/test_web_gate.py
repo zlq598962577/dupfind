@@ -143,7 +143,9 @@ def test_prepared_plan_store_evicts_oldest_when_full():
 def test_prepared_plan_store_defaults_match_contract():
     store = PreparedPlanStore()
     plan = store.put(_plan())
-    assert plan.expires_at - plan.created_at == PLAN_TOKEN_TTL_SECONDS
+    # put() 用同一个 now 计算两个时间戳，但浮点舍入使 (now + ttl) - now
+    # 不保证精确等于 ttl（实测约 12% 的 now 会差 1 ulp），必须带容差比较。
+    assert plan.expires_at - plan.created_at == pytest.approx(PLAN_TOKEN_TTL_SECONDS)
     assert GATE_MAX_PLANS >= 1
 
 

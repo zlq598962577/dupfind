@@ -28,7 +28,7 @@
 **源码方式启动 Web**
 
 ```powershell
-cd F:\AIWORKSPACE\work\dupfind\.claude\worktrees\inspiring-lamarr-1cb76f
+cd F:\AIWORKSPACE\work\dupfind
 F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m dupfind.web --port 8123 --report-dir D:\dupfind-lab\reports
 ```
 
@@ -58,21 +58,21 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m dupfind.cli empty D:\dup
 **全量 pytest**
 
 ```powershell
-cd F:\AIWORKSPACE\work\dupfind\.claude\worktrees\inspiring-lamarr-1cb76f
-F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m pytest -q --basetemp=F:\AIWORKSPACE\work\dupfind\.claude\worktrees\inspiring-lamarr-1cb76f\.pytest-tmp-manual
+cd F:\AIWORKSPACE\work\dupfind
+F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m pytest -q --basetemp=F:\AIWORKSPACE\work\dupfind\.pytest-tmp-manual
 ```
 
-2026-11-30 在本 worktree 的实际结果（默认 basetemp）：
+2026-11-30 在主仓库（`1c8b912`）的实际结果（默认 basetemp）：
 
 ```text
-881 passed in 40.91s
+912 passed in 34.08s
 EXIT:0
 ```
 
-- 收集总数：**881**（`pytest --collect-only -q`）。
-- 若把 basetemp 指到未启用 8.3 短名的卷（例如 `build.ps1` 的 `.pytest-tmp-build`），`tests/test_web_disposal.py::test_trash_lock_canonicalizes_short_names` 会 skip，结果变为 880 passed + 1 skipped；两者都是全绿。
+- 收集总数：**912**（`pytest --collect-only -q`；33 个 `test_*.py`）。
+- 若把 basetemp 指到未启用 8.3 短名的卷（例如 `build.ps1` 的 `.pytest-tmp-build`），`tests/test_web_disposal.py::test_trash_lock_canonicalizes_short_names` 会 skip，结果变为 911 passed + 1 skipped；两者都是全绿。
 - 曾经的 3 条 strict xfail（D9：无效盘符隔离区 500、restore 跨盘、restore 忽略请求 groupIds）已在本批修复并转成正常回归用例，全量结果里不再有 xfailed。
-- 因此本次基线记录为“**881 passed / 0 skipped**（默认 basetemp）”。修复记录与三条回归用例见 D9。
+- 因此本次基线记录为“**912 passed / 0 skipped**（默认 basetemp，`1c8b912`）”。修复记录与三条回归用例见 D9。
 
 **负向用例**
 
@@ -98,7 +98,7 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 
 **PLAN §6 自动化条目的边界**
 
-- PLAN 提到的“原 273 个测试全绿”是历史基线；当前仓库测试已扩充到 881 条。本轮按当前 881 条全量运行，没有单独筛出历史 273 条子集；如果发布门禁要求逐条证明那 273 条，需要在对应的基线提交上另跑一次并单独归档。
+- PLAN 提到的“原 273 个测试全绿”是历史基线；当前仓库测试已扩充到 912 条。本轮按当前 912 条全量运行，没有单独筛出历史 273 条子集；如果发布门禁要求逐条证明那 273 条，需要在对应的基线提交上另跑一次并单独归档。
 - 本矩阵按当前收集与运行结果记录，不把历史 273 条与新增用例混写成一个“全部通过”的数字。
 - PLAN 提到的 CSV 注入与缩略图 415/413 属 v0.2.1 范围；当前 v0.2 源码没有 CSV 导出，也没有缩略图端点，故不纳入本矩阵，也不伪造对应测试。
 - 真机上的硬链接、junction、可移动盘、无权限目录、断网与 SmartScreen 仍需人工；对应自动化只能作为辅助证据。
@@ -152,7 +152,7 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 
 1. 打开「扫描」页，不点击手动输入框、不输入任何路径。
 2. 观察「选择文件夹」区域：当前页面提供盘符快捷按钮（`quickRoots`）、「最近使用」和「或手动输入路径」。点击测试盘对应的盘符按钮。
-3. 按 PLAN 口径，继续尝试寻找「图片」「桌面」「下载」「文档」等常用位置入口，以及“选中盘符后浏览子目录”的界面；记录是否存在。
+3. 点击「浏览…」，确认面板首屏有「盘符」与「常用位置」（桌面/下载/文档/图片/视频/音乐），可逐层进入子目录并「选择此文件夹」。
 4. 确认底部文件夹路径显示为所选盘符/目录后，点击「开始扫描」。
 5. 等待进度完成，点击「查看结果」；确认概览出现组数、可清理空间与文件类型分布。
 
@@ -160,20 +160,20 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 
 - 不输入任何路径即可选中文件夹并完成扫描；扫描只读，不改动源文件。
 - 结果页能看到概览、类型 chip、组卡片；概览数字与报告摘要一致。
-- 按 PLAN §6-1，应能从「图片」快捷入口直接进入图片目录并选择文件夹；当前实现只有盘符按钮、最近使用和手输，没有常用位置 UI，也没有目录浏览弹窗（见 D1）。
+- 按 PLAN §6-1，可从「浏览…」面板的「常用位置 → 图片」直接进入并选择文件夹（D1 已解决：浏览面板消费 `/api/browse` 的 volumes/places/directories）。
 
 **判定标准**
 
 - 通过：不输入路径即可完成“选文件夹 → 扫描 → 看到结果”，且 PLAN 要求的「图片」快捷入口可用。
 - 不通过：必须手输路径；或只能选整盘、无法从「图片」快捷入口选目录；或扫描改动了源文件。
-- 当前实现若严格按 PLAN 的「图片快捷入口」判定，本项应判**不通过（D1）**；若产品决定把“盘符快捷按钮 + 最近使用”作为 v0.2 的可接受替代，需在发布说明中书面降级，不能默认算通过。
+- D1 已解决（2026-11-30）：按 PLAN 的「图片/常用位置入口 + 目录浏览」判定；仍需人工确认浏览面板的实际体验（路径显示、跳过标注、键盘焦点）。
 
 **自动化覆盖**
 
 - 已由 `tests/test_m1_browse.py::test_browse_without_path_returns_volumes_and_places`、`test_browse_endpoint` 覆盖后端 `/api/browse` 的盘符与常用位置数据。
 - 已由 `tests/test_web_disposal.py::test_volumes_lists_only_local_drives_quickly` 覆盖盘符列表接口。
 - 已由 `tests/test_web_state.py::test_scan_task_exposes_coverage_when_finished` 覆盖 Web 扫描任务链路；已由 `tests/test_scan_acceptance.py::test_case_01_same_size_same_content_confirmed_with_savings` 覆盖 CLI 扫描确认组与收益计算。结果页渲染与页面跳转不在这些测试范围内。
-- 首屏「图片」快捷入口、目录浏览弹窗和页面跳转：**无自动化覆盖，需人工执行**；当前前端未消费 `/api/browse` 的 places/directories，见 D1。
+- 浏览面板（`/api/browse` 的 places/directories）前端已接线，后端有上述测试；面板交互、路径回填与页面跳转：**需人工执行**。
 
 ---
 
@@ -345,7 +345,7 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 
 - 通过：步骤 2、3、4、5、6 全部满足；实际释放数字有来源（任务字段 `emptiedText`）；没有出现“估算当实际”。
 - 不通过：未勾选就能删除；需要输入 `DELETE`；完成只显示估算；失败文件无原因；marker 被误删导致隔离区身份丢失。
-- 当前 Web 的清空确认数字来自 `/api/restore/preview`，不是 `/api/empty/preview`；未登记文件只给警告，没有精确计数，也未带 fingerprint（见 D7）。若按 PLAN 的“清空预览：文件数、可释放、批次、未登记文件”严格判定，本项只能判部分满足/不通过，不能写成完整通过。
+- D7 已解决（2026-11-30）：清空确认调用 `/api/empty/preview`，展示文件数、可释放、批次与未登记文件计数，执行时携带 fingerprint；指纹不可用/缺失时按钮禁用（契约不变量 6）。按 PLAN 的“清空预览”口径可以判定通过。
 
 **自动化覆盖**
 
@@ -354,7 +354,7 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 - 已由 `tests/test_m3_trash_inspect.py::test_empty_uses_inspection_and_reports_batches`、`test_empty_refuses_truncated_trash` 覆盖 inspection 与 truncated 拒绝。
 - 已由 `tests/test_restore.py::test_empty_removes_files_and_keeps_manifests`、`test_empty_actual_freed_excludes_external_hardlinks`、`test_empty_removes_readonly_files`、`test_empty_reports_why_a_file_could_not_be_removed` 覆盖实际释放、只读与失败原因。
 - 已由 `tests/test_negative_trash.py::test_empty_requires_explicit_confirm`、`test_empty_rejects_fingerprint_after_mtime_change`、`test_empty_rejects_busy_trash` 等负向用例覆盖确认、指纹变化和锁。
-- 按钮禁用、勾选门槛、取消默认聚焦与弹窗文案：**需人工执行**；当前清空 UI 未调用 `/api/empty/preview`，见 D7。
+- 按钮禁用、勾选门槛、取消默认聚焦与弹窗文案：**需人工执行**；清空 UI 已调用 `/api/empty/preview` 并携带 fingerprint（D7 已解决）。
 
 ---
 
@@ -1255,14 +1255,16 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 
 > 以下是本次读代码与运行测试时确认的差距。它们不是“待办清单”式的猜测，而是会影响对应验收项判定的具体行为。发布前必须逐项决定：修复、降级验收口径，或书面接受。
 
-### D1 首屏没有「图片/桌面/下载」快捷位置，也没有目录浏览弹窗
+### D1 首屏快捷位置与目录浏览（已解决 2026-11-30）
 
-- 现状：`dupfind/web/static/index.html` 的「选择文件夹」只有盘符快捷按钮（`quickRoots`）、「最近使用」和「或手动输入路径」；`scan.js` 的 `renderQuickRoots` 只渲染 drives。`/api/browse` 后端已实现 volumes/places/directories/skip 标注，`tests/test_m1_browse.py` 有多条测试，但前端没有调用它。
-- 影响：J1 按 PLAN “从图片快捷入口选文件夹”判不通过；用户必须选整盘或手输子目录。
-- 证据：`tests/test_m1_browse.py::test_browse_without_path_returns_volumes_and_places`、`test_browse_endpoint` 覆盖后端；`dupfind/web/static/js/scan.js` 未消费 places。
-- 决策：接前端（推荐）或在发布说明中降低 J1 口径。
+- 原差距：扫描页只有盘符快捷按钮（`quickRoots`）、「最近使用」和手输路径；`/api/browse` 后端已实现 volumes/places/directories/skip 标注，但前端没有调用。
+- 现状：扫描页新增「浏览…」入口，面板首屏展示「盘符」与「常用位置」（桌面/下载/文档/图片/视频/音乐），可逐层进入子目录并选择当前文件夹；盘符根没有「上一级」，目录条目路径可直接回灌（`\\?\` 扩展前缀已在后端修复）。标「默认会跳过」的目录只提示、不禁止进入。
+- 证据：`dupfind/web/static/js/scan.js`（`openBrowser`/`loadBrowse`/`renderBrowse`）、`dupfind/web/browse.py`（路径与 reparse point 处理）、`tests/test_m1_browse.py`（含盘符根与可浏览路径回归）。
+- 影响：J1 可按 PLAN 的目录选择路径执行；仍需人工在浏览器确认体验。
 
 ### D2 没有逐组改选保留（keeper）的 UI
+
+> **处理中（2026-11-30）**：已分发给独立会话实现组内「保留这份」单选与 `items[].keepPath` 接线，完成后更新本节。
 
 - 现状：结果页只有全局「保留策略」（最短名称/最新修改），`results.js` 通过 `keepPathFor(group)` 计算 keeper；没有组内单选。后端 `/api/apply/preview` 支持 `items:[{groupId, keepPath}]`，`test_m4_preview_reveal.py` 已覆盖显式 keeper，但前端只传 `groupIds`。
 - 影响：J3/U1 的 PLAN 要求“逐组改选保留”无法完成；用户只能全局换策略。
@@ -1271,12 +1273,16 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 
 ### D3 Web 固定使用 `<盘符>:\_dupfind_trash`，不消费后端回退
 
+> **处理中（2026-11-30）**：已分发给独立会话改为消费后端默认隔离区（含同盘回退），完成后更新本节。
+
 - 现状：`state.js::trashForView()` 硬编码 `<盘符>:\_dupfind_trash`；Web 没有隔离区路径输入。后端 `app_paths.resolve_default_trash()` 在盘符根不可写时会回退到扫描根或 `%LOCALAPPDATA%\dupfind\trash\<盘符>`，CLI 使用该回退；Web 预览/执行直接使用前端固定路径。
 - 影响：标准用户扫描 C:、且 `C:\_dupfind_trash` 不可写时，Web 可能在预览/执行阶段失败；J3/J4/J5 的默认隔离区场景可能无法完成。D 盘测试不受影响。
 - 证据：`tests/test_app_paths.py::test_trash_dir_prefers_scan_root`、`test_trash_dir_falls_back_to_same_volume_appdata`、`test_trash_dir_refuses_cross_volume`；`dupfind/web/static/js/state.js` 第 91–95 行；`dupfind/web/disposal.py::default_trash_for`。
 - 决策：前端使用后端默认隔离区接口或允许用户选择；在此之前，标准用户 C: 场景应记录为阻塞。
 
 ### D4 前端未渲染保护/不可处置字段，全受保护组仍可能显示复选框
+
+> **处理中（2026-11-30）**：已分发给独立会话渲染 `actionable`/保护标记并禁用全受保护组的勾选，完成后更新本节。
 
 - 现状：`results.js::isDisposable(group)` 只检查 `capabilities.canApply`、处置状态、`status === "confirmed"`、`physicalCount >= 2`；没有检查 `actionable`、`movableClusters`、`protectedFiles`、`blockReason`、`files[].protection`。结果页没有保护标签/原因；`group.summary.protectedGroups` 等后端字段未被消费。全受保护（两组都在 AppData/ProgramData）的组可能仍显示复选框，点选后预览才以跳过码 `protected`/`not_actionable` 拒绝。
 - 影响：J7/U5 按 PLAN “受保护/隔离区副本不可选并说明原因”判不通过。README 第 98 行已明确“v0.2 的 Web 页面没有可视化的保护面板或放行开关，受保护文件由服务端在预览/执行时排除”，这说明当前实现是有意降级，但与 PLAN 的“不可选并说明原因”仍不一致，发布说明不能同时声称两者都满足。
@@ -1285,25 +1291,28 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 
 ### D5 预览弹窗只给聚合，不显示逐组 keeper/removals
 
+> **处理中（2026-11-30）**：已分发给独立会话渲染 `preview.groups[]` 的逐组 keeper/removals，完成后更新本节。
+
 - 现状：`/api/apply/preview` 返回 `groups[]`（逐组 keeper/removals/freed/skipped），`test_m4_preview_reveal.py::test_preview_lists_keeper_and_removals_per_group` 已覆盖；但 `disposal.js` 的预览弹窗只渲染组数/文件数/释放/目录/扩展名/跳过原因，不渲染逐组明细；抽屉里才有逐组保留路径。
 - 影响：J3/U1 的“逐项核对”与“预览=执行”体验不完整；用户无法在最终确认前逐组核对 removals。
 - 决策：预览弹窗渲染 `groups[]`，或在验收口径中明确“抽屉负责逐组核对”。
 
-### D6 大额处置要求输入 `DELETE`，PLAN 要求勾选「我已核对」
+### D6 大额处置要求输入 `DELETE`，PLAN 要求勾选「我已核对」（已决策：不做）
 
 - 现状：`disposal.js` 在 `preview.requiresConfirmation` 时要求输入 `DELETE`；阈值是 >20 文件、>1 GiB 或 >=100 组。PLAN M4 明确“超过 20 文件或 1GiB 或 100 组要求勾选『我已核对』；不要求 DELETE（DELETE 只给不可逆清空）”。
 - 影响：J3/U1/U2 的确认交互与 PLAN 不一致；用户可能把可还原的处置误认为不可逆操作。
 - 证据：`dupfind/web/static/js/disposal.js` 第 185–200 行；`tests/test_negative_apply.py::test_apply_requires_confirm_for_hundred_groups`、`tests/test_web_disposal.py::test_apply_endpoint_requires_confirm_above_threshold` 覆盖服务端确认门禁。
-- 决策：按 PLAN 改为勾选，或修改 PLAN 并说明为什么可还原操作也要 DELETE。
+- **决策（2026-11-30，用户确认）：保留输入 `DELETE` 的现状，不做修改。** 发布说明与验收记录按现状描述，不按 PLAN 的勾选口径判定失败。
 
-### D7 清空 UI 使用 restore preview，不调用 `/api/empty/preview`，不带 fingerprint
+### D7 清空 UI 使用 restore preview，不调用 `/api/empty/preview`，不带 fingerprint（已解决 2026-11-30）
 
-- 现状：`disposal.js::confirmEmpty` 用 `/api/restore/preview` 取“本结果可还原文件”的事实，POST `/api/empty` 只发 `{trash, confirm:true}`；后端 `/api/empty/preview` 支持文件数、可释放、批次、未登记、fingerprint，并有测试，但前端未用。确认弹窗对未登记文件只给笼统警告，没有精确计数。
-- 影响：J5 按 PLAN “清空预览：文件数、可释放、批次、未登记文件”只能部分满足；缺少 fingerprint 使 UI 层少一道并发变化防护（后端仍在锁内复核）。
-- 证据：`dupfind/web/static/js/disposal.js::confirmEmpty`；`tests/test_m3_trash_center.py::test_empty_preview_reports_unregistered_files`、`test_empty_preview_is_read_only`、`tests/test_negative_trash.py::test_empty_rejects_fingerprint_after_mtime_change`。
-- 决策：接 `/api/empty/preview` 并在执行时带 fingerprint，或明确接受“restore preview + 后端锁内复核”的降级。
+- 原差距：`disposal.js::confirmEmpty` 用 `/api/restore/preview` 取事实，POST `/api/empty` 只发 `{trash, confirm:true}`，不带 fingerprint。
+- 现状：清空确认改为调用 `/api/empty/preview`（文件数、可释放、批次、未登记文件计数），执行时携带 `fingerprint`；指纹不可用或缺失时**禁止清空**（契约不变量 6），只在锁内复核，不再依赖“restore preview + 后端复核”的降级。批次归属只认绝对盘符路径的 manifest report。
+- 证据：`dupfind/web/static/js/disposal.js::confirmEmpty`、`tests/test_m3_trash_center.py::test_empty_preview_reports_unregistered_files`、`test_empty_preview_is_read_only`、`tests/test_negative_trash.py::test_empty_rejects_fingerprint_after_mtime_change`。
 
 ### D8 Web 还原走 legacy 请求，不使用 restoreToken
+
+> **处理中（2026-11-30）**：已分发给独立会话切到 `RestoreToken` 链路，完成后更新本节。
 
 - 现状：`disposal.js::confirmRestore` 发送 `{trash, reportPath, groupIds, onConflict, dryRun:false}`，没有 restoreToken；后端 `/api/restore` 仍保留 legacy 路径，令牌路径有单次、指纹、跨盘等测试。
 - 影响：J4 的还原功能可用，但 PLAN M3 的令牌约束（单次、预览后磁盘变化复核）没有在 Web 前端生效；不能用令牌测试证明前端安全。
@@ -1321,11 +1330,11 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 - 影响：W7 跨盘、J4/U1 的还原安全已恢复；三条用例从 strict xfail 变为**正常通过的回归用例**，不再以“预期失败”出现在全量结果里。
 - 记录：修复前三条用例确实是 strict xfail，不是悄悄删标记“变绿”；对应产品代码变更见 `dupfind/web/server.py`，提交说明中单独列出。
 
-### D10 组卡没有「在资源管理器中显示」，只有「复制路径」
+### D10 组卡没有「在资源管理器中显示」，只有「复制路径」（已解决 2026-11-30）
 
-- 现状：`/api/reveal` 已实现并有多条安全测试（`tests/test_m4_preview_reveal.py::test_reveal_accepts_report_file`、`test_reveal_rejects_path_outside_report`、`test_reveal_rejects_relative_and_unc`、`test_reveal_rejects_missing_file`、`test_reveal_never_launches_shell_metacharacters`），但 `results.js` 只提供「复制路径」，没有「在资源管理器中显示」按钮。
-- 影响：PLAN M4 组卡要求“在资源管理器中显示”；对长路径/深层目录用户不友好。J3 的核心判定不依赖它，但 M4 完整性受影响。
-- 决策：接 reveal 按钮，或明确 v0.2 不提供。
+- 原差距：`/api/reveal` 已实现并有安全测试，但 `results.js` 只提供「复制路径」。
+- 现状：文件行新增「打开所在文件夹」按钮，调用 `/api/reveal`（POST，路径必须在当前报告根下、不启动任意程序）；成功/失败都有 toast。
+- 证据：`dupfind/web/static/js/results.js::revealFile`、`tests/test_m4_preview_reveal.py` 各安全用例。
 
 ### D11 扫描取消、可移动盘、junction、无权限目录缺少完整 E2E
 
@@ -1352,7 +1361,7 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 |---|---|
 | `tests/test_scan_acceptance.py` | J1/J2/W5/W8；扫描确认、改名副本、只读、权限拒绝 |
 | `tests/test_coverage.py` | J2/J8；覆盖账分区、快速模式、取消/遍历不完整 |
-| `tests/test_m1_browse.py` | J1；`/api/browse` 后端（前端未接，D1） |
+| `tests/test_m1_browse.py` | J1；`/api/browse` 后端与路径规约（前端已接，D1 已解决） |
 | `tests/test_web_state.py` | J1/J3/J4；视图状态、扫描覆盖、执行后刷新保持 |
 | `tests/test_web_disposal.py` | J3/J4/J5/U1/U2/U3/U4；预览/执行/还原/清空/24h/阈值 |
 | `tests/test_web_plan.py` | J3/U1/U2/U4；100 组、计划令牌、partial、忽略/状态变化 |
@@ -1415,7 +1424,7 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 
 **发布签字前必须回答**
 
-1. D1–D8、D10 中哪些在 v0.2 发布前修复？哪些降级并在发布说明中写清？
+1. D1/D7/D10 已解决（2026-11-30，见各节）；D6 已决策不做（保留输入 DELETE 的现状）；D2/D3/D4/D5/D8 处理中，完成后逐项更新。仍未解决的项必须在发布说明中降级写清。
 2. D9 三条缺陷已在本批修复并转正；发布说明中无需再列为已知限制。
-3. 标准用户扫 C: 的隔离区路径（D3）是否有可接受的回退方案？若没有，是否需要限制 Web 只支持可写盘符根？
+3. 标准用户扫 C: 的隔离区路径（D3）处理中：Web 将改为消费后端默认隔离区（含同盘回退）；完成后需重跑 J3/J4/J5 的 C: 场景确认。
 4. 手工项中的 SKIP/BLOCKED（尤其 W3/W7/W8、P3、P8）是否已有替代证据？没有替代证据的 SKIP 不得计入通过率。
