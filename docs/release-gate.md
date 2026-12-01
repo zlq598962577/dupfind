@@ -99,6 +99,12 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1 -Python F:\AIWORKSP
 3. **冒烟脚本增强**（`packaging/smoke_packaged.py`）：无 Python PATH 检查、单实例检查、`--previous` 升级检查、卸载后用户数据保留检查。
 4. **两处测试硬编码盘符**（`tests/test_m3_trash_center.py`）：`trash/"C"` 在 F: 盘运行时目录不存在，改为取 `tmp_path.drive`。
 5. **`dupfind-web --help` 崩溃**（`dupfind/web/__main__.py`）：argparse 把帮助文本里的 `%LOCALAPPDATA%` 当格式符，`--help` 直接抛 `ValueError`。已改为 `%%LOCALAPPDATA%%`，回归见 `tests/test_launcher.py::test_web_main_help_renders_literal_percent`。
+6. **端口探测改用独占绑定**（`dupfind/web/__main__.py::port_available`，2026-12-01）
+   - 旧做法：先设 `SO_REUSEADDR` 再 `bind()`。Windows 的该选项允许两个 socket 绑定同一地址（双方都设置时），uvicorn 起服务正是这样绑的，于是探测返回「可用」而端口实际被占用——`select_port()` 与 `launcher.py` 的单实例检测都会失效。
+   - 实测复现（Windows 11）：占用方 `SO_REUSEADDR + listen` 后，旧探测 `bind` 成功；同一端口改用 `SO_EXCLUSIVEADDRUSE` 探测返回 `WinError 10048`。
+   - 新做法：`getattr(socket, "SO_EXCLUSIVEADDRUSE", None)` 做平台分支，Windows 上在 `bind()` **之前**设置独占选项，且**不**设 `SO_REUSEADDR`（两者同设会抛 `WinError 10022`）；非 Windows 保持不设选项的默认绑定。探测 socket 用 `with` 关闭，不残留占用（随后 uvicorn 风格的 `SO_REUSEADDR` 绑定仍成功）。
+   - 同步修改：`packaging/smoke_packaged.py::_free_port` 原用 `SO_REUSEADDR` 找空闲端口，会把已被 dupfind 占用的端口误判为空闲、让冒烟连到本机已有实例；一并改为独占探测。
+   - 回归：`tests/test_port_probe.py`（4 条：REUSEADDR 占用方、普通监听方、空闲端口、探测后不占端口）。修复前 `test_port_available_rejects_port_shared_via_reuseaddr` 失败，修复后全通过。
 
 ### 版本统一与最终构建
 
@@ -109,5 +115,6 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1 -Python F:\AIWORKSP
 ### 遗留（发布前需拍板）
 
 - **代码签名**：未签名，SmartScreen 会拦截一次。无证书时发布说明必须写清操作步骤。
-- **端口探测的 `SO_REUSEADDR`**：`port_available()` 在 Windows 上使用 `SO_REUSEADDR`；若占用方也设置了该选项，bind 可能“成功”而实际共享端口。常规程序不会设置，暂列已知风险；后续可改用 `SO_EXCLUSIVEADDRUSE` 探测。
 - **升级冒烟需要两个版本安装包**：CI 中应保留上一版产物，或用 `--previous` 指定；没有旧包时升级项只能人工确认。
+
+> 端口探测的 `SO_REUSEADDR` 假阳性已修复，见 §5 已修复第 6 条。
