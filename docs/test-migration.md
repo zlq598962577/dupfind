@@ -8,10 +8,14 @@
 > **后续更新（2026-11-30，master `ad7be0c`）**：当前 34 个 `test_*.py`、收集 **926 条**、全量 925 passed + 1 skipped（未启用 8.3 短名的卷上 skip 一条）。相比审计快照，新增 `tests/test_view_judgement.py`（非 Web，7 条）与 `tests/test_m4_consistency.py`（Web，21 条）。正文的 §1–§4 已按当前规模与行号重写；§5 的问题本身**依然存在**（未修复），只有引用行号已同步。引用规模时仍以 `pytest --collect-only` 为准。
 >
 > **后续更新（2026-12-01）**：§5.1–§5.5 的测试卫生遗留已全部修复，改动只在 `tests/` 与本文档，详见 §6.2。修复后全量仍为 926 条、全绿；仓库根 `.dupfind-cache` 运行前后不变。§5 正文保留为问题记录，行号与结论不再代表当前代码。
+>
+> **后续更新（2026-12-01，CLI 默认核对方式改为按内容核对）**：收集 **933 条**（+7：`test_scan_acceptance.py` 新增互斥用例 1 条，`test_web_state.py` 新增 3 条，`test_coverage.py` 新增硬链接 shared 组与 `--no-hash` 压制回归 2 条，另有 1 条既有用例拆分/补充）。本机默认 basetemp（C 盘，启用 8.3 短名）全量 **933 passed、0 skipped**；F 盘 basetemp 下 `test_trash_lock_canonicalizes_short_names` 仍会 skip，与本次改动无关。`test_scan_acceptance.py` 的用例 4 改为「默认按内容 + `--fast` 不确认 + `--content-only` 兼容」一条，并新增互斥用例，`scan` 调用点由 11 处变为 13 处，行号已同步；`dupfind/cli.py` 因新增 `--fast` 与来源判断整体后移，§5 的 `--cache` 行号同步为 `:153` / `:196`。`dupfind/verify.py` 补出「采样桶只剩 1 个代表时，硬链接簇仍报 shared 组」，并把同一修复覆盖到全量哈希分支；`dupfind/pipeline.py` 让 `--no-hash` 压过 `content_only`；`test_coverage.py` 行号随之后移（`CliRunner` 498 → 532）。
+
+> **后续更新（2026-12-01，合并隔离区冲突序号校验分支）**：收集 **949 条**、**36 个** `test_*.py`，全量 **949 passed、0 skipped**（默认 basetemp）。相比 933 条新增 `tests/test_restore_conflict_identity.py`（12 条，校验 `.dupfind-N` 后缀与 manifest 记录的 `conflictIndex` 一致）；`tests/test_coverage.py` 增至 28 条。`tests/test_port_probe.py`（4 条，Windows 独占端口探测）在 933 条那一版就已存在，本表原先漏列，现已补上。下文以 949 为当前基线。
 
 ## 0. 结论摘要
 
-- `tests/` 下共 34 个 `test_*.py`，pytest 收集 **926 条用例**；全量执行 **926 passed**（2026-12-01 复验，默认 basetemp）；在未启用 8.3 短名的卷上以 F 盘 basetemp 运行会 skip 一条（`tests/test_web_disposal.py::test_trash_lock_canonicalizes_short_names`），表现为 925 passed + 1 skipped。审计当时的 881 passed 是历史快照。
+- `tests/` 下共 36 个 `test_*.py`，pytest 收集 **949 条用例**；全量执行 **949 passed**（2026-12-01 合并后实测，默认 basetemp）；在未启用 8.3 短名的卷上以 F 盘 basetemp 运行会 skip 一条（`tests/test_web_disposal.py::test_trash_lock_canonicalizes_short_names`），表现为 948 passed + 1 skipped。审计当时的 881 passed 是历史快照。
 - Web（HTTP）测试文件 **14 个**，统一基座覆盖 **14/14**：11 个用 `tests/conftest.py` 的 `web_client` 夹具，3 个用 `tests/web_fixtures.py` 的 `make_web_client`；**整文件漏迁 0 个**。
 - 仅 **1 处**绕过工厂直接构造 `TestClient`，是受控例外：`tests/test_negative_gate_api.py` 故意缺客户端头的负向对照（详见 §5.5）。原先需要 `raise_server_exceptions=False` 的那处已改回 `make_web_client(app, raise_server_exceptions=False)`。
 - 共享 app 工厂 `tests/web_fixtures.py:make_app()` 统一把报告目录、忽略清单、空 `Config()` 与哈希缓存钉在 `tmp_path`；`grep -rn "ScanTaskManager(" tests/` 现在只剩工厂内部一处。
@@ -65,7 +69,7 @@ def web_client():
 
 ### 3.1 Web 基座覆盖
 
-> 下表为**审计时快照**（32 文件 / 881 条）。当前规模见 §0 与 §4，Web 文件数 14、总收集 926 条。
+> 下表为**审计时快照**（32 文件 / 881 条）。当前规模见 §0 与 §4，Web 文件数 14、总收集 949 条。
 
 | 指标 | 数量 | 说明 |
 |---|---:|---|
@@ -98,7 +102,7 @@ def web_client():
 | `test_apply_acceptance.py`（4） | 否，CLI 黑盒 | 不适用：`cli` 夹具 + `harness.scan` / `harness.apply_report` | 用例路径全部 `tmp_path`；但 CLI 默认缓存、配置、忽略清单从工作目录解析（见 §5.1、§5.2）。`scan` 调用在 36 行 | 不适用；有 CWD 间接写入 |
 | `test_apply_state.py`（11） | 否，领域纯函数 | 不适用 | 无，全部 `tmp_path` | 不适用 |
 | `test_contracts.py`（176） | 否，契约层 | 不适用 | 无，全部 `tmp_path`；`F:\...` 等只作为契约字符串样本，不落盘 | 不适用 |
-| `test_coverage.py`（25） | 否，pipeline 纯函数 + 进程内 CLI | 不适用 | 无，全部 `tmp_path`；pipeline 显式 `cache_path=None`（52、252、313）。注意：498 行 `CliRunner` 跑 `scan` 未禁缓存 | 不适用；有 CWD 间接写入 |
+| `test_coverage.py`（28） | 否，pipeline 纯函数 + 进程内 CLI | 不适用 | 无，全部 `tmp_path`；pipeline 显式 `cache_path=None`（52、206、287、348）。注意：532 行 `CliRunner` 跑 `scan` 未禁缓存（现为 596-608 行附近，见 §5.1 处置） | 不适用；有 CWD 间接写入 |
 | `test_filetypes.py`（10） | 否，纯函数 | 不适用 | 无文件系统操作 | 不适用 |
 | `test_fixture_builder.py`（8） | 否，夹具自测 | 不适用 | 无，全部 `tmp_path` | 不适用 |
 | `test_hardlink_acceptance.py`（1） | 否，CLI 黑盒 | 不适用：`cli` 夹具 + `harness.scan` | 用例路径 `tmp_path`；`scan` 调用在 41 行，CLI 默认缓存写工作目录（§5.1） | 不适用；有 CWD 间接写入 |
@@ -117,17 +121,19 @@ def web_client():
 | `test_negative_restore.py`（32） | 是 | `web_client` 夹具：69-79 | 无，全部 `tmp_path`；`default_trash_for` 钉到 `tmp_path`（82-90） | 统一基座 |
 | `test_negative_trash.py`（32） | 是 | `web_client` 夹具：35-46 | 无，全部 `tmp_path` | 统一基座 |
 | `test_p0_regressions.py`（51） | 否，领域与安全纯函数 | 不适用 | 无，全部 `tmp_path` | 不适用 |
+| `test_port_probe.py`（4） | 否，端口探测纯函数（Windows 专有，非 Windows 上整文件 skip） | 不适用：只调用 `dupfind.web.__main__.port_available` | 无文件系统写入；`bind` 到 `127.0.0.1:0` 由内核分配端口 | 不适用（本表原先漏列，现补） |
 | `test_report_filter.py`（13） | 否，纯函数 | 不适用 | 无文件系统操作 | 不适用 |
 | `test_report_snapshot.py`（13） | 是（2 个 HTTP 用例）+ 纯函数 | `make_web_client`：导入 142、169；使用 159、190 | 无，全部 `tmp_path` | 统一基座 |
 | `test_report_state.py`（19） | 否，纯函数 | 不适用 | 无，全部 `tmp_path` | 不适用 |
 | `test_restore.py`（88） | 否，restore 纯函数 | 不适用 | 无固定目录；1238、1672、1690、1709 用 `monkeypatch.chdir(tmp_path)` 验证相对路径拒绝，pytest 自动恢复 CWD | 不适用 |
+| `test_restore_conflict_identity.py`（12） | 否，restore 校验纯函数 | 不适用：直接构造 manifest 与隔离区目录 | 无，全部 `tmp_path`；`pytestmark` 在非 Windows 上整文件 skip | 不适用（本批新增） |
 | `test_safety_cache.py`（3） | 否，安全与缓存纯函数 | 不适用 | 无，全部 `tmp_path`；39-46 在 `tmp_path` 内建 junction | 不适用 |
-| `test_scan_acceptance.py`（9） | 否，CLI 黑盒 | 不适用：`cli` 夹具 + `harness.scan` | 用例路径全部 `tmp_path`；11 处 `scan` 调用均未传 `--cache` / `--config` / `--ignore-file`，CLI 默认值从工作目录解析（§5.1、§5.2） | 不适用；有 CWD 间接写入 |
+| `test_scan_acceptance.py`（10） | 否，CLI 黑盒 | 不适用：`cli` 夹具 + `harness.scan` | 用例路径全部 `tmp_path`；13 处 `scan` 调用均未传 `--cache` / `--config` / `--ignore-file`，CLI 默认值从工作目录解析（§5.1、§5.2） | 不适用；有 CWD 间接写入 |
 | `test_view_judgement.py`（7） | 否，纯函数 | 不适用：无 `TestClient` | 无，全部 `tmp_path`；用 `subprocess` 起 CLI 做等价对照 | 不适用（本批新增） |
 | `test_web_disposal.py`（75） | 是 | `web_client` 夹具：140-147；autouse 隔离默认隔离区：150-172 | 无固定目录；`default_trash_for` 钉到 `tmp_path`（150-172）。注意：146 行 `create_app` 未传 `ignore_path`，默认落到工作目录（当前用例不调用 `/api/ignore`，属潜在问题） | 统一基座；轻微遗留 §5.2 |
 | `test_web_gate.py`（29） | 是 | `make_web_client`：导入 83、187、211；使用 90、195、223 | 无，全部 `tmp_path` | 统一基座 |
 | `test_web_plan.py`（35） | 是 | `web_client` 夹具：448-458；622、652 直接在用例参数里用 `web_client` | 无，全部 `tmp_path`；`default_trash_for` 钉到 `tmp_path`（462-466） | 统一基座 |
-| `test_web_state.py`（15） | 是 | `web_client` 夹具：44-55 | 用例路径全部 `tmp_path`；但 333-363 的真实扫描会写工作目录 `.dupfind-cache`（§5.1） | 统一基座；见 §5.1 |
+| `test_web_state.py`（18） | 是 | `web_client` 夹具：44-55 | 用例路径全部 `tmp_path`；但 145-190（`test_scan_payload_defaults_to_content_mode`、`test_scan_payload_explicit_fast_mode_keeps_name_filtering`）与 394-424（`test_scan_task_exposes_coverage_when_finished`）的真实扫描会写工作目录 `.dupfind-cache`（§5.1） | 统一基座；见 §5.1 |
 
 ## 5. 发现的问题与证据
 
@@ -139,14 +145,14 @@ def web_client():
 
 - `tests/harness.py:26` 定义 `WORKSPACE_ROOT`；`discover_cli` 默认以仓库根为 root（115），所有候选 CLI 的 cwd 都是 root（125-155）；`DupfindCli.run` 用该 cwd 启动子进程（66-84）。
 - `tests/harness.py:190-200` 的 `scan()` 只传扫描根与 `--out`，不传 `--cache` / `--no-cache`。
-- 产品默认：`dupfind/cli.py:136` `--cache` 默认 `.dupfind-cache`；`dupfind/cli.py:174` 用 `Path(os.path.abspath(cache))`，按进程 CWD（仓库根）解析。
-- 触发点：`tests/test_scan_acceptance.py:95、118、132、146、152、166、179、193、233、253、269`；`tests/test_apply_acceptance.py:36`；`tests/test_hardlink_acceptance.py:41`；`tests/test_coverage.py:498`（`CliRunner` 进程内）；`tests/test_m6_protection.py:670`（若执行到哈希阶段）。
+- 产品默认：`dupfind/cli.py:153` `--cache` 默认 `.dupfind-cache`；`dupfind/cli.py:196` 用 `Path(os.path.abspath(cache))`，按进程 CWD（仓库根）解析。
+- 触发点：`tests/test_scan_acceptance.py:95、118、132、146、156、164、177、188、201、215、255、275、291`；`tests/test_apply_acceptance.py:36`；`tests/test_hardlink_acceptance.py:41`；`tests/test_coverage.py:532`（`CliRunner` 进程内）；`tests/test_m6_protection.py:670`（若执行到哈希阶段）。
 
 **来源链 2：Web 测试中的真实扫描**
 
 - `tests/test_web_state.py:44-55` 的 `ScanTaskManager(tmp_path / "reports")` 未传 `cache_path`。
 - `dupfind/web/tasks.py:144` 的默认值是 `Path(os.path.abspath(".dupfind-cache"))`，在 pytest 进程 CWD（仓库根）解析。
-- `tests/test_web_state.py:333-363` 的 `test_scan_task_exposes_coverage_when_finished` POST `/api/scan` 且 `noHash=False`；`dupfind/pipeline.py:208-221` 会 `cache.load()` / `cache.save()`，于是写入仓库根。
+- `tests/test_web_state.py:394-424` 的 `test_scan_task_exposes_coverage_when_finished` POST `/api/scan` 且 `noHash=False`；`tests/test_web_state.py:145-179` 的 `test_scan_payload_defaults_to_content_mode` 与 `test_scan_payload_explicit_fast_mode_keeps_name_filtering` 同样走真实扫描（`_scan_task` 未传 `cache_path`）。`dupfind/pipeline.py:208-224` 会 `cache.load()` / `cache.save()`，于是写入仓库根。
 
 **影响**：缓存跨运行共享并随扫描规模增长；并行测试会话写同一文件；理论上同路径、同大小、同 mtime 时会复用旧摘要。已用 `.gitignore` 遮蔽，不污染 git 状态，但污染工作区且不完全可复现。
 
@@ -162,7 +168,7 @@ def web_client():
 - `dupfind/web/server.py:541`：`create_app` 未传 `ignore_path` 时使用 `default_ignore_path()`（CWD）；`tests/test_web_disposal.py:146` 属于这种情况。当前该文件不调用 `/api/ignore`，属潜在问题。
 - **风险**：仓库根若存在 `dupfind.toml` / `dupfind-ignore.json`（`.gitignore:12-13` 说明它们可能出现在开发者的工作区），CLI 黑盒与 Web 测试的行为会悄悄变化（排除目录、大小阈值、线程数、忽略目录），在干净检出上绿、在开发机上红，或反之。当前 worktree 根没有这两个文件，所以本次全量通过。
 - **建议**：CLI 测试显式传 `--config <tmp>/dupfind.toml` 与 `--ignore-file <tmp>/dupfind-ignore.json`（或 `--no-ignore`）；Web fixture 显式传 `config=Config()` 与 `ignore_path=tmp_path / "dupfind-ignore.json"`。
-- **处置**：✅ 2026-12-01 已修复。`harness.isolation_flags()` 在输出/报告目录旁写空 `dupfind.toml` 与空忽略清单，并把 `--config` / `--ignore-file` 注入所有 CLI 调用；Web 侧 `make_app` / `make_scan_manager` 显式传 `config=Config()` 与 `ignore_path=tmp_path / "dupfind-ignore.json"`。已用仓库根放置敌意 `dupfind.toml`（`minSize="1GB"`）与敌意 `dupfind-ignore.json` 做反向验证，全量仍 926 passed。
+- **处置**：✅ 2026-12-01 已修复。`harness.isolation_flags()` 在输出/报告目录旁写空 `dupfind.toml` 与空忽略清单，并把 `--config` / `--ignore-file` 注入所有 CLI 调用；Web 侧 `make_app` / `make_scan_manager` 显式传 `config=Config()` 与 `ignore_path=tmp_path / "dupfind-ignore.json"`。已用仓库根放置敌意 `dupfind.toml`（`minSize="1GB"`）与敌意 `dupfind-ignore.json` 做反向验证，全量仍 926 passed（当时基线；现为 949 passed）。
 
 ### 5.3 固定端口 8123
 
@@ -200,7 +206,7 @@ def web_client():
 ### 6.1 结论
 
 - **统一基座目标已满足**：14/14 个 Web（HTTP）测试文件都使用 `base_url=http://127.0.0.1:8123` + `X-Dupfind-Client: web`；**仍未使用统一基座的测试文件为 0 个**。
-- **回归规模已超过历史基线**：原 273 条是 master `878ab12` 的历史规模；当前收集 **926 条**（`ad7be0c`），2026-12-01 复验全量 926 passed（F 盘 basetemp 下为 925 passed + 1 skipped）。3 条历史 strict xfail 已在本批修复并转正（修复前确为预期失败，不是删除标记“变绿”）：
+- **回归规模已超过历史基线**：原 273 条是 master `878ab12` 的历史规模；当前收集 **949 条**（2026-12-01 合并后实测，`ad7be0c` 时为 926 条），全量 949 passed（F 盘 basetemp 下为 948 passed + 1 skipped）。3 条历史 strict xfail 已在本批修复并转正（修复前确为预期失败，不是删除标记“变绿”）：
   - `tests/test_negative_apply.py` `test_apply_invalid_drive_trash_should_report_trash_invalid` — 无效盘符隔离区改报 422 `trash_invalid`
   - `tests/test_negative_restore.py` `test_token_restore_rejects_cross_drive_report_root` — 执行层补盘符比较
   - `tests/test_negative_restore.py` `test_token_restore_rejects_mismatched_request_group_ids` — 执行端比对请求 `groupIds`
@@ -211,7 +217,7 @@ def web_client():
 
 > 以下动作均只改 `tests/`（第 8 行例外，需要改 `docs/release-gate.md`，不在本批授权范围）。
 >
-> **后续更新（2026-12-01）**：第 1–7 行已全部落地，改动只涉及 `tests/`；全量 `pytest` 仍为 926 条、全绿，且运行前后仓库根 `.dupfind-cache` 的大小与 mtime 均未变化（1,849,478 字节 / 2026-11-30 10:52:25）。为验证隔离确实生效，曾在仓库根临时放入敌意 `dupfind.toml`（`minSize = "1GB"`、`threads = 1`）与 `dupfind-ignore.json`（忽略 `F:\AIWORKSPACE\work`）后重跑，结果不变；验证后已删除这两个文件。
+> **后续更新（2026-12-01）**：第 1–7 行已全部落地，改动只涉及 `tests/`；全量 `pytest` 当时为 926 条、全绿（现为 949 条），且运行前后仓库根 `.dupfind-cache` 的大小与 mtime 均未变化（1,849,478 字节 / 2026-11-30 10:52:25）。为验证隔离确实生效，曾在仓库根临时放入敌意 `dupfind.toml`（`minSize = "1GB"`、`threads = 1`）与 `dupfind-ignore.json`（忽略 `F:\AIWORKSPACE\work`）后重跑，结果不变；验证后已删除这两个文件。
 
 | 状态 | 优先级 | 动作 | 涉及文件与行号 | 验收标准 |
 |---|---|---|---|---|
@@ -231,6 +237,7 @@ def web_client():
 F:/AIWORKSPACE/work/dupfind/.venv/Scripts/python.exe -m pytest tests --collect-only -q -p no:cacheprovider
 # 审计当时结果：881 tests collected（收口后；首次为 880）
 # 当前（ad7be0c）结果：926 tests collected
+# 2026-12-01 合并三个分支后：949 tests collected（36 个 test_*.py）
 
 # 2) 全量执行（唯一 basetemp）
 F:/AIWORKSPACE/work/dupfind/.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp=<唯一目录>
@@ -255,7 +262,8 @@ grep -c "pytest-of" .dupfind-cache   # 5310
 
 ```text
 F:/AIWORKSPACE/work/dupfind/.venv/Scripts/python.exe -m pytest -q -p no:cacheprovider
-# 926 passed in 39.11s
+# 926 passed in 39.11s（2026-12-01 修复后复验）
+# 949 passed in 37.44s（2026-12-01 合并隔离区冲突序号校验分支后）
 
 F:/AIWORKSPACE/work/dupfind/.venv/Scripts/python.exe -m ruff check dupfind tests --select E,F,W,B,UP --ignore E501,B008
 # All checks passed!
@@ -265,5 +273,5 @@ stat -c '%s %y' .dupfind-cache
 # 运行后：1849478 2026-11-30 10:52:25.684780700 +0800（未变化）
 ```
 
-- 复验时未传 `--basetemp`，用的是 pytest 默认临时目录，同样全绿；F 盘 basetemp 下会额外 skip 一条 8.3 短名用例（`test_trash_lock_canonicalizes_short_names`，该卷未启用短名），因此 926 条可能表现为 `926 passed` 或 `925 passed + 1 skipped`，两者都算达标。
+- 复验时未传 `--basetemp`，用的是 pytest 默认临时目录，同样全绿；F 盘 basetemp 下会额外 skip 一条 8.3 短名用例（`test_trash_lock_canonicalizes_short_names`，该卷未启用短名），因此 949 条可能表现为 `949 passed` 或 `948 passed + 1 skipped`，两者都算达标。
 - 运行后 `.dupfind-cache` 的大小与 mtime 均未变化，§5.1 的 CWD 写入已消除。

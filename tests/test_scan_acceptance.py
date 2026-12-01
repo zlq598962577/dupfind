@@ -137,17 +137,29 @@ def test_case_03_zero_byte_files_never_grouped(cli, data_root, tmp_path):
     assert find_groups_with_paths(report, empty_a, empty_b) == []
 
 
-def test_case_04_img1_img12_needs_content_only(cli, data_root, tmp_path):
-    """用例 4：img1/img12 默认不作候选；--content-only 下内容相同才确认。"""
+def test_case_04_img1_img12_found_by_default_and_fast_misses(cli, data_root, tmp_path):
+    """用例 4：默认按内容核对，img1/img12 直接确认；--fast 才退回名字规则。"""
     img1, img12 = make_img_pair(data_root, size=SIZE, seed=7)
     assert img1.read_bytes() == img12.read_bytes()
 
     default_out = tmp_path / "case04-default.json"
     default_result = scan(cli, data_root, default_out)
-    assert default_result.returncode == 1, default_result.debug()
+    assert default_result.returncode == 0, default_result.debug()
     default_report = load_report(default_out)
-    assert find_groups_with_paths(default_report, img1, img12) == []
+    default_groups = find_groups_with_paths(default_report, img1, img12)
+    assert len(default_groups) == 1, default_report["groups"]
+    assert default_groups[0]["status"] == "confirmed"
+    assert int(default_groups[0]["savingsBytes"]) == SIZE
+    assert default_report["scan"]["options"]["mode"] == "content"
 
+    fast_out = tmp_path / "case04-fast.json"
+    fast_result = scan(cli, data_root, fast_out, "--fast")
+    assert fast_result.returncode == 1, fast_result.debug()
+    fast_report = load_report(fast_out)
+    assert find_groups_with_paths(fast_report, img1, img12) == []
+    assert fast_report["scan"]["options"]["mode"] == "name"
+
+    # 既有脚本的 --content-only 语义不变：仍然按内容核对
     content_out = tmp_path / "case04-content-only.json"
     content_result = scan(cli, data_root, content_out, "--content-only")
     assert content_result.returncode == 0, content_result.debug()
@@ -155,7 +167,17 @@ def test_case_04_img1_img12_needs_content_only(cli, data_root, tmp_path):
     groups = find_groups_with_paths(content_report, img1, img12)
     assert len(groups) == 1, content_report["groups"]
     assert groups[0]["status"] == "confirmed"
-    assert int(groups[0]["savingsBytes"]) == SIZE
+
+
+def test_case_04b_fast_and_content_only_are_mutually_exclusive(cli, data_root, tmp_path):
+    """用例 4（补充）：--fast 与 --content-only 同时给出是用法错误（退出码 2）。"""
+    make_img_pair(data_root, size=SIZE, seed=7)
+
+    out = tmp_path / "case04-conflict.json"
+    result = scan(cli, data_root, out, "--fast", "--content-only")
+    assert result.returncode == 2, result.debug()
+    assert "--fast" in result.output and "--content-only" in result.output
+    assert not out.exists(), "用法错误时不应写出报告"
 
 
 def test_case_05_excluded_directories_are_skipped_and_counted(cli, data_root, tmp_path):

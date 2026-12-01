@@ -43,8 +43,9 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m dupfind.web --port 8123 
 **常用 CLI（用于制造测试数据或对照）**
 
 ```powershell
-F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m dupfind.cli scan D:\dupfind-lab\j2 --out D:\dupfind-lab\reports\j2.json --content-only
-F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m dupfind.cli scan D:\dupfind-lab\j2 --out D:\dupfind-lab\reports\j2-fast.json --no-hash
+F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m dupfind.cli scan D:\dupfind-lab\j2 --out D:\dupfind-lab\reports\j2.json
+F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m dupfind.cli scan D:\dupfind-lab\j2 --out D:\dupfind-lab\reports\j2-fast.json --fast
+F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m dupfind.cli scan D:\dupfind-lab\j2 --out D:\dupfind-lab\reports\j2-nohash.json --no-hash
 F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m dupfind.cli apply D:\dupfind-lab\reports\j2.json --dry-run
 F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m dupfind.cli restore D:\dupfind-lab\_dupfind_trash --dry-run --on-conflict skip
 F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m dupfind.cli empty D:\dupfind-lab\_dupfind_trash --dry-run
@@ -62,16 +63,16 @@ cd F:\AIWORKSPACE\work\dupfind
 F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m pytest -q --basetemp=F:\AIWORKSPACE\work\dupfind\.pytest-tmp-manual
 ```
 
-2026-11-30 在 `master`（`ad7be0c`）上 `pytest --collect-only -q` 实测收集 **926** 条（34 个 `test_*.py`）。用例数会随开发变化，以命令输出为准。
+2026-11-30 在 `master`（`ad7be0c`）上 `pytest --collect-only -q` 实测收集 **926** 条（34 个 `test_*.py`）；2026-12-01 CLI 默认改为按内容核对、补上 `--no-hash` 与硬链接的回归用例、并合入隔离区冲突序号校验分支后为 **949** 条（36 个 `test_*.py`）。用例数会随开发变化，以命令输出为准。
 
 ```text
-926 tests collected in 1.14s
+949 tests collected in 1.18s
 ```
 
-- 收集总数：**926**（`pytest --collect-only -q`；34 个 `test_*.py`）。
-- 若把 basetemp 指到未启用 8.3 短名的卷（例如 `build.ps1` 的 `.pytest-tmp-build`），`tests/test_web_disposal.py::test_trash_lock_canonicalizes_short_names` 会 skip，结果变为 925 passed + 1 skipped；两者都是全绿。
+- 收集总数：**949**（`pytest --collect-only -q`；36 个 `test_*.py`）。
+- 若把 basetemp 指到未启用 8.3 短名的卷（例如 `build.ps1` 的 `.pytest-tmp-build`），`tests/test_web_disposal.py::test_trash_lock_canonicalizes_short_names` 会 skip，结果变为 948 passed + 1 skipped；两者都是全绿。
 - 曾经的 3 条 strict xfail（D9：无效盘符隔离区 500、restore 跨盘、restore 忽略请求 groupIds）已在本批修复并转成正常回归用例，全量结果里不再有 xfailed。
-- 因此本次基线记录为“**925 passed + 1 skipped**（默认 basetemp，`ad7be0c`）”；在未启用短名的卷上 925 passed + 1 skipped 即全绿。修复记录与三条回归用例见 D9。
+- 因此本次基线记录为“**925 passed + 1 skipped**（默认 basetemp，`ad7be0c`）”；在未启用短名的卷上 925 passed + 1 skipped 即全绿。修复记录与三条回归用例见 D9。当前基线已推进到 **949 条**（2026-12-01 合并后实测 `949 passed`，见 README 测试基线）。
 
 **负向用例**
 
@@ -97,7 +98,7 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 
 **PLAN §6 自动化条目的边界**
 
-- PLAN 提到的“原 273 个测试全绿”是历史基线；当前仓库测试已扩充到 926 条。本轮按当前 926 条全量运行，没有单独筛出历史 273 条子集；如果发布门禁要求逐条证明那 273 条，需要在对应的基线提交上另跑一次并单独归档。
+- PLAN 提到的“原 273 个测试全绿”是历史基线；当前仓库测试已扩充到 949 条。本轮按当前 949 条全量运行，没有单独筛出历史 273 条子集；如果发布门禁要求逐条证明那 273 条，需要在对应的基线提交上另跑一次并单独归档。
 - 本矩阵按当前收集与运行结果记录，不把历史 273 条与新增用例混写成一个“全部通过”的数字。
 - PLAN 提到的 CSV 注入与缩略图 415/413 属 v0.2.1 范围；当前 v0.2 源码没有 CSV 导出，也没有缩略图端点，故不纳入本矩阵，也不伪造对应测试。
 - 真机上的硬链接、junction、可移动盘、无权限目录、断网与 SmartScreen 仍需人工；对应自动化只能作为辅助证据。
@@ -211,9 +212,11 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 
 **自动化覆盖**
 
-- 已由 `tests/test_scan_acceptance.py::test_case_04_img1_img12_needs_content_only` 覆盖 `--content-only` 找到改名副本。
+- 已由 `tests/test_scan_acceptance.py::test_case_04_img1_img12_found_by_default_and_fast_misses` 覆盖「默认按内容核对找到改名副本、`--fast` 不确认、`--content-only` 语义不变」。
+- 已由 `tests/test_scan_acceptance.py::test_case_04b_fast_and_content_only_are_mutually_exclusive` 覆盖 `--fast` 与 `--content-only` 同时给出时的用法错误（退出码 2）。
+- 已由 `tests/test_web_state.py::test_scan_payload_defaults_to_content_mode`、`test_scan_payload_explicit_fast_mode_keeps_name_filtering`、`test_meta_defaults_match_ui_thorough_mode` 覆盖 Web 后端默认值与 UI「按内容核对」一致、显式快速模式仍按名字规则。
 - 已由 `tests/test_scan_acceptance.py::test_case_08_no_hash_reports_all_suspect` 覆盖 `--no-hash` 全部为 suspected。
-- 已由 `tests/test_coverage.py::test_name_filtered_out`、`test_content_only_has_no_name_filtering`、`test_hash_skipped_with_no_hash`、`test_report_writes_and_reloads_coverage` 覆盖覆盖账分区、快速模式跳过原因与报告重载。
+- 已由 `tests/test_coverage.py::test_name_filtered_out`、`test_content_only_has_no_name_filtering`、`test_shared_hardlink_survives_content_mode_with_other_same_size`、`test_hash_skipped_with_no_hash`、`test_report_writes_and_reloads_coverage` 覆盖覆盖账分区、快速模式跳过原因、按内容核对时硬链接 shared 组与报告重载。
 - 完成页覆盖账的视觉呈现与“从快速模式切回内容模式”的页面流程：**需人工执行**。
 
 ---

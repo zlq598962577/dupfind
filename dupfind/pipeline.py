@@ -195,7 +195,10 @@ class _Run:
             return PipelineResult(files=result.files, stats=stats, groups=[], candidate_count=0, hashed=False)
 
         normalizer = FilenameNormalizer(tuple(options.config.copy_markers))
-        if options.content_only:
+        # ``no_hash`` 的语义是「只做名字+大小筛选」（见 ``mode`` 与 README）：
+        # 它必须压过 ``content_only``，否则「--no-hash + 按内容核对（新默认）」
+        # 会把整卷所有同大小文件塞进一个 suspect 组，与文档描述相悖。
+        if options.content_only and not options.no_hash:
             candidates = content_only_groups(result.files, normalizer)
         else:
             candidates = build_candidate_groups(result.files, normalizer)

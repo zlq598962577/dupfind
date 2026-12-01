@@ -219,11 +219,45 @@ class Verifier:
         records: list[GroupRecord] = []
         for bucket in sample_buckets.values():
             if len(bucket) < 2:
-                # 采样成功但同采样摘要没有伙伴，未进入全量哈希
+                # 采样成功但同采样摘要没有伙伴，未进入全量哈希。
+                # 但互为硬链接的簇仍要作为 shared 组报出来：按内容核对时它们
+                # 会和同大小的其它文件落在同一个候选组里，若只按「代表文件」
+                # 计数，这条「这些路径其实是同一个文件」的信息就丢了。
                 for entry in bucket:
                     self._tag(entry, SAMPLE_ONLY)
+                records.extend(self._shared_records(bucket, identity_groups))
                 continue
             records.extend(self._confirm(bucket, identity_groups))
+        return records
+
+    @staticmethod
+    def _shared_records(
+        entries: list[FileEntry],
+        identity_groups: dict[object, list[FileEntry]],
+    ) -> list[GroupRecord]:
+        """把「互为硬链接的簇」补成 shared 组。
+
+        按内容核对时，硬链接簇与同大小的其它文件落在同一个候选组里，但采样与
+        全量哈希都只按「代表文件」计数。一旦某条分支不再产出 confirmed 组
+        （采样无伙伴、或全量内容不同），这条「这些路径其实是同一个文件」的
+        信息就会丢：coverage 已把这些路径标成 SHARED，却没有任何 record 承载，
+        结果页的「硬链接组」显示 0，与覆盖账自相矛盾。
+
+        采样桶与全量哈希两条分支都要调用它，否则修复只覆盖一半。
+        """
+        records: list[GroupRecord] = []
+        for entry in entries:
+            cluster = identity_groups[entry.identity]
+            if len(cluster) > 1:
+                records.append(
+                    GroupRecord(
+                        id=0,
+                        status="shared",
+                        size=entry.size,
+                        savings_bytes=0,
+                        files=cluster,
+                    )
+                )
         return records
 
     def _confirm(
@@ -248,6 +282,9 @@ class Verifier:
                 # 不塞进 unprocessed —— 否则普通扫描的 unprocessed 会虚高到接近全量。
                 for entry in members:
                     self._tag(entry, CONTENT_COMPARED)
+                # 这一支同样不产 confirmed 组，硬链接簇的 shared 信息必须在这里
+                # 补回来，否则与采样分支的修复不对称（见 _shared_records）。
+                records.extend(self._shared_records(members, identity_groups))
                 continue
             expanded: list[FileEntry] = []
             for entry in members:

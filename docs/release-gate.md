@@ -109,7 +109,7 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1 -Python F:\AIWORKSP
 ### 版本统一与最终构建
 
 - `dupfind/__init__.py`、`pyproject.toml`、`packaging/build.ps1`、`packaging/dupfind.iss` 已统一为 `0.2.0`。
-- 当批构建（2026-11-30）：全量 `881 passed`（0 skipped）、ruff 全绿后，PyInstaller + Inno Setup 产出 `dupfind-0.2.0-setup.exe`（22.6 MB）；`build.ps1` 内置冒烟四项（安装 / 无 Python 运行 / 单实例 / 卸载）通过；升级冒烟 `0.2.0 --previous 0.1.1` 通过。当前仓库测试已扩到 **926 条收集 / 925 passed + 1 skipped**（`ad7be0c`，见 README 测试基线），重建安装包时应以新数字为准。
+- 当批构建（2026-11-30）：全量 `881 passed`（0 skipped）、ruff 全绿后，PyInstaller + Inno Setup 产出 `dupfind-0.2.0-setup.exe`（22.6 MB）；`build.ps1` 内置冒烟四项（安装 / 无 Python 运行 / 单实例 / 卸载）通过；升级冒烟 `0.2.0 --previous 0.1.1` 通过。当前仓库测试已扩到 **949 条收集 / 949 passed**（2026-12-01 合并后实测，见 README 测试基线），重建安装包时应以新数字为准。
 - 当批 `dist\installer` 下保留 `0.1.0` / `0.1.1` 两份旧包用于升级对照；**当前工作区只剩 `0.1.0`**，0.1.1 已丢失。
 
 ### 遗留（发布前需拍板）
