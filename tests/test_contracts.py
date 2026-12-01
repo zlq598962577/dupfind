@@ -1095,6 +1095,7 @@ def test_error_codes_are_frozen() -> None:
         "group_ids_required": 400,
         "invalid_keeper": 422,
         "config_invalid": 422,
+        "state_invalid": 422,
     }
     assert ERROR_CODES == set(expected)
     assert {code.value: ERROR_HTTP_STATUS[code] for code in ErrorCode} == expected

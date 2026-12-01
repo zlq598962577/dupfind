@@ -2,6 +2,7 @@
 
 import {
   $, el, button, toast, formatBytes, formatTime, formatAge, basename, copyText, parseSize,
+  openModal, closeModal,
 } from "./dom.js";
 import { api } from "./api.js";
 import {
@@ -1168,12 +1169,45 @@ function buildGroupFooter(group, disposalState) {
     if ((disposalState === "handled" || disposalState === "partial") && state.capabilities && state.capabilities.canRestore) {
       actions.append(button("还原此组", "secondary-btn small", () => document.dispatchEvent(new CustomEvent("dupfind:restore-group", { detail: { groupId: group.id } }))));
     }
+    if (disposalState === "handled" || disposalState === "partial") {
+      // 状态失同步的手工兜底（GAP-ANALYSIS §5 P2）：还原已落盘但状态没回填时，
+      // 用户此前只能走 CLI 或手改 state.json。这里只改状态，不动文件。
+      actions.append(button("恢复为待处理", "secondary-btn small", () => confirmResetGroup(group)));
+    }
     if (disposalState !== "handled") {
       actions.append(button("忽略此组", "secondary-btn small", () => setGroupState(group.id, "ignored")));
     }
   }
   if (actions.children.length > 0) wrap.append(actions);
   return wrap;
+}
+
+/** 「恢复为待处理」的二次确认：如实说明它只改状态、以及两个后果。 */
+function confirmResetGroup(group) {
+  const nodes = [];
+  nodes.push(
+    el(
+      "p",
+      "note",
+      "这会把本组的状态改回「待处理」，已移入隔离区的文件不会被还原，也不会被删除。",
+    ),
+  );
+  nodes.push(
+    el(
+      "p",
+      "note",
+      "适用场景：还原已经完成、但结果页仍显示为已处置（状态回填失败）。如果文件其实还在隔离区，恢复后将不再从本页提供「还原此组」——需要还原请先还原、再恢复，或使用命令行；此时再次处置也不会重复移动它们。",
+    ),
+  );
+  nodes.push(el("p", "note", "恢复后本组会重新计入可节省空间，也可以再次预览处置；再次处置仍要经过预览确认。"));
+  const cancel = button("取消", "ghost-btn", closeModal);
+  const go = el("button", "primary-btn", "恢复为待处理");
+  go.type = "button";
+  go.addEventListener("click", () => {
+    closeModal();
+    setGroupState(group.id, "pending");
+  });
+  openModal("恢复为待处理", nodes, [cancel, go]);
 }
 
 async function setGroupState(groupId, nextState) {
