@@ -85,11 +85,13 @@ def test_launcher_ignores_foreign_service_on_default_port(monkeypatch):
         def log_message(self, *args):
             pass
 
-    server = http.server.HTTPServer(("127.0.0.1", 8123), _Handler)
+    # 绑端口 0 由系统分配：固定 8123 会和本机已有服务或并行测试会话互抢。
+    server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        assert launcher._is_dupfind(8123) is False
+        assert launcher._is_dupfind(port) is False
     finally:
         server.shutdown()
         server.server_close()
@@ -115,16 +117,9 @@ def test_launcher_recognises_dupfind_meta(monkeypatch):
 
 
 def test_quit_endpoint_requests_shutdown(tmp_path: Path):
-    from dupfind.web.disposal import DisposalTaskManager
-    from dupfind.web.server import create_app
-    from dupfind.web.tasks import ScanTaskManager
-    from web_fixtures import make_web_client
+    from web_fixtures import make_app, make_web_client
 
-    app = create_app(
-        manager=ScanTaskManager(tmp_path / "reports"),
-        disposal=DisposalTaskManager(),
-        ignore_path=tmp_path / "dupfind-ignore.json",
-    )
+    app = make_app(tmp_path)
     stopped: list[bool] = []
     app.state.shutdown = lambda: stopped.append(True)
     with make_web_client(app) as client:
@@ -134,32 +129,18 @@ def test_quit_endpoint_requests_shutdown(tmp_path: Path):
 
 
 def test_quit_endpoint_reports_unsupported(tmp_path: Path):
-    from dupfind.web.disposal import DisposalTaskManager
-    from dupfind.web.server import create_app
-    from dupfind.web.tasks import ScanTaskManager
-    from web_fixtures import make_web_client
+    from web_fixtures import make_app, make_web_client
 
-    app = create_app(
-        manager=ScanTaskManager(tmp_path / "reports"),
-        disposal=DisposalTaskManager(),
-        ignore_path=tmp_path / "dupfind-ignore.json",
-    )
+    app = make_app(tmp_path)
     with make_web_client(app) as client:
         body = client.post("/api/quit", json={}).json()
     assert body["stopping"] is False
 
 
 def test_quit_endpoint_requires_client_header(tmp_path: Path):
-    from dupfind.web.disposal import DisposalTaskManager
-    from dupfind.web.server import create_app
-    from dupfind.web.tasks import ScanTaskManager
-    from web_fixtures import make_web_client
+    from web_fixtures import make_app, make_web_client
 
-    app = create_app(
-        manager=ScanTaskManager(tmp_path / "reports"),
-        disposal=DisposalTaskManager(),
-        ignore_path=tmp_path / "dupfind-ignore.json",
-    )
+    app = make_app(tmp_path)
     with make_web_client(app) as client:
         response = client.post("/api/quit", json={}, headers={"X-Dupfind-Client": ""})
     assert response.status_code == 403

@@ -486,6 +486,7 @@ def test_cli_scan_maps_coverage_error_to_report_exit_code(tmp_path: Path, monkey
     from typer.testing import CliRunner
 
     import dupfind.cli as cli_module
+    from harness import isolation_flags
 
     make_copy_pair(tmp_path, stem="文件", ext=".pdf", size=SIZE, seed=40)
     out = tmp_path / "report.json"
@@ -495,5 +496,8 @@ def test_cli_scan_maps_coverage_error_to_report_exit_code(tmp_path: Path, monkey
 
     monkeypatch.setattr(cli_module, "build_report", boom)
     runner = CliRunner()
-    result = runner.invoke(cli_module.app, ["scan", str(tmp_path), "--out", str(out)])
+    result = runner.invoke(
+        cli_module.app,
+        ["scan", str(tmp_path), "--out", str(out), *isolation_flags(tmp_path)],
+    )
     assert result.exit_code == 3, (result.exit_code, result.stdout, result.exception)

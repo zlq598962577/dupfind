@@ -59,21 +59,11 @@ pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="dupfind 仅支�
 # ---------------------------------------------------------------------------
 
 
-def _make_app(tmp_path: Path):
-    from dupfind.web.disposal import DisposalTaskManager
-    from dupfind.web.server import create_app
-    from dupfind.web.tasks import ScanTaskManager
-
-    return create_app(
-        manager=ScanTaskManager(tmp_path / "reports"),
-        disposal=DisposalTaskManager(),
-        ignore_path=tmp_path / "dupfind-ignore.json",
-    )
-
-
 @pytest.fixture
 def client(tmp_path: Path, web_client):
-    return web_client(_make_app(tmp_path))
+    from web_fixtures import make_app
+
+    return web_client(make_app(tmp_path))
 
 
 @pytest.fixture(autouse=True)

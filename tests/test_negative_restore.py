@@ -67,16 +67,9 @@ def report_path(tmp_path: Path, data: Path) -> Path:
 
 @pytest.fixture
 def client(tmp_path: Path, web_client):
-    from dupfind.web.disposal import DisposalTaskManager
-    from dupfind.web.server import create_app
-    from dupfind.web.tasks import ScanTaskManager
+    from web_fixtures import make_app
 
-    app = create_app(
-        manager=ScanTaskManager(tmp_path / "reports"),
-        disposal=DisposalTaskManager(),
-        ignore_path=tmp_path / "dupfind-ignore.json",
-    )
-    return web_client(app)
+    return web_client(make_app(tmp_path))
 
 
 @pytest.fixture(autouse=True)

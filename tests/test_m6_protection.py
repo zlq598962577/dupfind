@@ -659,6 +659,7 @@ def test_cli_scan_maps_protection_contract_error_to_usage(tmp_path, monkeypatch)
     import dupfind.cli as cli_module
     from dupfind.contracts import ContractError, ErrorCode
     from fixture_builder import make_copy_pair
+    from harness import isolation_flags
 
     make_copy_pair(tmp_path, stem="报告", ext=".pdf")
     out = tmp_path / "report.json"
@@ -667,6 +668,9 @@ def test_cli_scan_maps_protection_contract_error_to_usage(tmp_path, monkeypatch)
         raise ContractError(ErrorCode.CONFIG_INVALID, "protection.builtinVersion 超出允许范围")
 
     monkeypatch.setattr(cli_module.ScanOptions, "snapshot", boom)
-    result = CliRunner().invoke(cli_module.app, ["scan", str(tmp_path), "--out", str(out)])
+    result = CliRunner().invoke(
+        cli_module.app,
+        ["scan", str(tmp_path), "--out", str(out), *isolation_flags(tmp_path)],
+    )
     assert result.exit_code == 2, (result.exit_code, result.stdout, result.exception)
     assert isinstance(result.exception, SystemExit), "ContractError 不能漏成 traceback"

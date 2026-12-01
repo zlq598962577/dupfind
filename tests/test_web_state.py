@@ -42,17 +42,11 @@ def report_path(tmp_path: Path, data: Path) -> Path:
 
 @pytest.fixture
 def client(tmp_path: Path, web_client):
-    from dupfind.web.disposal import DisposalTaskManager
-    from dupfind.web.server import create_app
-    from dupfind.web.tasks import ScanTaskManager
+    from web_fixtures import make_app
 
-    app = create_app(
-        manager=ScanTaskManager(tmp_path / "reports"),
-        disposal=DisposalTaskManager(),
-        # 必须指到临时目录：默认清单在工作目录，测试会污染仓库根目录
-        ignore_path=tmp_path / "dupfind-ignore.json",
-    )
-    return web_client(app)
+    # 报告目录、配置、缓存与忽略清单都必须落在 tmp_path：默认值按工作目录
+    # 解析，测试会读写仓库根目录。
+    return web_client(make_app(tmp_path))
 
 
 def _wait(client, task_id: str, timeout: float = 20.0) -> dict:
