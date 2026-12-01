@@ -20,7 +20,7 @@ from .report import ReportDocument, ReportFile, ReportGroup
 from .report_filter import cluster_files, cluster_occupancy, effective_group
 from .report_state import record_apply_result
 from .safety import DEFAULT_SAMPLE_SIZE, CanonicalCache, canonical, content_matches
-from .trash import Manifest, TrashError, TrashManager, validate_source_path
+from .trash import Manifest, TargetPlan, TrashError, TrashManager, validate_source_path
 from .units import format_size
 from .win32 import long_path, move_file
 
@@ -588,9 +588,9 @@ class _Executor:
         stats = self._stats
         # 先预检、后建 manifest：若所有文件都已不在原处（重复执行同一组），
         # 不应留下一个空隔离区目录和 actions:[] 的空 manifest。
-        prepared: list[tuple[list[ReportFile], list[tuple[ReportFile, str]]]] = []
+        prepared: list[tuple[list[ReportFile], list[tuple[ReportFile, TargetPlan]]]] = []
         for cluster in removals:
-            entries: list[tuple[ReportFile, str]] = []
+            entries: list[tuple[ReportFile, TargetPlan]] = []
             for item in cluster:
                 problem = self._precheck(group, item, keeper)
                 if problem is not None:
@@ -598,35 +598,39 @@ class _Executor:
                     say(f"  [跳过] {item.path} —— {problem}")
                     continue
                 try:
-                    target = self._trash.target_for(item.path)
+                    plan = self._trash.plan_target(item.path)
                 except TrashError as exc:
                     stats.skipped_files += 1
                     say(f"  [跳过] {item.path} —— {exc}")
                     continue
-                entries.append((item, target))
+                entries.append((item, plan))
             prepared.append((cluster, entries))
         if not any(entries for _, entries in prepared):
             return
         manifest = self._ensure_manifest()
-        registered: list[tuple[list[ReportFile], list[tuple[ReportFile, str, dict[str, object]]]]] = []
+        registered: list[tuple[list[ReportFile], list[tuple[ReportFile, TargetPlan, dict[str, object]]]]] = []
         for cluster, entries in prepared:
-            actions: list[tuple[ReportFile, str, dict[str, object]]] = []
-            for item, target in entries:
+            actions: list[tuple[ReportFile, TargetPlan, dict[str, object]]] = []
+            for item, plan in entries:
                 action = manifest.add(
                     group_id=group.id,
                     source=item.path,
-                    target=target,
+                    target=plan.path,
                     size=group.size,
                     durable=False,
+                    # 记录无后缀镜像目标与冲突序号：还原按记录精确重建 dst，
+                    # 不再接受「形状对但序号不同」的路径（README 已知限制根治）。
+                    dst_base=plan.base,
+                    conflict_index=plan.conflict_index,
                 )
-                actions.append((item, target, action))
+                actions.append((item, plan, action))
             registered.append((cluster, actions))
         # 整组登记一次性落盘；之后才允许移动
         manifest.sync()
         for cluster, actions in registered:
             all_moved = len(actions) == len(cluster)
-            for item, target, action in actions:
-                all_moved = self._move_reserved_one(manifest, item, target, action) and all_moved
+            for item, plan, action in actions:
+                all_moved = self._move_reserved_one(manifest, item, plan.path, action) and all_moved
             if all_moved:
                 # 整簇全部移走才算释放了这份物理数据；有一个失败就保守地不计入
                 stats.moved_bytes += _cluster_occupancy(cluster, group.size)

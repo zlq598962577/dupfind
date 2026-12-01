@@ -197,7 +197,7 @@ dupfind restore E:\_dupfind_trash --report E:\reports\scan.json --on-conflict re
 
 还原是幂等的，重复执行不会出错。apply 期间每个动作先写 journal 再移动，所以即使进程被强杀，也能从 journal 完整还原——包括「移动已完成、状态还停在 pending」这种最窄的时间窗口。传目录时也会一并发现只有 journal、快照尚未落盘的 manifest。
 
-还原前会校验 manifest 里的 `dst` 必须与 `src` 构成隔离区的镜像路径（`<trash>\<盘符>\<相对路径>`，允许 `.dupfind-N` 冲突后缀），因此一份随手伪造的 manifest 不能把隔离区里**路径形状不符**的文件搬到任意位置。
+还原前会校验 manifest 里的 `dst` 必须与 `src` 构成隔离区的镜像路径（`<trash>\<盘符>\<相对路径>`，允许 `.dupfind-N` 冲突后缀）。新格式 manifest 还记录了 `dstBase` 与 `conflictIndex`，还原时按记录精确重建期望 `dst` 并逐字比较，不再接受「形状对但序号不同」的路径；不含这两个字段的旧 manifest 仍按形状校验。因此一份随手伪造的 manifest 既不能把隔离区里**路径形状不符**的文件搬到任意位置，也不能认领隔离区里碰巧存在的同名冲突后缀文件。
 
 `--report` 只匹配绝对路径；更早版本写入的相对 `report` 无法可靠归属，这类旧批次仍可用整区还原。Web 端按组还原时还会核对 manifest 动作的 `src` 是否属于当前报告的该组，防止报告重扫后组号错位。
 
@@ -581,7 +581,7 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1 `
 
 `--basetemp` 必须指到仓库所在盘（例如 `F:\dupfind-pytest-tmp`），不要用 `%LOCALAPPDATA%\Temp`：测试临时目录位于软保护路径下时会被 M6 程序数据规则误判。跑完可以删除这个临时目录。
 
-当前收集到 **926 条用例**（2026-11-30 `ad7be0c` 上 `pytest --collect-only` 实测；数量会随用例增加变化，以命令输出为准）。测试构成：
+当前收集到 **938 条用例**（2026-12-01 `pytest --collect-only` 实测；数量会随用例增加变化，以命令输出为准）。测试构成：
 
 - `tests/test_*_acceptance.py` — 黑盒调用 CLI 的验收用例；
 - `tests/test_p0_regressions.py`、`tests/test_restore.py` 等 — 单元级回归；
@@ -630,7 +630,7 @@ CI 见 `.github/workflows/ci.yml`：Windows + 3.11/3.12/3.13 矩阵，先跑 ruf
 - **大报告加载较慢** — 报告整体加载到浏览器，只有组卡分页（每页 20 组 + 加载更多），尚无服务端分页。视图构建已按目录缓存保护/隔离区判定（见 `docs/perf-report-loading.md` 方案 A），但首屏 payload 仍是大头。
 - **Web 没有账号鉴权** — 靠 Host/Origin/自定义头门禁 + 只监听 `127.0.0.1` 保护；不要用 `--host 0.0.0.0` 暴露到局域网。
 - **未做代码签名** — 安装包与 exe 均未签名，首次运行会被 SmartScreen 拦截，需要手动「仍要运行」。
-- **冲突后缀可被认领** — 还原只校验 `dst` 是 `<trash>\<盘符>\<相对路径>` 的镜像形状，`.dupfind-N` 后缀允许任意数字。若隔离区里真实存在 `a.dupfind-1.txt`，一份伪造的 manifest 可以把「还原 `a.txt`」指向它。manifest 默认只来自本机自己的处置过程，属「本地可信输入」下的中等风险；根治需要在 manifest 里记录 `dstBase` 与冲突序号（涉及格式升级）。
+- **冲突后缀已绑定处置记录（v0.2 已根治）** — 早期版本还原只校验 `dst` 是 `<trash>\<盘符>\<相对路径>` 的镜像形状，`.dupfind-N` 后缀允许任意数字，隔离区里真实存在的 `a.dupfind-1.txt` 会被一份声称还原 `a.txt` 的 manifest 认领。现在处置时 manifest 每个动作额外记录 `dstBase`（无后缀镜像目标）与 `conflictIndex`（0 表示无冲突），还原按记录**精确重建**期望 `dst` 并逐字比较：序号或 base 对不上一律拒绝，预先存在的同名冲突文件不再能被认领。不含这两个字段的旧 manifest 仍走原来的形状校验（旧批次可照常还原，旧格式的上述风险保持不变）；只写了其中一个的半新记录按伪造处理、拒绝还原。与所有 manifest 校验一样，这层保护以 manifest 内容可信为前提——`docs/contracts-v0.2.md` §4.3 已声明 manifest 内容不在防篡改边界内。
 
 ## 许可
 

@@ -6,6 +6,7 @@ import json
 import ntpath
 import os
 import re
+from dataclasses import dataclass
 from datetime import datetime
 
 from .jsonio import read_json, write_json_atomic
@@ -90,6 +91,19 @@ def _looks_like_trash(entries: list[os.DirEntry]) -> bool:
     return True
 
 
+@dataclass(frozen=True, slots=True)
+class TargetPlan:
+    """一次目标规划的结果：实际落点、无后缀镜像目标与冲突序号。
+
+    ``conflict_index`` 为 0 表示无冲突（落点即 ``base``）。manifest 记录这两项
+    后，还原能按记录精确重建期望路径，不再接受「形状对但序号不同」的 dst。
+    """
+
+    path: str
+    base: str
+    conflict_index: int
+
+
 class TrashManager:
     """把源文件映射到 ``<trash>/<盘符>/<相对路径>``，同名冲突追加后缀。"""
 
@@ -141,7 +155,8 @@ class TrashManager:
                 f"目录已存在且包含非隔离区内容，拒绝作为隔离区使用: {self._trash}"
             )
 
-    def target_for(self, source: str) -> str:
+    def plan_target(self, source: str) -> TargetPlan:
+        """规划落点，同时给出无后缀 ``base`` 与冲突序号（0 表示无冲突）。"""
         letter, relative = relative_to_drive(source)
         if letter != drive_of(self._trash)[0]:
             raise TrashError(f"跨卷移动不在本期范围: {source}")
@@ -161,7 +176,10 @@ class TrashManager:
         if not _is_inside(candidate, self._trash):
             raise TrashError(f"trash 目标越界: {candidate}")
         self._reserved.add(_normcase(candidate))
-        return candidate
+        return TargetPlan(path=candidate, base=base, conflict_index=counter - 1)
+
+    def target_for(self, source: str) -> str:
+        return self.plan_target(source).path
 
 
 class Manifest:
@@ -287,11 +305,17 @@ class Manifest:
         size: int,
         status: str = "pending",
         durable: bool = True,
+        dst_base: str | None = None,
+        conflict_index: int | None = None,
     ) -> dict[str, object]:
         """登记一个待执行动作，返回可交给 :meth:`mark` 更新的句柄。
 
         ``durable=False`` 只 flush 不 fsync，适合「整组登记后统一 :meth:`sync`」
         的批量路径；留空（默认）保持「移动前必须落盘」的单文件语义。
+
+        ``dst_base``/``conflict_index`` 记录处置时的无后缀镜像目标与冲突序号，
+        使还原能精确重建 dst（README「冲突后缀可被认领」的根治）。两者缺省时
+        不写入，旧 manifest 与不关心冲突的调用方保持原有形状。
         """
         action: dict[str, object] = {
             "groupId": group_id,
@@ -301,6 +325,9 @@ class Manifest:
             "status": status,
             "error": None,
         }
+        if dst_base is not None and conflict_index is not None:
+            action["dstBase"] = dst_base
+            action["conflictIndex"] = int(conflict_index)
         actions = self._data["actions"]
         assert isinstance(actions, list)
         actions.append(action)

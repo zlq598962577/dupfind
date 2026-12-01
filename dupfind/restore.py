@@ -76,10 +76,18 @@ class Action:
     size: int
     status: str
     error: str | None = None
+    #: 处置时的无后缀镜像目标与冲突序号（新格式）。两者都缺省时按旧格式
+    #: 的形状校验；只写了其中一个视为不完整记录，拒绝还原。
+    dst_base: str | None = None
+    conflict_index: int | None = None
 
     @property
     def key(self) -> tuple[str, str]:
         return (self.src, self.dst)
+
+    @property
+    def has_conflict_record(self) -> bool:
+        return self.dst_base is not None or self.conflict_index is not None
 
 
 @dataclass(slots=True)
@@ -254,6 +262,14 @@ def _parse_action(raw: Any) -> Action | None:
     except (TypeError, ValueError):
         # 畸形 manifest 不能让整份记录无法加载；groupId=0 会被状态回填忽略
         group_id = 0
+    raw_base = raw.get("dstBase")
+    dst_base = raw_base if isinstance(raw_base, str) and raw_base.strip() else None
+    raw_index = raw.get("conflictIndex")
+    # bool 是 int 的子类，True 不能被当成序号 1
+    if isinstance(raw_index, bool) or not isinstance(raw_index, int) or raw_index < 0:
+        conflict_index: int | None = None
+    else:
+        conflict_index = raw_index
     return Action(
         group_id=group_id,
         src=src,
@@ -261,6 +277,8 @@ def _parse_action(raw: Any) -> Action | None:
         size=size,
         status=str(raw.get("status", "pending")),
         error=raw.get("error") if isinstance(raw.get("error"), str) else None,
+        dst_base=dst_base,
+        conflict_index=conflict_index,
     )
 
 
@@ -416,11 +434,57 @@ def _validate_action(
         return f"src 位于受保护路径（{reason}），拒绝写入"
     if not _is_inside(action.dst, trash, cache):
         return "dst 不在该 manifest 的 trash 目录内"
+    problem = _recorded_target_problem(action, trash)
+    if problem is not None:
+        return problem
     if not _mirrors_source(action.src, action.dst, trash):
         return "dst 与 src 不构成隔离区镜像路径（manifest 可能被伪造）"
     # 沿路径检查每一级是否重解析点：字符串在 trash 内、实际经 junction 指向外部
     if _crosses_reparse_point(action.dst, trash):
         return "dst 路径经过符号链接/junction，拒绝还原"
+    return None
+
+
+def _same_path(left: str, right: str) -> bool:
+    """路径相等：先按字符串规约比较，失败再用 canonical 兼容 8.3 短名等别名。"""
+    if _norm(left) == _norm(right):
+        return True
+    try:
+        return canonical(left) == canonical(right)
+    except (OSError, ValueError):
+        return False
+
+
+def _recorded_target_problem(action: Action, trash: str) -> str | None:
+    """新格式：按 manifest 记录的 dstBase + conflictIndex 精确重建 dst。
+
+    旧格式（两个字段都没有）返回 None，交给 :func:`_mirrors_source` 走形状
+    校验 —— 格式升级不能把已有批次变成无法还原。
+
+    新格式下 ``dst`` 必须**逐字**等于按记录重建的路径，不再接受「形状对但
+    序号不同」：隔离区里预先存在的 ``a.dupfind-1.txt`` 不能被一份声称「还原
+    ``a.txt``、序号 2」的 manifest 认领。``dstBase`` 本身也必须是 src 的
+    镜像路径，否则等于把「合法 base」换成了任意路径。
+    """
+    if not action.has_conflict_record:
+        return None
+    if action.dst_base is None or action.conflict_index is None:
+        return "manifest 的 dstBase/conflictIndex 记录不完整（manifest 可能被伪造）"
+    try:
+        letter, relative = relative_to_drive(action.src)
+    except TrashError:
+        return "src 不是合法的本地绝对路径"
+    relative = ntpath.normpath(relative)
+    expected_base = ntpath.join(trash, letter, relative)
+    if not _same_path(action.dst_base, expected_base):
+        return "dstBase 与 src 的隔离区镜像路径不一致（manifest 可能被伪造）"
+    if action.conflict_index == 0:
+        expected_dst = action.dst_base
+    else:
+        stem, extension = ntpath.splitext(action.dst_base)
+        expected_dst = f"{stem}.dupfind-{action.conflict_index}{extension}"
+    if not _same_path(action.dst, expected_dst):
+        return "dst 与 manifest 记录的冲突序号不一致（manifest 可能被伪造）"
     return None
 
 
@@ -761,6 +825,23 @@ def _restore_one(action: Action, trash: str, options: RestoreOptions, stats: Res
     return "restored"
 
 
+def _action_payload(action: Action) -> dict[str, object]:
+    """写回快照的动作行；新格式字段必须原样保留，否则下次校验会退化。"""
+    row: dict[str, object] = {
+        "groupId": action.group_id,
+        "src": action.src,
+        "dst": action.dst,
+        "size": action.size,
+        "status": action.status,
+        "error": action.error,
+    }
+    if action.dst_base is not None:
+        row["dstBase"] = action.dst_base
+    if action.conflict_index is not None:
+        row["conflictIndex"] = action.conflict_index
+    return row
+
+
 def _persist(document: ManifestDocument) -> bool:
     """把已还原的动作写回快照，使重复执行时自动跳过；返回是否成功。"""
     payload: dict[str, Any] = {
@@ -780,17 +861,7 @@ def _persist(document: ManifestDocument) -> bool:
     payload["trash"] = document.trash
     if document.report:
         payload["report"] = document.report
-    payload["actions"] = [
-        {
-            "groupId": action.group_id,
-            "src": action.src,
-            "dst": action.dst,
-            "size": action.size,
-            "status": action.status,
-            "error": action.error,
-        }
-        for action in document.actions
-    ]
+    payload["actions"] = [_action_payload(action) for action in document.actions]
     try:
         write_json_atomic(document.path, payload)
     except OSError as exc:
