@@ -1353,6 +1353,18 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 - `docs/release-gate.md` 的 §2 命令、门禁结果与遗留已更新为 `0.2.0`；`pyproject.toml`、`dupfind/__init__.py`、`packaging/build.ps1`、`packaging/dupfind.iss` 与本文件一致。
 - 历史构建的 `dupfind-0.2.0-setup.exe`（22.6 MB）及 `0.2.0 --previous 0.1.1` 升级冒烟曾通过，详见 release-gate §3 与 §5；当前工作区 `dist\installer\` 只剩 `dupfind-0.1.0-setup.exe`，重跑 P 系列前需先重建 0.2.0 安装包。
 
+### D14 单文件操作（组内部分处置）已实现（2026-12-01）
+
+- 需求：一组 3 个相同文件时，用户可能只想移走其中 1 份、保留 2 份；此前 Web 只能整组处置。
+- 现状：
+  - 计划层：`PlanGroup.removals` 本就是显式路径列表，单文件操作不需要改令牌形状；`/api/apply/preview` 的 `items[]` 新增 `removePaths`，`plan_group(remove_paths=...)` 只移走勾选的**完整物理簇**。旧令牌（整组 `removals`）天然兼容，`test_legacy_token_from_before_partial_support_still_validates` 覆盖。
+  - 服务端强制校验（`_select_removal_clusters`）：组外路径 / 保留项 / 受保护副本 / 隔离区副本 / 硬链接拆半 / 空选择 → 422 `config_invalid`；令牌与实际文件集合不一致、执行层判定变化 → 409 `plan_changed`。不新增错误码。
+  - 预览即执行：令牌绑定实际待移动路径集合，`plan_from_token` 逐路径重建并要求集合相等。
+  - 部分处置的组执行后停在 `partial`（`PlannedGroup.complete` + `_has_leftover_copies` 按磁盘复核），直到剩余副本被处置完才升级为 `handled`。
+  - 前端：`results.js` 移走列每簇一个「移走」复选框（硬链接整簇联动，勾任一成员即整簇），组头显示「保留 X · 将移走 N / 保留 M」；默认整组全选，取消全部勾选即把该组移出清单。`disposal.js` 预览发 `removePaths`，抽屉标注「只移走勾选的副本」。受保护 / 隔离区 / 不稳定的簇禁用勾选，原因来自 `clusterMeta`。
+- 证据：`tests/test_web_partial.py`（18 例：部分处置、全选拒绝、跨组、保留项、受保护、拆半硬链接、令牌篡改、含隔离区副本的整组令牌、旧令牌兼容）、`dupfind/apply.py::_select_removal_clusters`/`_has_leftover_copies`、`dupfind/web/plan.py::plan_from_token`、`dupfind/web/static/js/results.js`。
+- 影响：U1/U2 的「按需处置部分副本」可判定通过；仍需浏览器人工核对一次多副本组的勾选与预览数字。
+
 ---
 
 ## 6. 测试覆盖索引（便于评审抽查）
@@ -1378,6 +1390,7 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 | `tests/test_m4_preview_reveal.py` | J3/U1/U2/U5/D10；逐组 keeper、显式 keeper、reveal |
 | `tests/test_m4_report_meta.py` | J3/J7/U5；视图 clusters/保护/汇总/fingerprint |
 | `tests/test_m4_consistency.py` | J3/U1/U2；预览→执行端到端一致性（批量上限、指纹漂移、混合批次） |
+| `tests/test_web_partial.py` | J3/U1/U2；单文件操作（组内部分处置）：勾选绑定、部分/全选/跨组/保留项/受保护/拆半硬链接、令牌篡改、含隔离区副本的整组令牌、旧令牌兼容 |
 | `tests/test_m6_protection.py` | J7/U5；软/硬保护、程序数据、无 override |
 | `tests/test_p0_regressions.py` | J7/W2/W4；保护绕过、硬链接、长路径冲突 |
 | `tests/test_negative_apply.py` | J3/J5/J6/U2/U3/U4；损坏报告、partial、过期、100 组、只读/占用、无效 trash（含 D9 回归） |

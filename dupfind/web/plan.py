@@ -15,7 +15,7 @@ from __future__ import annotations
 import os
 from datetime import datetime
 
-from ..apply import DisposalPlan, PlannedGroup, choose_keep, plan_group
+from ..apply import DisposalPlan, PlannedGroup, RemovalSelectionError, choose_keep, plan_group
 from ..contracts import (
     MAX_TOKEN_PATHS,
     ContractError,
@@ -157,10 +157,16 @@ def plan_from_token(
 
     再叠加三层一致性校验：
 
-    1. ``keepPaths`` 必须恰好是一个完整物理簇，``removals`` 必须是其余
-       **全部**簇的并集 —— 少一个簇（例如令牌被裁掉一组待移动文件）也拒绝；
-    2. ``items[].keepPath`` 必须与按策略重算的 keeper 一致；
+    1. ``keepPaths`` 必须恰好是一个完整物理簇；``removals`` 必须是其余簇里
+       **完整**若干簇的并集（单文件操作允许只移走其中一部分，但硬链接簇
+       不能拆半，且不能把整组副本全部移走）；
+    2. ``items[].keepPath`` 必须属于令牌里的保留簇；
     3. 重建后的路径集合必须与令牌逐路径相同（上面两层已隐含，这里是兜底）。
+
+    ``removals`` 恰好等于保留簇之外的全部簇时，按**整组处置**重建（不把
+    它当作显式勾选）：整组预览会把隔离区里的副本也列进待移动集合，显式勾选
+    路径却必须以「隔离区副本不能移动」拒绝。只有真正只移走一部分的令牌才
+    走显式勾选，校验整簇、非受保护、非隔离区、至少留一份。
 
     ``ignore`` 必须是预览时**同一份**快照（由 ``PreparedPlan`` 绑定）：
     预览会先按忽略目录过滤再聚簇，用别的快照会算出不同的簇集合。
@@ -189,25 +195,9 @@ def plan_from_token(
         # 令牌里的 keeper 是用户在预览时确认的保留项：resolver 必须按它重算，
         # 而不是按策略另选一个。用户改选的安全性由 resolver 复核（受保护路径、
         # 隔离区副本、簇完整性都会让它返回问题）。
-        resolved_keep, resolved_removals, problem = plan_group(
-            effective,
-            token.policy,
-            trash=trash,
-            cache=cache,
-            policy=policy,
-            keep_path=item.keep_path,
-            judgement=judgement,
-        )
-        if problem is not None:
-            raise ContractError(
-                ErrorCode.PLAN_CHANGED,
-                f"第 {token_group.group_id} 组无法安全处置：{problem}，请重新预览",
-                current={"groupId": token_group.group_id},
-            )
         clusters = cluster_files(effective.files)
         keep_keys = frozenset(_path_key(path) for path in token_group.keep_paths)
         removal_keys = frozenset(_path_key(path) for path in token_group.removals)
-
         matched = [cluster for cluster in clusters if _cluster_keys(cluster) == keep_keys]
         if len(matched) != 1:
             raise ContractError(
@@ -216,6 +206,38 @@ def plan_from_token(
                 current={"groupId": token_group.group_id},
             )
         keep = matched[0]
+        remaining = [cluster for cluster in clusters if cluster is not keep]
+        all_keys = frozenset(
+            _path_key(entry.path) for cluster in remaining for entry in cluster
+        )
+        # 整组处置（令牌的 removals 恰好是保留簇之外的全部簇）沿用默认语义：
+        # 那里会把「已在隔离区的副本」也算进待移动集合，而显式勾选路径会以
+        # 「隔离区副本不能移动」拒绝它。若不分流，旧令牌（以及任何含隔离区
+        # 副本的整组预览）会在执行端永远 409。
+        selection = None if removal_keys == all_keys else token_group.removals
+        try:
+            resolved_keep, resolved_removals, problem = plan_group(
+                effective,
+                token.policy,
+                trash=trash,
+                cache=cache,
+                policy=policy,
+                keep_path=item.keep_path,
+                judgement=judgement,
+                remove_paths=selection,
+            )
+        except RemovalSelectionError as exc:
+            raise ContractError(
+                ErrorCode.PLAN_CHANGED,
+                f"第 {token_group.group_id} 组的待移动文件不合法：{exc}，请重新预览",
+                current={"groupId": token_group.group_id},
+            ) from exc
+        if problem is not None:
+            raise ContractError(
+                ErrorCode.PLAN_CHANGED,
+                f"第 {token_group.group_id} 组无法安全处置：{problem}，请重新预览",
+                current={"groupId": token_group.group_id},
+            )
         if _cluster_keys(keep) != _cluster_keys(resolved_keep):
             raise ContractError(
                 ErrorCode.PLAN_CHANGED,
@@ -223,16 +245,22 @@ def plan_from_token(
                 "（受保护或位于隔离区），请重新预览",
                 current={"groupId": token_group.group_id},
             )
-        remaining = [cluster for cluster in clusters if cluster is not keep]
-        expected_removal_keys = frozenset(
-            _path_key(entry.path) for cluster in remaining for entry in cluster
-        )
-        if expected_removal_keys != removal_keys:
+        # 待移动集合必须是「若干完整簇」的并集：逐簇求交，任何一簇只有部分
+        # 路径被选中就拒绝（硬链接整簇移动，不能拆半）。
+        if not removal_keys or not removal_keys <= all_keys:
             raise ContractError(
                 ErrorCode.PLAN_CHANGED,
                 f"第 {token_group.group_id} 组的待移动文件与报告不一致，请重新预览",
                 current={"groupId": token_group.group_id},
             )
+        for cluster in remaining:
+            keys = _cluster_keys(cluster)
+            if keys & removal_keys and not keys <= removal_keys:
+                raise ContractError(
+                    ErrorCode.PLAN_CHANGED,
+                    f"第 {token_group.group_id} 组的硬链接簇必须整簇移动，请重新预览",
+                    current={"groupId": token_group.group_id},
+                )
         resolved_removal_keys = frozenset(
             _path_key(entry.path) for cluster in resolved_removals for entry in cluster
         )
@@ -257,13 +285,15 @@ def plan_from_token(
                     f"计划包含非法路径，请重新预览：{exc}",
                     current={"path": path},
                 ) from exc
-        freed = sum(cluster_occupancy(cluster, report_group.size) for cluster in remaining)
+        freed = sum(cluster_occupancy(cluster, report_group.size) for cluster in resolved_removals)
         plan.groups.append(
             PlannedGroup(
                 group_id=token_group.group_id,
                 keep=keep,
-                removals=remaining,
+                removals=resolved_removals,
                 freed_bytes=freed,
+                # 只移走一部分副本时该组仍留有重复，执行后停在 partial。
+                complete=removal_keys == all_keys,
             )
         )
     return plan

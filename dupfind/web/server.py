@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .. import __version__
-from ..apply import ApplyOptions, ExecutionError, build_plan
+from ..apply import ApplyOptions, ExecutionError, RemovalSelectionError, build_plan
 from ..contracts import (
     FRESHNESS_FRESH,
     PLAN_TOKEN_TTL_SECONDS,
@@ -92,10 +92,16 @@ class ScanPayload(BaseModel):
 
 
 class PreviewItem(BaseModel):
-    """一组处置选择：组号 + 可选显式 keeper（M4 逐组改选）。"""
+    """一组处置选择：组号 + 可选显式 keeper（M4 逐组改选）。
+
+    ``removePaths`` 是单文件操作：只移走这些路径所在的物理簇，其余副本保留。
+    缺省表示按策略移走保留项之外的全部副本（整组处置）。给出时必须完整覆盖
+    所选硬链接簇、不能包含保留项/受保护/隔离区副本，且至少留下一份。
+    """
 
     groupId: int
     keepPath: str | None = None
+    removePaths: list[str] | None = None
 
 
 class PreviewPayload(BaseModel):
@@ -453,13 +459,16 @@ def _issue_restore_token(
     return token, None
 
 
-def _selection(payload: PreviewPayload) -> tuple[list[int] | None, dict[int, str]]:
-    """从请求里取出（组集合, 显式 keeper 映射）。
+def _selection(payload: PreviewPayload) -> tuple[list[int] | None, dict[int, str], dict[int, tuple[str, ...]]]:
+    """从请求里取出（组集合, 显式 keeper 映射, 逐组待移动路径）。
 
     ``items`` 优先于 ``groupIds``：两者同时给出时只认更明确的逐组选择，
     否则「组集合来自 items、keeper 来自 items」与「组集合来自 groupIds」会
     互相矛盾。``items`` 为空列表是合法选择（= 什么都不清理），必须与
     「没有提供」区分开 —— 后者表示按策略处理全部组。
+
+    ``removePaths`` 缺省（或为 ``None``）表示整组处置；给出空列表视为显式
+    「什么都不移」，交给 ``plan_group`` 拒绝（组内至少要保留一份）。
     """
     if payload.items is not None:
         group_ids = [item.groupId for item in payload.items]
@@ -476,14 +485,19 @@ def _selection(payload: PreviewPayload) -> tuple[list[int] | None, dict[int, str
                 current={"groups": len(group_ids), "limit": MAX_BATCH_GROUPS},
             )
         keep_paths = {item.groupId: item.keepPath for item in payload.items if item.keepPath}
-        return group_ids, keep_paths
+        remove_paths = {
+            item.groupId: tuple(item.removePaths)
+            for item in payload.items
+            if item.removePaths is not None
+        }
+        return group_ids, keep_paths, remove_paths
     if payload.groupIds is not None and len(payload.groupIds) > MAX_BATCH_GROUPS:
         raise ContractError(
             ErrorCode.BATCH_LIMIT_EXCEEDED,
             f"一次最多处置 {MAX_BATCH_GROUPS} 组，请分批处理",
             current={"groups": len(payload.groupIds), "limit": MAX_BATCH_GROUPS},
         )
-    return payload.groupIds, {}
+    return payload.groupIds, {}, {}
 
 
 def _ignore_key(path: str) -> str:
@@ -756,11 +770,22 @@ def create_app(
                 "这次扫描没有完成，只能查看结果，不能清理",
             )
         _require_fresh(snapshot)
-        group_ids, keep_paths = _selection(payload)
+        group_ids, keep_paths, remove_paths = _selection(payload)
         options = _prepare_options(payload, document)
         try:
-            plan = build_plan(document, options, group_ids, keep_paths=keep_paths)
+            plan = build_plan(
+                document, options, group_ids, keep_paths=keep_paths, remove_paths=remove_paths
+            )
             preview = build_preview(document, options, group_ids, plan=plan)
+        except RemovalSelectionError as exc:
+            # 单文件操作的勾选不合法（组外路径 / 保留项 / 受保护 / 拆半硬链接 /
+            # 整组全选）：这是请求级拒绝，不能当成「跳过该组」，否则用户勾了
+            # 却没动会毫无提示。
+            raise ContractError(
+                ErrorCode.CONFIG_INVALID,
+                str(exc),
+                current={"removePaths": {str(k): list(v) for k, v in remove_paths.items()}},
+            ) from exc
         except ExecutionError as exc:
             # build_plan 的拒绝原因都是「这份报告/参数不能处置」，
             # 用稳定机器码让前端按码给文案，而不是解析中文
