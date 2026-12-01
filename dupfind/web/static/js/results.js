@@ -205,6 +205,39 @@ function protectedCount(group) {
   return (group.files || []).filter((file) => file.protection).length;
 }
 
+/**
+ * 组内位于基准目录的文件数。
+ *
+ * 基准目录不是保护：它不阻止清理别处的副本，只标记「这一份是应保留的原件」。
+ * 后端 ``referenceFiles`` 缺失时按文件逐条数，与 ``protectedCount`` 同构。
+ */
+function referenceCount(group) {
+  if (group.referenceFiles != null) return group.referenceFiles;
+  return (group.files || []).filter((file) => file.reference).length;
+}
+
+/** 基准目录名去重（后端给的是目录名，可直接展示）。 */
+function referenceSources(group) {
+  const names = (group.clusterMeta || []).map((row) => row.reference).filter(Boolean);
+  if (names.length === 0) {
+    (group.files || []).forEach((file) => {
+      if (file.reference) names.push(file.reference);
+    });
+  }
+  return Array.from(new Set(names));
+}
+
+/** 基准目录的解释文案：组卡副行、判定依据与预览跳过说明共用。 */
+function referenceText(group) {
+  const count = referenceCount(group);
+  const names = referenceSources(group);
+  const where = names.length > 0 ? `：${names.join("、")}` : "";
+  if (group.actionable === false && protectedCount(group) === 0) {
+    return `组内 ${count} 个文件位于基准目录${where}，整组没有可安全处置的副本。`;
+  }
+  return `组内 ${count} 个文件位于基准目录${where}，处置时保留基准副本，只移走别处的重复。`;
+}
+
 /** 全受保护：有受保护文件且一个可移动的物理簇都没有。 */
 function isFullyProtected(group) {
   return protectedCount(group) > 0 && group.movableClusters === 0;
@@ -386,13 +419,19 @@ function groupClusters(group) {
  * 「按全局策略要保留」的路径。
  *
  * 含受保护文件的组必须保留受保护簇（``plan_group`` 的强制规则），
- * ``recommendedKeep`` 与执行同源；只有无保护组才按用户的 keep 策略取
- * ``keepers``。前端不自行挑选 keeper，也不把受保护文件列进「将移走」。
+ * ``recommendedKeep`` 与执行同源；无受保护但有基准目录的组必须保留基准簇；
+ * 只有都没有时才按用户的 keep 策略取 ``keepers``。前端不自行挑选 keeper，
+ * 也不把受保护/基准文件列进「将移走」。
  */
 function keepPathFor(group) {
   if (protectedCount(group) > 0) {
     if (group.recommendedKeep) return group.recommendedKeep;
     const meta = (group.clusterMeta || []).find((row) => row.protected);
+    if (meta && Array.isArray(meta.paths) && meta.paths.length > 0) return meta.paths[0];
+  }
+  if (referenceCount(group) > 0) {
+    if (group.recommendedKeep) return group.recommendedKeep;
+    const meta = (group.clusterMeta || []).find((row) => row.reference);
     if (meta && Array.isArray(meta.paths) && meta.paths.length > 0) return meta.paths[0];
   }
   const keepers = group.keepers || {};
@@ -552,6 +591,11 @@ function buildFileRow(file, role) {
     tag.title = PROTECTION_TEXT[file.protection] || "受保护位置";
     tags.append(tag);
   }
+  if (file.reference) {
+    const tag = el("span", "tag tag-reference", "基准目录，将保留");
+    tag.title = `位于基准目录：${file.reference}`;
+    tags.append(tag);
+  }
   if (file.shared) tags.append(el("span", "tag tag-shared", "硬链接"));
   if (file.unstable) tags.append(el("span", "tag tag-unstable", "不稳定"));
   if (tags.children.length > 0) pathCell.append(tags);
@@ -589,6 +633,7 @@ function buildGroupCard(group) {
   head.setAttribute("aria-expanded", state.openGroups.has(group.id) ? "true" : "false");
 
   const protectedN = protectedCount(group);
+  const referenceN = referenceCount(group);
   const blockReason = blockReasonFor(group);
   if (isDisposable(group)) {
     const check = el("input", "group-check");
@@ -601,12 +646,16 @@ function buildGroupCard(group) {
       card.classList.toggle("selected", check.checked);
     });
     head.append(check);
-  } else if (protectedN > 0 && group.status === "confirmed" && disposalState === "pending") {
-    // 受保护导致的不可勾选：保留复选框但禁用，用户能看出「这一组本来有处置入口」。
+  } else if (
+    (protectedN > 0 || referenceN > 0) &&
+    group.status === "confirmed" &&
+    disposalState === "pending"
+  ) {
+    // 受保护/基准导致的不可勾选：保留复选框但禁用，用户能看出「这一组本来有处置入口」。
     const check = el("input", "group-check group-check-disabled");
     check.type = "checkbox";
     check.disabled = true;
-    check.title = blockReason || "组内含受保护文件，不可勾选";
+    check.title = blockReason || "组内含受保护或基准目录文件，不可勾选";
     check.setAttribute("aria-label", `第 ${group.id} 组不可勾选：${check.title}`);
     head.append(check);
   } else {
@@ -621,6 +670,11 @@ function buildGroupCard(group) {
   if (protectedN > 0) {
     const tag = el("span", "tag tag-protect", isFullyProtected(group) ? "全受保护" : `受保护 · ${protectedN}`);
     tag.title = protectionText(group);
+    head.append(tag);
+  }
+  if (referenceN > 0) {
+    const tag = el("span", "tag tag-reference", `基准目录 · ${referenceN}`);
+    tag.title = referenceText(group);
     head.append(tag);
   }
 
@@ -646,6 +700,9 @@ function buildGroupCard(group) {
     sub.append(el("span", "save" + (freed > 0 ? "" : " zero"), `可释放 ${formatBytes(freed)}`));
     if (protectedN > 0) {
       sub.append(el("span", "protect-note", " · 受保护文件将保留"));
+    }
+    if (referenceN > 0) {
+      sub.append(el("span", "reference-note", " · 基准目录副本将保留"));
     }
   }
   main.append(sub);
@@ -698,10 +755,11 @@ function buildEvidence(group, keeper) {
   const wrap = el("div", "evidence");
   wrap.append(el("span", "evidence-text", evidenceText(group)));
   const protectedN = protectedCount(group);
+  const referenceN = referenceCount(group);
   if (keeper.path) {
     const policyPath = keepPathFor(group);
-    // 全局策略选中的簇不可作 keeper 时（组内有受保护副本），显示的是后端
-    // resolver 强制保留的那一份，文案不能再说成「按策略保留」。
+    // 全局策略选中的簇不可作 keeper 时（组内有受保护/基准副本），显示的是
+    // 后端 resolver 强制保留的那一份，文案不能再说成「按策略保留」。
     const forced = !keeper.explicit && Boolean(policyPath) && policyPath.toLowerCase() !== keeper.path.toLowerCase();
     if (keeper.explicit) {
       const line = el("div", "evidence-choice");
@@ -713,14 +771,18 @@ function buildEvidence(group, keeper) {
         })
       );
       wrap.append(line);
-    } else if (forced || protectedN > 0) {
-      wrap.append(el("span", "evidence-keep", `受保护副本必须保留：${keeper.path}`));
+    } else if (forced || protectedN > 0 || referenceN > 0) {
+      const label = protectedN > 0 ? "受保护副本必须保留" : "基准目录副本必须保留";
+      wrap.append(el("span", "evidence-keep", `${label}：${keeper.path}`));
     } else {
       wrap.append(el("span", "evidence-keep", `按「${KEEP_TEXT[state.keep]}」保留：${keeper.path}`));
     }
   }
   if (protectedN > 0) {
     wrap.append(el("span", "evidence-protect", protectionText(group)));
+  }
+  if (referenceN > 0) {
+    wrap.append(el("span", "evidence-reference", referenceText(group)));
   }
   return wrap;
 }
@@ -732,6 +794,7 @@ function buildSideBySide(group, keeper) {
   const keepIndex = keeper.index;
   const blocked = group.actionable === false;
   const protectedN = protectedCount(group);
+  const referenceN = referenceCount(group);
   const suppressed = group.disposalState === "handled" || group.disposalState === "ignored";
 
   const wrap = el("div", "compare");
@@ -742,9 +805,13 @@ function buildSideBySide(group, keeper) {
     left.append(el("h4", null, "组内文件（不会移动）"));
     clusters.forEach((cluster) => cluster.files.forEach((file) => left.append(buildFileRow(file, "keep"))));
   } else {
-    left.append(el("h4", null, protectedN > 0
-      ? `将保留（受保护 · ${clusters[keepIndex].files.length} 个路径）`
-      : `将保留（${clusters[keepIndex].files.length} 个路径）`));
+    let keepTitle = `将保留（${clusters[keepIndex].files.length} 个路径）`;
+    if (protectedN > 0) {
+      keepTitle = `将保留（受保护 · ${clusters[keepIndex].files.length} 个路径）`;
+    } else if (referenceN > 0) {
+      keepTitle = `将保留（基准目录 · ${clusters[keepIndex].files.length} 个路径）`;
+    }
+    left.append(el("h4", null, keepTitle));
     left.append(buildClusterBlock(group, clusters[keepIndex], true));
   }
 
@@ -794,6 +861,11 @@ function buildClusterBlock(group, cluster, isKeep) {
   if (meta && meta.protected) {
     head.append(el("span", "tag tag-protected", `受保护 · ${PROTECTION_TEXT[meta.protected] || meta.protected}`));
   }
+  if (meta && meta.reference) {
+    const tag = el("span", "tag tag-reference", "基准目录");
+    tag.title = `位于基准目录：${meta.reference}`;
+    head.append(tag);
+  }
   if (meta && meta.inTrash) head.append(el("span", "tag tag-intrash", "隔离区副本"));
   if (meta && meta.unstable) head.append(el("span", "tag tag-unstable", "不稳定"));
   const reason = clusterChoiceBlockedReason(group, meta);
@@ -820,7 +892,8 @@ function clusterChoiceBlockedReason(group, meta) {
   if (meta.canKeep === false) {
     if (meta.inTrash) return "隔离区副本不能作为保留项";
     if (meta.protected) return "受保护副本只能保留";
-    return "组内有受保护副本，必须保留它";
+    if (meta.reference) return "基准目录副本只能保留";
+    return "组内有受保护或基准目录副本，必须保留它";
   }
   return "";
 }

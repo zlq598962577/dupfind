@@ -56,6 +56,7 @@ def _file_payload(
     unstable: bool,
     protection: str | None = None,
     movable: bool = True,
+    reference: str | None = None,
 ) -> dict[str, Any]:
     return {
         "path": path,
@@ -70,6 +71,9 @@ def _file_payload(
         # 受保护文件在结果页必须可解释：用户点不动它时要知道为什么。
         "protection": protection,
         "movable": movable,
+        # 基准目录：不是保护（保护会阻止移走），但这一份是「应保留的原件」。
+        # 命中时为目录名，前端据此标「基准目录」并禁用移走。
+        "reference": reference,
     }
 
 
@@ -111,20 +115,32 @@ def _group_payload(
                 len(cluster) for cluster in clusters if cluster is not keep_cluster
             )
     category = group_category(item.path for item in files)
+    active = policy if policy is not None else default_policy()
     if judgement is not None:
         protection_by_path = {
             item.path: judgement.protection_category(item.path) for item in files
+        }
+        reference_by_path = {
+            item.path: judgement.reference_reason(item.path) for item in files
         }
     else:
         protection_by_path = {
             item.path: protection_category(item.path, policy, cache) for item in files
         }
-    # 可移动簇 = 不含任何受保护文件的物理簇；``movableClusters >= 1`` 才是
-    # 前端「可勾选」的唯一依据（M6：不再只看物理簇数）。
+        reference_by_path = {
+            item.path: active.reference_reason(item.path, cache) for item in files
+        }
+    # 可移动簇 = 不含任何受保护或基准文件的物理簇；``movableClusters >= 1``
+    # 才是前端「可勾选」的唯一依据（M6：不再只看物理簇数）。基准目录不是
+    # 保护，但基准簇是「应保留的原件」，同样不能移走。
     movable_clusters = sum(
         1
         for cluster in clusters
-        if all(protection_by_path.get(item.path) is None for item in cluster)
+        if all(
+            protection_by_path.get(item.path) is None
+            and reference_by_path.get(item.path) is None
+            for item in cluster
+        )
     )
     meta = clusters_with_meta(
         group, policy=policy, cache=cache, ignore=ignore, trash=trash, judgement=judgement
@@ -139,7 +155,11 @@ def _group_payload(
             item.shared,
             item.unstable,
             protection=protection_by_path.get(item.path),
-            movable=protection_by_path.get(item.path) is None,
+            movable=(
+                protection_by_path.get(item.path) is None
+                and reference_by_path.get(item.path) is None
+            ),
+            reference=reference_by_path.get(item.path),
         )
         for item in files
     ]
@@ -160,6 +180,8 @@ def _group_payload(
             "inTrash": cluster.in_trash,
             "movable": cluster.movable,
             "canKeep": cluster.can_keep,
+            # 基准目录名（None 表示不是基准簇）；前端据此标「基准目录，将保留」
+            "reference": cluster.reference,
             "freedIfKept": meta.freed_by_keeper.get(choose_keep(cluster.files, "shortest").path),
         }
         for cluster in meta.clusters
@@ -184,6 +206,7 @@ def _group_payload(
                 "inTrash": False,
                 "movable": False,
                 "canKeep": False,
+                "reference": None,
                 "freedIfKept": None,
                 "unstable": True,
             }
@@ -197,6 +220,8 @@ def _group_payload(
         "physicalCount": len(clusters),
         "movableClusters": movable_clusters,
         "protectedFiles": sum(1 for value in protection_by_path.values() if value is not None),
+        # 基准目录文件数：与受保护分开计，界面上是「原件将保留」而不是「不会移动」
+        "referenceFiles": sum(1 for value in reference_by_path.values() if value is not None),
         "clusters": cluster_payload,
         "clusterMeta": cluster_meta,
         # M4：逐组推荐保留 + 每个 keeper 的可释放量（与预览/执行同源）

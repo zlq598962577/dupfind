@@ -113,8 +113,11 @@ class ClusterMeta:
     protected: str | None = None
     in_trash: bool = False
     ignored: bool = False
-    #: 能否被选作保留项。默认由 ``movable`` 推出；组内有受保护簇时，普通簇
-    #: 会被置为 False（选了就等于把程序数据移走，resolver 会整组拒绝）。
+    #: 基准目录（reference）：不是保护，但这一簇是「应保留的原件」，必须保留。
+    #: 命中时为目录名，供界面展示「基准目录」。
+    reference: str | None = None
+    #: 能否被选作保留项。默认由 ``movable`` 推出；组内有受保护/基准簇时，普通簇
+    #: 会被置为 False（选了就等于把程序数据或原件移走，resolver 会整组拒绝）。
     keepable: bool = True
 
     @property
@@ -123,7 +126,12 @@ class ClusterMeta:
 
     @property
     def movable(self) -> bool:
-        return self.protected is None and not self.in_trash and not self.ignored
+        return (
+            self.protected is None
+            and self.reference is None
+            and not self.in_trash
+            and not self.ignored
+        )
 
     @property
     def can_keep(self) -> bool:
@@ -185,10 +193,20 @@ def clusters_with_meta(
                 None,
             )
             in_trash = any(judgement.in_trash(item.path) for item in cluster)
+            reference = next(
+                (
+                    reason
+                    for reason in (judgement.reference_reason(item.path) for item in cluster)
+                    if reason is not None
+                ),
+                None,
+            )
         else:
             reasons = [protected_reason(item.path, cache, active) for item in cluster]
             protected = next((reason for reason in reasons if reason is not None), None)
             in_trash = _cluster_in_trash(cluster, trash)
+            ref_reasons = [active.reference_reason(item.path, cache) for item in cluster]
+            reference = next((reason for reason in ref_reasons if reason is not None), None)
         ignored = bool(ignore is not None and any(ignore.contains(item.path) for item in cluster))
         meta.clusters.append(
             ClusterMeta(
@@ -197,6 +215,7 @@ def clusters_with_meta(
                 protected=protected,
                 in_trash=in_trash,
                 ignored=ignored,
+                reference=reference,
             )
         )
     # 忽略目录是**整簇**语义：簇内任一文件被忽略，整簇不参与处置（数据仍由
@@ -246,12 +265,16 @@ def clusters_with_meta(
     total = sum(cluster.occupancy for cluster in usable)
     # 每个簇作为 keeper 时的可释放量。``can_keep`` 是「能不能被用户选作保留项」：
     # 隔离区副本与忽略目录里的簇不能选（选了就等于把活文件移进隔离区）；
-    # 受保护簇必须保留，所以只有它自己可作 keeper。数字与可选性分开给，
+    # 受保护簇与基准簇必须保留，所以只有它自己可作 keeper。数字与可选性分开给，
     # 前端禁用单选时仍能显示「保留它 · 可释放 X」。
     protected_clusters = [cluster for cluster in meta.clusters if cluster.protected is not None]
+    reference_clusters = [cluster for cluster in meta.clusters if cluster.reference is not None]
+    # 受保护优先于基准：组内两者都有时 plan_group 会整组拒绝，这里让受保护簇
+    # 保持「唯一可作 keeper」，与执行端一致。
+    forced = protected_clusters if protected_clusters else reference_clusters
     keepable = (
-        protected_clusters
-        if protected_clusters
+        forced
+        if forced
         else [cluster for cluster in meta.clusters if cluster.can_keep]
     )
     # 有受保护簇时，普通簇可移走但不能被选作 keeper（resolver 会整组拒绝）；

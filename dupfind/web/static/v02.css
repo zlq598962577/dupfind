@@ -871,6 +871,25 @@
   overflow-wrap: anywhere;
 }
 
+/* ---------- 基准目录标注（reference） ----------
+ * 基准目录不是保护：它只标记「应保留的原件」，用强调色而非警告色，
+ * 与受保护的黄、危险的红色区分开。 */
+
+.tag-reference {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.group-sub .reference-note {
+  color: var(--accent);
+}
+
+.evidence-reference {
+  font-size: 12px;
+  color: var(--accent);
+  overflow-wrap: anywhere;
+}
+
 /* ---------- 逐组保留：每个物理簇一个单选（M4 D2） ---------- */
 
 .cluster + .cluster {

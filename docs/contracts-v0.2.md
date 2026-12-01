@@ -441,6 +441,9 @@ journal-only 时用去掉 `.journal` 的快照名）、`size`（快照 + journal
   做，不能让 junction 布局变化导致同一配置在预览/执行间 409。
 - **不含**时间戳、配置文件名、进程信息。
 - **不含** `enabled`：启用/停用由字段本身比较；`policySha256` 只描述策略内容。
+- **不含** `[reference] dirs`：基准目录不是保护（不改变「哪些文件不能被移动」），
+  只决定组内保留谁；把它放进摘要会让「改基准目录」被误判为保护范围变化而
+  让未执行的预览 409。执行一致性由 `plan_from_token` 重跑 `plan_group` 保证。
 - 变化 `soft/scanSkip/exempt/builtinVersion` 中任一项都必须改变 `policySha256`；
   否则重启后旧令牌会被误判为有效。
 - 必须用 `ProtectionVersion.create()` 计算策略摘要；直接构造只能用于解析
@@ -703,30 +706,42 @@ sum(七项) == scan.coverage.sameSizeFiles
 | `GET /api/restore/preview` | 除既有字段外新增 `trashFingerprint`/`trashFingerprintError`/`manifestSignature`/`restoreId`/`restoreToken`/`restoreTokenError`/`restoreTokens`。`restoreTokens` 是 `{skip, rename?}`：同一次预览对**可安全还原的组**（`groupIds - unsafeGroupIds`）签发 skip 令牌；该批存在冲突时额外签发 rename 令牌，二者 `groupIds`/`trash`/指纹相同、`digest` 不同，前端切换「保留两者」无需二次预览。`restoreToken` 仍指向主令牌（skip，或纯冲突批次的 rename）；无可签令牌时为 null 并在 `restoreTokenError` 说明。令牌与 `manifestSignature` 只覆盖 safe 组。`truncated` 现在也包含「状态回填被 `MANIFEST_SCAN_LIMIT` 截断」。 |
 | `POST /api/restore` | 优先走令牌：`{trash, restoreId?, restoreToken}`；锁内重算隔离区身份与 manifest 签名，任何变化 → `restore_changed`。无令牌的旧请求体仍可用（保留旧状态码），但锁内同样重跑组归属校验。 |
 | `POST /api/reveal` | `{reportPath, path}`，只 `explorer /select,<path>`；路径必须属于该报告的结果且 canonical 在扫描根下，不启动文件本身。 |
-| `GET /api/meta`、`GET /api/config` | 新增 `protection` 摘要（`enabled/soft/scanSkip/exempt/builtinVersion/allowOverride:false`），只读、无放行入口。 |
+| `GET /api/meta`、`GET /api/config` | 新增 `protection` 摘要（`enabled/soft/scanSkip/exempt/builtinVersion/reference/allowOverride:false`），只读、无放行入口。`reference` 是 `[reference] dirs` 生效的基准目录，与保护分开列出。 |
 | `GET /api/browse?path=` | 文件夹选择器：只列子目录、不跟随重解析点、标注 `skipped/skipReason`（与扫描的目录黑名单同源）；省略 `path` 时返回 `volumes`/`places`。拒绝 UNC/相对路径/`..`/扩展前缀 → `config_invalid`。 |
 
 `POST /api/apply/preview` 的响应新增 `groups[]` 逐组明细：
 `{groupId, keepPath, keepPaths, removals[{path,size}], filesToMove, freedBytes, freedText, skipped, skippedReason}`；
 `skipped` 是稳定码（`already_handled`/`not_confirmed`/`ignored`/`below_min_savings`/
-`protected`/`in_trash`/`single_cluster`/`invalid_keeper`/`not_actionable`）。
+`reference`/`protected`/`in_trash`/`single_cluster`/`invalid_keeper`/`not_actionable`）。
 请求新增 `items: [{groupId, keepPath?}]`，优先于 `groupIds`；同一组出现两次
 → `config_invalid`，超过 100 组 → `batch_limit_exceeded`，空数组表示「什么都不清理」
 （合法，但不签发令牌）。
 
 `GET /api/report` 的 `groups[]` 新增 `clusters[]`、`recommendedKeep`、`freedByKeeper`、
-`actionable`、`blockReason`、`movableClusters`、`protectedFiles`；`files[]` 新增
-`protection`（`hard`/`soft`/`program_data`/null）与 `movable`。`summary` 新增
-`protectedGroups`/`protectedFiles`，顶层新增 `protection` 摘要。
+`actionable`、`blockReason`、`movableClusters`、`protectedFiles`、`referenceFiles`；
+`files[]` 新增 `protection`（`hard`/`soft`/`program_data`/null）、`movable` 与
+`reference`（命中基准目录时为目录名，否则 null）。`summary` 新增
+`protectedGroups`/`protectedFiles`，顶层新增 `protection` 摘要（其中 `reference`
+列出生效的基准目录）。
 
 `clusters` 是**文件对象数组的数组**（前端组卡按簇并排渲染，硬链接整簇合并），
 每个文件对象与 `files[]` 同形。簇元信息在平行的 `clusterMeta[]`：
-`{key, paths[], occupancy, protected, inTrash, movable, canKeep, freedIfKept}`。
+`{key, paths[], occupancy, protected, inTrash, movable, canKeep, reference, freedIfKept}`。
 `movable`（能不能被移走）与 `canKeep`（能不能被选作保留项）是两件事：
 受保护簇不可移走、但必须保留；组内存在受保护簇时，普通簇可移走却不能选作
 keeper（resolver 会整组拒绝）。`freedByKeeper` 只对 `canKeep` 的簇给出数字，
 `recommendedKeep` 是 `freedByKeeper` 的键之一；受保护簇存在时它就是受保护簇，
 与 `apply.plan_group` 的强制保留一致。
+
+**基准目录（reference）**：`[reference] dirs` 配置的目录子树。它不是保护，
+只决定组内保留谁，因此：
+
+- 不进 `ProtectionVersion.policySha256`（改基准目录不会让已签发的预览失效）；
+- 基准簇 `movable=false`、`canKeep=true`，是唯一可作 keeper 的簇；
+  `plan_group` 强制保留它、拒绝把基准目录里的文件放进 removals，
+  `_Executor._precheck` 在移动前再兜底一次；
+- 组内 ≥2 个基准簇、或同时存在不同簇的受保护路径与基准副本 → 整组跳过，
+  预览 `skipped=reference`（原因文案里含「基准目录」时优先映射为 `reference`）。
 
 > **`invalid_keeper` 已启用（M4）**：`items[].keepPath` 不在该组任何物理簇里
 > （含受保护/隔离区副本）时，该组在预览里以 `skipped=invalid_keeper` 出现，

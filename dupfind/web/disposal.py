@@ -327,6 +327,8 @@ def _skip_code(reason: str) -> str:
         return "ignored"
     if "阈值" in reason:
         return "below_min_savings"
+    if "基准目录" in reason:
+        return "reference"
     if "受保护" in reason:
         return "protected"
     if "隔离区" in reason:
