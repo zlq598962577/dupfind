@@ -1,6 +1,6 @@
-/* 报告加载与「当前结果」身份条、最近结果列表。 */
+/* 报告加载与「当前结果」身份条、报告历史（最近结果）列表。 */
 
-import { $, el, toast, formatBytes, formatTime, formatAge, basename } from "./dom.js";
+import { $, el, button, toast, formatBytes, formatTime, formatDuration, basename, openModal, closeModal, previewRow } from "./dom.js";
 import { api } from "./api.js";
 import { state, hasReport } from "./state.js";
 import { renderResults, resetFilters } from "./results.js";
@@ -17,6 +17,14 @@ const REASON_BADGE = {
   report_changing: "写入中",
   report_missing: "不存在",
   report_invalid: "不可用",
+};
+
+// 报告历史的时效徽标。与服务端同一判定（/api/reports 的 freshness /
+// canClean / partial），前端只负责展示，绝不自行按 24h 推算「可用」。
+const HISTORY_BADGE = {
+  fresh: { text: "可用", cls: "ok" },
+  expired: { text: "已过期", cls: "warn" },
+  age_unknown: { text: "时间未知", cls: "warn" },
 };
 
 /** 当前结果的身份摘要，供顶栏与隔离区视图共用。 */
@@ -123,7 +131,7 @@ export function openResults() {
   document.dispatchEvent(new CustomEvent("dupfind:open-results"));
 }
 
-// ---------- 最近结果 ----------
+// ---------- 报告历史 ----------
 
 const REPORT_REASON_TEXT = {
   not_found: "结果目录还不存在：完成一次扫描后会自动创建。",
@@ -132,13 +140,83 @@ const REPORT_REASON_TEXT = {
   io_error: "读取结果目录时出错，请稍后重试。",
 };
 
+/** 一条历史的时效徽标；partial 与读不出的报告优先于时效。 */
+function historyBadge(report) {
+  if (report.partial === true) return { text: "不完整", cls: "warn" };
+  if (report.metadata !== "ok") return { text: "无法读取", cls: "warn" };
+  return HISTORY_BADGE[report.freshness] || { text: "受限", cls: "warn" };
+}
+
+/** 处置状态摘要：只来自报告旁的 .state.json；没有记录时返回 null（不冒充未处理）。 */
+function disposalSummary(report) {
+  const counts = report.disposal;
+  if (!counts) return null;
+  const parts = [];
+  if (counts.handled) parts.push(`已处置 ${counts.handled} 组`);
+  if (counts.partial) parts.push(`部分处置 ${counts.partial} 组`);
+  if (counts.ignored) parts.push(`已忽略 ${counts.ignored} 组`);
+  if (counts.pending) parts.push(`待处理 ${counts.pending} 组`);
+  return parts.length ? parts.join(" · ") : null;
+}
+
+/** 一行历史的次要信息：开始时间、耗时、组数、可节省、处置摘要。
+ *
+ * 扫描根已经是行标题（完整路径），这里不再重复。
+ */
+function historyMeta(report) {
+  const parts = [];
+  parts.push(formatTime(report.startedAt));
+  if (typeof report.durationMs === "number") parts.push(`耗时 ${formatDuration(report.durationMs)}`);
+  parts.push(typeof report.groups === "number" ? `${report.groups} 组` : "组数未知");
+  if (typeof report.savingsBytes === "number") parts.push(`可清理 ${formatBytes(report.savingsBytes)}`);
+  const disposal = disposalSummary(report);
+  if (disposal) parts.push(disposal);
+  return parts.join(" · ");
+}
+
+function confirmDeleteReport(report) {
+  const nodes = [];
+  const lead = el("p", "danger-lead", "只删除这份报告文件，不会删除隔离区里的任何文件，也不会改动磁盘上的重复文件。已移入隔离区的文件仍可还原。");
+  nodes.push(lead);
+  nodes.push(previewRow("报告", report.name));
+  nodes.push(previewRow("扫描根", report.root || "—"));
+  nodes.push(previewRow("开始时间", formatTime(report.startedAt)));
+  const cancel = button("取消", "ghost-btn", closeModal);
+  const go = el("button", "primary-btn danger", "删除报告");
+  go.type = "button";
+  go.addEventListener("click", async () => {
+    go.disabled = true;
+    try {
+      await api(`/api/reports?path=${encodeURIComponent(report.path)}`, { method: "DELETE" });
+      closeModal();
+      // 删掉的正是当前查看的报告：清空视图，别让用户对着已删除的报告操作
+      if (state.view && String(state.view.reportPath).toLowerCase() === report.path.toLowerCase()) {
+        state.view = null;
+        state.capabilities = null;
+        state.selected.clear();
+        state.loadError = null;
+        renderCurrentResult();
+        renderResults();
+      }
+      toast(`已删除报告：${report.name}`);
+      await refreshReports();
+    } catch (error) {
+      go.disabled = false;
+      toast(`删除报告失败：${error.message}`, true);
+    }
+  });
+  openModal("删除报告", nodes, [cancel, go]);
+  // 取消默认聚焦，避免回车误删
+  cancel.focus();
+}
+
 export async function refreshReports() {
   const list = $("reportList");
   let data;
   try {
     data = await api("/api/reports?limit=20");
   } catch (error) {
-    list.replaceChildren(el("p", "hint error-text", `无法列出最近结果：${error.message}`));
+    list.replaceChildren(el("p", "hint error-text", `无法列出报告历史：${error.message}`));
     return;
   }
   state.reportDir = data.reportDir;
@@ -157,19 +235,33 @@ export async function refreshReports() {
   }
   const currentPath = state.view && state.view.reportPath;
   data.reports.forEach((report) => {
-    const row = el("button", "report-row");
-    row.type = "button";
+    const row = el("div", "report-row");
     row.classList.toggle("active", Boolean(currentPath) && currentPath.toLowerCase() === report.path.toLowerCase());
     row.title = report.path;
+
+    const open = el("button", "report-row-open");
+    open.type = "button";
     const main = el("span", "report-row-main");
-    main.append(el("span", "report-name", report.name));
-    main.append(el("span", "report-meta", `${formatTime(report.modifiedAt)} · ${formatAge(report.modifiedAt)} · ${formatBytes(report.size)}`));
-    row.append(main);
-    row.append(el("span", "report-go", "打开"));
-    row.addEventListener("click", async () => {
+    const title = el("span", "report-name", report.root || report.name);
+    const meta = el("span", "report-meta", historyMeta(report));
+    main.append(title, meta);
+    open.append(main);
+    const badge = historyBadge(report);
+    open.append(el("span", `result-chip-badge ${badge.cls}`, badge.text));
+    open.addEventListener("click", async () => {
       const ok = await loadReport(report.path);
       if (ok) openResults();
     });
+    row.append(open);
+
+    const remove = el("button", "report-delete", "删除");
+    remove.type = "button";
+    remove.title = "删除这份报告（不影响隔离区）";
+    remove.addEventListener("click", (event) => {
+      event.stopPropagation();
+      confirmDeleteReport(report);
+    });
+    row.append(remove);
     list.append(row);
   });
   if (data.truncated) {

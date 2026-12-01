@@ -766,11 +766,38 @@ keeper（resolver 会整组拒绝）。`freedByKeeper` 只对 `canKeep` 的簇�
   倒序，只给摘要字段（含 `startedAt/finishedAt` ISO 与 `durationMs`）；逐组
   id 数组请按任务 id 查 `/api/disposal/{id}`。
 - `GET /api/reports?limit=1..200` → `{reportDir, exists, readable, reason, limit,
-  total, truncated, reports:[{path,name,size,mtimeNs,modifiedAt}]}`。只读
-  `reportDir` 直接子文件、不递归、不跟随重解析点、排除 `*.state.json`；
-  `mtimeNs` 为十进制字符串；`reason` 区分 `not_found` / `not_a_directory` /
-  `permission_denied` / `io_error`，与 `exists`/`readable` 组合表达。两者均为
-  纯 GET，无副作用。
+  total, truncated, reports:[{path,name,size,mtimeNs,modifiedAt,root,startedAt,
+  durationMs,partial,filesScanned,groups,confirmedGroups,savingsBytes,freshness,
+  canClean,metadata,disposal}]}`。只读 `reportDir` 直接子文件、不递归、不跟随
+  重解析点、排除 `*.state.json`；`mtimeNs` 为十进制字符串；`reason` 区分
+  `not_found` / `not_a_directory` / `permission_denied` / `io_error`，与
+  `exists`/`readable` 组合表达。两者均为纯 GET，无副作用。
+- 历史元数据只读每份报告的**文件前缀**（`scan` 位于顶层对象最前面，上限
+  256 KiB），不解析整份报告：`root/startedAt/durationMs/partial/filesScanned`
+  直接来自 `scan`；`groups/confirmedGroups/savingsBytes` 来自可选的
+  `scan.summary`（报告 v1 新增的可选字段，旧报告没有时一律为 `null`，**绝不**
+  为了凑数字去整份解析）。
+- `freshness` 直接取 `report_freshness(scan.startedAt)`（`fresh` / `expired` /
+  `age_unknown`）；`canClean = freshness == "fresh" and partial is False`，与
+  `/api/report` 的 `snapshot.capabilities.canApply` 同构。前端只负责展示，
+  不自行按 24h 推算「可用」。
+- `metadata` 表达前缀读取结果：`ok` / `truncated`（前缀读完仍未读到 `scan`，
+  报告未必非法）/ `invalid`（前缀不是合法 JSON 对象）/ `unreadable`（读盘
+  失败）。非 `ok` 时元数据视为未知，`freshness=age_unknown`、`canClean=false`。
+- `disposal` 只读 `<report>.state.json`（上限 4 MiB），给出
+  `{handled,partial,ignored,pending}` 组数；没有状态文件、身份不匹配或版本
+  不符时为 `null`（「无处置记录」，不冒充「全部待处理」）。**不扫隔离区
+  manifest**：列表是首屏功能，逐份枚举 manifest 会把一次列表变成 N 次目录
+  扫描。因此这些数字是「状态文件里记着的」，可能少于实际处置。
+- `DELETE /api/reports?path=...` → `{deleted, path, stateRemoved, reportDir}`。
+  安全边界（不满足一律拒绝，不做「顺手修正」）：
+  - 必须是 `.json`，且不是内部 `.state.json`，否则 `report_invalid`(422)；
+  - 文件不存在 → `report_missing`(404)；
+  - 路径本身是重解析点（符号链接 / junction）→ `report_invalid`；
+  - 规约后（`safety.canonical`）的**父目录**必须等于规约后的 `reportDir`，
+    挡住 `..`、跨盘与 junction 逃逸；
+  - 只删除报告文件与它自己的 `.state.json`，**不触碰隔离区**：已移入隔离区
+    的文件仍可还原，磁盘上的重复文件也不会被改动。
 
 > **错误码归属（§10 的 `invalid_keeper`）**：本批执行层统一返回 `plan_changed`
 > —— 令牌自洽但 keeper/簇与 resolver 重算结果不符时，用户能做的只有重新预览，

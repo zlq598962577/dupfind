@@ -1221,7 +1221,7 @@ function renderEmpty(empty) {
   actions.replaceChildren();
   if (!hasReport()) {
     title.textContent = state.loadError ? "结果加载失败" : "还没有结果";
-    text.textContent = state.loadError || "选择文件夹开始扫描，或在左侧「最近结果」里打开一份结果。";
+    text.textContent = state.loadError || "选择文件夹开始扫描，或在扫描页的「报告历史」里打开一份结果。";
     actions.append(button("去扫描", "primary-btn", () => document.dispatchEvent(new CustomEvent("dupfind:open-scan"))));
     return;
   }
