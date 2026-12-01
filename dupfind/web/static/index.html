@@ -4,9 +4,9 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>dupfind · 本地重复文件可视化</title>
-  <link rel="stylesheet" href="/static/styles.css?v=0.2.1" />
-  <link rel="stylesheet" href="/static/v02.css?v=0.2.1" />
-  <script type="module" src="/static/js/main.js?v=0.2.1"></script>
+  <link rel="stylesheet" href="/static/styles.css?v=0.2.2" />
+  <link rel="stylesheet" href="/static/v02.css?v=0.2.2" />
+  <script type="module" src="/static/js/main.js?v=0.2.2"></script>
 </head>
 <body>
   <header class="topbar">
@@ -134,9 +134,10 @@
 
           <section class="card" id="reportsCard">
             <div class="card-head">
-              <h2>最近结果</h2>
+              <h2>报告历史</h2>
               <span class="hint" id="reportDirHint">—</span>
             </div>
+            <p class="hint report-scope">点一份结果重开；超过 24 小时的结果标记「已过期」，可查看与还原，但不能发起新的清理。删除只删报告文件，不影响隔离区。</p>
             <div class="report-list" id="reportList"></div>
             <p class="hint report-dir" id="reportDirPath"></p>
           </section>

@@ -70,7 +70,7 @@ from .plan import (
     plan_from_token,
     plan_requires_confirmation,
 )
-from .report_index import DEFAULT_REPORT_LIMIT, MAX_REPORT_LIMIT, list_reports
+from .report_index import DEFAULT_REPORT_LIMIT, MAX_REPORT_LIMIT, delete_report, list_reports
 from .report_snapshot import ReportSnapshot, capabilities_for, load_report_snapshot, snapshot_report
 from .report_view import build_view
 from .reveal import RevealError, reveal
@@ -663,12 +663,25 @@ def create_app(
 
     @app.get("/api/reports")
     def read_reports(limit: int = Query(DEFAULT_REPORT_LIMIT, ge=1, le=MAX_REPORT_LIMIT)) -> dict[str, object]:
-        """``reportDir`` 下的报告列表，按修改时间倒序。
+        """``reportDir`` 下的报告历史，按修改时间倒序。
 
-        只列文件元数据、不解析内容：首屏要快，而用户此刻只需要知道
-        「哪几份结果还在、什么时候扫的」。解析交给 ``/api/report``。
+        每行只读报告的文件前缀（``scan`` 在顶层对象最前面）取出根目录、
+        开始时间、耗时、组数、可节省与时效，不解析整份报告 —— 几万组的
+        报告会让首屏变慢，而用户此刻只需要知道「哪几份结果还在、扫出了
+        什么、还能不能清理」。处置摘要只读 ``<report>.state.json``，不扫
+        隔离区。解析交给 ``/api/report``。
         """
         return list_reports(manager.report_dir, limit=limit)
+
+    @app.delete("/api/reports")
+    def remove_report(path: str = Query(..., min_length=1)) -> dict[str, object]:
+        """删除一份报告文件（连同它自己的 ``.state.json``），不触碰隔离区。
+
+        安全边界在 :func:`delete_report`：只允许删报告目录的直接子文件，
+        拒绝 ``..``/跨盘/符号链接逃逸。删除后列表由前端重新拉取；这里返回
+        删除结果供确认文案使用。
+        """
+        return delete_report(manager.report_dir, path)
 
     @app.post("/api/scan/{task_id}/cancel")
     def cancel_scan(task_id: str) -> dict[str, object]:

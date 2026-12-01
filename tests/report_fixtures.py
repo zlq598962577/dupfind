@@ -8,6 +8,10 @@ from pathlib import Path
 
 SIZE = 4096
 
+#: ``write_report(summary=...)`` 的哨兵：区分「没传，按 groups 统计」与
+#: 「显式传 None，故意省略可选字段模拟旧报告」。
+_SUMMARY_UNSET = object()
+
 
 def _now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
@@ -45,8 +49,17 @@ def write_report(
     started_at: str | None = None,
     name: str = "report.json",
     coverage: dict | None = None,
+    summary: dict | None | object = _SUMMARY_UNSET,
+    extra_scan: dict | None = None,
+    extra_top: dict | None = None,
 ) -> Path:
-    """按给定文件列表写出一份合法报告；``groups`` 的每一项是一组重复文件。"""
+    """按给定文件列表写出一份合法报告；``groups`` 的每一项是一组重复文件。
+
+    ``summary`` 默认按 ``groups`` 真实统计写出（与 ``build_report`` 一致）；
+    传 ``None`` 表示**故意省略**这个可选字段，用来模拟旧报告；传 dict 则原样
+    写入。``extra_scan`` / ``extra_top`` 往 ``scan`` 或顶层追加字段，供测试
+    「未知字段容忍」与「非标准键序」。
+    """
     scan = {
         "root": str(tmp_path),
         "startedAt": started_at if started_at is not None else _now_iso(),
@@ -60,6 +73,18 @@ def write_report(
     }
     if coverage is not None:
         scan["coverage"] = coverage
+    if summary is _SUMMARY_UNSET:
+        summary = {
+            "groups": len(groups),
+            "confirmedGroups": len(groups) if status == "confirmed" else 0,
+            "suspectGroups": len(groups) if status == "suspect" else 0,
+            "sharedGroups": len(groups) if status == "shared" else 0,
+            "savingsBytes": sum(size * (len(group) - 1) for group in groups) if status == "confirmed" else 0,
+        }
+    if summary is not None:
+        scan["summary"] = summary
+    if extra_scan:
+        scan.update(extra_scan)
     payload = {
         "version": 1,
         "scan": scan,
@@ -77,6 +102,8 @@ def write_report(
             for index, group in enumerate(groups, start=1)
         ],
     }
+    if extra_top:
+        payload.update(extra_top)
     report = tmp_path / name
     report.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     return report

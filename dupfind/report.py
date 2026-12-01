@@ -94,6 +94,22 @@ def build_report(
         except ContractError as exc:
             raise ReportError(f"覆盖账校验失败: {exc}") from exc
         scan_payload["coverage"] = dict(stats.coverage)
+    # 报告级摘要（可选字段，报告 version 仍为 1）：报告历史列表只读文件前缀
+    # 就能显示组数与可节省空间，不必为统计重新解析整份大报告。旧报告没有
+    # 这个字段时列表显示「组数未知」，绝不拿 groups 长度去补 —— 那要整份解析。
+    counts = {"confirmed": 0, "suspect": 0, "shared": 0}
+    summary_savings = 0
+    for group in ordered:
+        counts[group.status] = counts.get(group.status, 0) + 1
+        if group.status == "confirmed":
+            summary_savings += group.savings_bytes
+    scan_payload["summary"] = {
+        "groups": len(ordered),
+        "confirmedGroups": counts["confirmed"],
+        "suspectGroups": counts["suspect"],
+        "sharedGroups": counts["shared"],
+        "savingsBytes": summary_savings,
+    }
     payload: dict[str, Any] = {
         "version": REPORT_VERSION,
         "scan": scan_payload,

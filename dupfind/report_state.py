@@ -129,6 +129,51 @@ def state_path_for(report_path: str | Path) -> Path:
     return Path(str(report_path) + STATE_SUFFIX)
 
 
+def summarize_recorded_states(
+    report_path: str | Path,
+    identity: dict[str, Any],
+    *,
+    max_bytes: int,
+) -> dict[str, int] | None:
+    """报告历史列表用的处置摘要：只读 ``<report>.state.json``，不扫隔离区。
+
+    返回 ``{"handled", "partial", "ignored", "pending"}`` 的组数；没有状态
+    文件、身份不匹配、版本不符或文件超过 ``max_bytes`` 时返回 ``None``，
+    列表显示「无处置记录」，绝不冒充「全部待处理」。
+
+    与 :func:`load_effective_state` 的区别是**不做 manifest 兜底**：列表是
+    首屏功能，逐份报告枚举隔离区 manifest 会把一次列表变成 N 次目录扫描。
+    因此这里的数字是「状态文件里记着的」，可能少于实际处置（manifest 兜底
+    的那部分）；调用方文案必须如实写「记录中」，不能声称是最终结论。
+    """
+    path = state_path_for(report_path)
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    if info.st_size > max_bytes:
+        return None
+    try:
+        data = read_json(path)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    version = data.get("version")
+    if not isinstance(version, int) or isinstance(version, bool) or version != STATE_VERSION:
+        return None
+    if not _identity_matches(data.get("identity"), identity):
+        return None
+    counts = {"handled": 0, "partial": 0, "ignored": 0, "pending": 0}
+    raw_groups = data.get("groups")
+    if isinstance(raw_groups, dict):
+        for value in raw_groups.values():
+            record = GroupState.from_dict(value)
+            if record is not None:
+                counts[record.state] += 1
+    return counts
+
+
 def report_identity(document: ReportDocument) -> dict[str, Any]:
     scan = document.raw_scan or {}
     return {
@@ -500,5 +545,6 @@ __all__ = [
     "scan_manifest_states",
     "set_manual_group_state",
     "state_path_for",
+    "summarize_recorded_states",
     "sync_after_restore",
 ]
