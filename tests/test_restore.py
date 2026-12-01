@@ -1911,3 +1911,57 @@ def test_empty_actual_freed_counts_closed_hardlink_group(tmp_path):
     assert stats.scanned_logical_bytes == 4096, "同一物理文件只按一份计入逻辑大小"
     assert stats.reclaimable_bytes == stats.removed_bytes
     assert stats.allocated_unknown_files == 0
+
+
+# ---------------------------------------------------------------------------
+# 旧隔离区认领（--adopt）
+# ---------------------------------------------------------------------------
+
+
+def test_adopt_trash_writes_marker_for_legacy_layout(tmp_path):
+    from dupfind.restore import adopt_trash
+    from dupfind.trash import TRASH_MARKER_NAME
+
+    trash = tmp_path / "legacy-trash"
+    payload = trash / "C" / "data" / "a.bin"
+    payload.parent.mkdir(parents=True)
+    payload.write_bytes(content_bytes(SIZE, seed=120))
+    _write_manifest(trash, [])
+
+    marker = Path(adopt_trash(trash))
+    assert marker == trash / TRASH_MARKER_NAME
+    assert marker.is_file()
+    assert payload.is_file(), "认领不能删除隔离区内容"
+    saved = json.loads(marker.read_text(encoding="utf-8"))
+    assert saved["trash"] == str(trash)
+
+    assert Path(adopt_trash(trash)) == marker, "重复认领应幂等"
+
+
+def test_adopt_trash_rejects_directory_without_manifest(tmp_path):
+    from dupfind.restore import RestoreError, adopt_trash
+    from dupfind.trash import TRASH_MARKER_NAME
+
+    folder = tmp_path / "not-a-trash"
+    folder.mkdir()
+    (folder / "important.txt").write_text("keep", encoding="utf-8")
+
+    with pytest.raises(RestoreError, match="manifest"):
+        adopt_trash(folder)
+    assert not (folder / TRASH_MARKER_NAME).exists(), "拒绝时不能留下身份标记"
+
+
+def test_adopt_trash_rejects_foreign_marker(tmp_path):
+    from dupfind.restore import RestoreError, adopt_trash
+    from dupfind.trash import TRASH_MARKER_NAME
+
+    trash = tmp_path / "trash"
+    trash.mkdir()
+    _write_manifest(trash, [])
+    (trash / TRASH_MARKER_NAME).write_text(
+        json.dumps({"version": 1, "trash": str(tmp_path / "other")}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(RestoreError, match="另一个目录"):
+        adopt_trash(trash)

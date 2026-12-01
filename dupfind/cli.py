@@ -27,6 +27,7 @@ from .restore import (
     EmptyOptions,
     RestoreError,
     RestoreOptions,
+    adopt_trash,
     run_empty,
     run_restore,
 )
@@ -396,8 +397,27 @@ def empty(
         False, "--purge-manifests", help="连 manifest 一并删除（默认保留，便于追溯）"
     ),
     yes: bool = typer.Option(False, "--yes", help="跳过确认提示"),
+    adopt: bool = typer.Option(
+        False,
+        "--adopt",
+        help="为旧版隔离区补身份标记（只认领，不删除）；之后 Web 才能生成指纹",
+    ),
 ) -> None:
     """清空隔离区，真正释放磁盘空间。"""
+    if adopt:
+        if not dry_run:
+            _fail("--adopt 只写身份标记，不能与 --no-dry-run 同时使用", EXIT_USAGE)
+        try:
+            with TrashLock(_lock_target(trash)):
+                marker = adopt_trash(trash)
+        except TrashBusy as exc:
+            _fail(str(exc), EXIT_USAGE)
+        except RestoreError as exc:
+            _fail(str(exc), EXIT_USAGE)
+        print(f"已认领隔离区: {trash}")
+        print(f"身份标记: {marker}")
+        print("现在可以在 Web 中生成隔离区指纹；清空仍会永久删除文件。")
+        raise typer.Exit(0)
     if not dry_run and not yes:
         # 这是不可逆操作，必须显式确认
         try:

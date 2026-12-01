@@ -32,6 +32,7 @@ from .trash import (
     relative_to_drive,
     trash_marker_path,
     validate_source_path,
+    write_trash_marker,
 )
 from .units import format_size, iso_now
 from .win32 import (
@@ -1171,7 +1172,8 @@ def trash_fingerprint(
                 marker_sha256 = sha256_digest(handle.read())
         except FileNotFoundError as exc:
             raise RestoreError(
-                f"隔离区缺少身份标记，请先用 CLI --adopt 认领: {marker_path}"
+                "隔离区缺少身份标记，请先运行 dupfind empty <隔离区> --adopt 认领: "
+                f"{marker_path}"
             ) from exc
         except OSError as exc:
             raise RestoreError(f"隔离区身份标记无法读取: {marker_path}") from exc
@@ -1298,6 +1300,49 @@ def _check_trash_identity(root: str, manifests: list[Path]) -> None:
     raise RestoreError(
         f"目录根下有 manifest-*.json，但没有一份是有效的 dupfind 隔离区记录，拒绝清空: {root}"
     )
+
+
+def adopt_trash(trash: str | Path) -> str:
+    """给旧版隔离区补写身份标记；只认领，不删除任何文件。
+
+    识别规则与 ``empty`` 一致：已有合法 marker 直接返回；没有 marker 时
+    必须能由旧 manifest/journal 证明身份，否则拒绝。给任意资料目录补
+    marker 等于把它认定为可被清空的隔离区，不能靠文件名猜测。
+
+    调用方（CLI）负责持有隔离区锁；直接调用本函数的代码也应自行保证互斥。
+    """
+    root = _validate_trash(trash)
+    if not os.path.isdir(long_path(root)):
+        raise RestoreError(f"隔离区目录不存在: {root}")
+    marker_path = trash_marker_path(root)
+    if os.path.exists(long_path(marker_path)):
+        try:
+            marker = read_trash_marker(root)
+        except TrashError as exc:
+            raise RestoreError(str(exc)) from exc
+        declared = marker.get("trash") if marker is not None else None
+        if not isinstance(declared, str) or _trash_key(declared) != _trash_key(root):
+            raise RestoreError(f"隔离区标记指向另一个目录，拒绝认领: {marker_path}")
+        return marker_path
+
+    try:
+        manifests = discover_manifests(root)
+    except RestoreError as exc:
+        raise RestoreError(f"目录里没有可识别的 dupfind manifest，拒绝认领: {root}") from exc
+    _check_trash_identity(root, manifests)
+    try:
+        write_trash_marker(root)
+    except OSError as exc:
+        raise RestoreError(f"无法写入隔离区标记 {marker_path}: {exc}") from exc
+    # 写后复核：并发场景下另一个进程可能刚创建了指向别处的 marker。
+    try:
+        marker = read_trash_marker(root)
+    except TrashError as exc:
+        raise RestoreError(str(exc)) from exc
+    declared = marker.get("trash") if marker is not None else None
+    if not isinstance(declared, str) or _trash_key(declared) != _trash_key(root):
+        raise RestoreError(f"隔离区标记指向另一个目录，拒绝认领: {marker_path}")
+    return marker_path
 
 
 def run_empty(trash: str, options: EmptyOptions, stats: EmptyStats | None = None) -> int:

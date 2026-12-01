@@ -231,13 +231,17 @@ dupfind restore E:\_dupfind_trash --report E:\reports\scan.json --on-conflict re
 | `--dry-run` / `--no-dry-run` | dry-run | 是否实际删除 |
 | `--purge-manifests` | false | 连 manifest 一并删除（默认保留便于追溯） |
 | `--yes` | false | 跳过 `DELETE` 确认 |
+| `--adopt` | false | 为旧版隔离区补身份标记（只认领，不删除）；之后 Web 才能生成指纹 |
 
 ```powershell
 dupfind empty E:\_dupfind_trash --no-dry-run
 dupfind empty E:\_dupfind_trash --no-dry-run --purge-manifests --yes
+dupfind empty E:\_dupfind_trash --adopt
 ```
 
-拒绝清空盘符根目录、系统目录、junction，以及目录根下没有 dupfind manifest/marker 的普通目录——那不是隔离区，多半是路径写错了。payload 删除失败时会保留全部 manifest，那些文件还能靠它还原。
+旧版本创建的隔离区没有 `.dupfind-trash.json`，Web 因无法生成指纹会禁用清空/还原。先运行 `dupfind empty <隔离区> --adopt` 认领（只写标记，不删除任何文件），再刷新 Web；`--adopt` 不能与 `--no-dry-run` 同时使用。
+
+拒绝清空盘符根目录、系统目录、junction，以及目录根下没有 dupfind manifest/marker 的普通目录——那不是隔离区，多半是路径写错了。`--adopt` 同样只接受能由旧 manifest/journal 证明身份的目录，不会给任意资料目录「祝福」。payload 删除失败时会保留全部 manifest，那些文件还能靠它还原。
 
 ### `version`
 

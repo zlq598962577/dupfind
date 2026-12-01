@@ -641,3 +641,60 @@ def test_validate_action_rejects_unsafe_dst(tmp_path, case, expected_message):
     problem = validate_action(action, str(trash))
     assert problem is not None, "越界 dst 未被拒绝"
     assert expected_message in problem
+
+
+# ---------------------------------------------------------------------------
+# CLI --adopt：旧隔离区认领
+# ---------------------------------------------------------------------------
+
+
+def _legacy_trash(tmp_path: Path) -> Path:
+    """旧版隔离区：有自指 manifest 和 payload，但没有 marker。"""
+    trash = tmp_path / "legacy-trash"
+    letter = trash.drive[:1].upper()
+    payload = trash / letter / "data" / "a.bin"
+    payload.parent.mkdir(parents=True)
+    payload.write_bytes(b"x" * SIZE)
+    (trash / "manifest-20260101-000000.json").write_text(
+        json.dumps(
+            {"version": 1, "trash": str(trash), "report": "report.json", "actions": []},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    return trash
+
+
+def test_cli_adopt_legacy_trash(tmp_path, cli):
+    from dupfind.trash import TRASH_MARKER_NAME
+
+    trash = _legacy_trash(tmp_path)
+    payload = next(path for path in trash.rglob("*") if path.is_file() and path.suffix == ".bin")
+
+    result = cli.run("empty", str(trash), "--adopt")
+    assert result.returncode == 0, result.debug()
+    assert (trash / TRASH_MARKER_NAME).is_file()
+    assert payload.is_file(), "认领不能删除 payload"
+
+    again = cli.run("empty", str(trash), "--adopt")
+    assert again.returncode == 0, again.debug()
+
+
+def test_cli_adopt_rejects_non_trash(tmp_path, cli):
+    from dupfind.trash import TRASH_MARKER_NAME
+
+    folder = tmp_path / "not-a-trash"
+    folder.mkdir()
+    (folder / "important.txt").write_text("keep", encoding="utf-8")
+
+    result = cli.run("empty", str(folder), "--adopt")
+    assert result.returncode == 2, result.debug()
+    assert not (folder / TRASH_MARKER_NAME).exists()
+
+
+def test_cli_adopt_rejects_no_dry_run(tmp_path, cli):
+    trash = _legacy_trash(tmp_path)
+
+    result = cli.run("empty", str(trash), "--adopt", "--no-dry-run")
+    assert result.returncode == 2, result.debug()
+    assert not (trash / ".dupfind-trash.json").exists()
