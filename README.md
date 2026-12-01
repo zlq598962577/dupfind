@@ -621,7 +621,7 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1 `
 
 `--basetemp` 必须指到仓库所在盘（例如 `F:\dupfind-pytest-tmp`），不要用 `%LOCALAPPDATA%\Temp`：测试临时目录位于软保护路径下时会被 M6 程序数据规则误判。跑完可以删除这个临时目录。
 
-当前收集到 **969 条用例**（2026-12-01 `pytest --collect-only` 实测；数量会随用例增加变化，以命令输出为准）。测试构成：
+当前收集到 **1029 条用例**（2026-12-01 合入基准目录、单文件操作、报告历史、状态手工兜底四个分支后 `pytest --collect-only` 实测，39 个 `test_*.py`；数量会随用例增加变化，以命令输出为准）。全量执行 **1028 passed + 1 skipped**：默认 basetemp 下 `tests/test_web_report_history.py::test_delete_rejects_symlink_file` 因本机未开启符号链接权限而 skip，其余全绿。测试构成：
 
 - `tests/test_*_acceptance.py` — 黑盒调用 CLI 的验收用例；
 - `tests/test_p0_regressions.py`、`tests/test_restore.py` 等 — 单元级回归；

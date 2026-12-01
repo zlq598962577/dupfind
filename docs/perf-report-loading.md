@@ -263,7 +263,7 @@ GET /api/report/groups/ids?path=...&status=...&category=...&disposal=...
 
 1. **A（1–2 天，代码已完成，性能验收未达标）**：实现 `PathJudgement` + 三处调用点 + 等价性/计数测试；
    验收：E 盘 38.9MB 报告 `build_view` < 10s —— **实测 19.6s，约为目标的 2 倍，未达标**（见 §3.4）；
-   在实现提交 `1c8b912` 上全量 912 条测试通过（本次文档修订未重跑，当前基线 949 条）；
+   在实现提交 `1c8b912` 上全量 912 条测试通过（本次文档修订未重跑；2026-12-01 合入四个功能分支后当前基线为 1029 条收集 / 1028 passed + 1 skipped）；
    浏览器功能回归未在本轮单独记录（见 `docs/manual-matrix.md`）。
 2. **B（2–4 天，未实施）**：API 分页/筛选 + 前端分页与选择状态重构；
    验收：首屏 payload < 2MB、打开到可交互 < 5s；筛选、全选、预览、处置、
@@ -282,13 +282,13 @@ GET /api/report/groups/ids?path=...&status=...&category=...&disposal=...
 
 ---
 
-## 附：关键代码位置（2026-11-30 按 `ad7be0c` 校正）
+## 附：关键代码位置（2026-12-01 按 `b2a8dbe` 校正）
 
-- `dupfind/judgement.py:62 class PathJudgement`（`:90 protection_category`、`:94 protected_reason`、`:98 in_trash`）
-- `dupfind/web/report_view.py:83 _group_payload`、`:215 build_view`
-- `dupfind/report_filter.py:150 clusters_with_meta`、`:271 _cluster_in_trash`
-- `dupfind/apply.py:200 _is_in_trash`、`:226 plan_group`
-- `dupfind/protection.py:235 _subtree_reason`、`:290 protected_reason`、`:315 protection_category`
+- `dupfind/judgement.py:63 class PathJudgement`（`:91 protection_category`、`:95 protected_reason`、`:99 in_trash`）
+- `dupfind/web/report_view.py:87 _group_payload`、`:240 build_view`
+- `dupfind/report_filter.py:158 clusters_with_meta`、`:294 _cluster_in_trash`
+- `dupfind/apply.py:232 _is_in_trash`、`:258 plan_group`
+- `dupfind/protection.py:259 _subtree_reason`、`:314 protected_reason`、`:339 protection_category`
 - `dupfind/safety.py:45 canonical`、`:60 CanonicalCache`
-- `dupfind/web/server.py:679 read_report`
-- `dupfind/web/static/js/results.js:168 filteredGroups`、`:959 renderResults`
+- `dupfind/web/server.py:714 read_report`
+- `dupfind/web/static/js/results.js:170 filteredGroups`、`:1310 renderResults`
