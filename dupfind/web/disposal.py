@@ -21,6 +21,7 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from ..apply import ApplyOptions, ApplyStats, DisposalPlan, ExecutionError, build_plan, execute_plan
@@ -831,7 +832,7 @@ def _failure_detail(output: str, limit: int = 5) -> str:
     return "\n".join(shown)
 
 
-def _path_key(path: str) -> str:
+def _path_key(path: str | Path) -> str:
     return os.path.normcase(os.path.abspath(path))
 
 

@@ -111,3 +111,4 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1 -Python F:\AIWORKSP
 - **代码签名**：未签名，SmartScreen 会拦截一次。无证书时发布说明必须写清操作步骤。
 - **端口探测的 `SO_REUSEADDR`**：`port_available()` 在 Windows 上使用 `SO_REUSEADDR`；若占用方也设置了该选项，bind 可能“成功”而实际共享端口。常规程序不会设置，暂列已知风险；后续可改用 `SO_EXCLUSIVEADDRUSE` 探测。
 - **升级冒烟需要两个版本安装包**：CI 中应保留上一版产物，或用 `--previous` 指定；没有旧包时升级项只能人工确认。
+  - **2026-12-01 进展**：`.github/workflows/ci.yml` 新增独立 `package` job，构建安装包并上传 `dupfind-installer-<版本>` artifact；并从最新 GitHub Release 取上一版包跑 `smoke_packaged.py --previous`。仓库尚无 Release 时会打印 `::notice` 明确跳过（不静默通过）。**该 CI 配置未在真实 runner 上验证**；要真正启用升级验证，需先发布一个旧版本 Release。

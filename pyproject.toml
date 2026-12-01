@@ -12,7 +12,7 @@ dependencies = ["typer>=0.9"]
 [project.optional-dependencies]
 blake3 = ["blake3>=0.4"]
 web = ["fastapi>=0.110", "uvicorn>=0.29"]
-dev = ["pytest>=8", "httpx2>=2.16", "ruff==0.17.6"]
+dev = ["pytest>=8", "httpx2>=2.16", "ruff==0.17.6", "mypy>=1.10", "pre-commit>=3.7"]
 
 [project.scripts]
 dupfind = "dupfind.cli:main"
@@ -25,3 +25,15 @@ include = ["dupfind*"]
 [tool.setuptools.package-data]
 # static/js/* 是 ES modules；只写 static/* 不会递归，装出来的包会缺整个 js 目录
 "dupfind.web" = ["static/*", "static/js/*"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["dupfind"]
+# 基线不追求 strict = true：先锁定下列基础项并保持全绿，再按
+# docs/mypy-baseline.md 的收紧路径逐步加码。当前基线为 0 错误。
+warn_unused_ignores = true
+warn_redundant_casts = true
+warn_unused_configs = true
+no_implicit_optional = true
+check_untyped_defs = true
+strict_equality = true

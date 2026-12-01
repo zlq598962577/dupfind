@@ -489,7 +489,7 @@ py -3.12 -m venv .venv
 
 - `blake3` — 更快的哈希算法（缺失时自动退回 SHA-256）
 - `web` — 本地可视化界面（FastAPI + uvicorn）
-- `dev` — 测试与静态检查（pytest、固定版本的 ruff）
+- `dev` — 测试与静态检查（pytest、固定版本的 ruff、mypy、pre-commit）
 
 只跑 CLI 时 `pip install -e .` 即可；需要 Web 再加 `[web]`。
 
@@ -558,6 +558,20 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1 `
 
 > 上面两条命令里的安装包**要先用 `build.ps1` 构建出来**。仓库里 `dist\` 已被 `.gitignore` 忽略，当前主工作区 `dist\installer\` 只有 `dupfind-0.1.0-setup.exe`；升级冒烟还需要一份上一版安装包（`--previous`）。
 
+### 发布产物（CI 保留上一版）
+
+`.github/workflows/ci.yml` 有一个独立的 `package` job（`windows-latest`、Python 3.12，与 `test` 矩阵并行、不互相阻塞）：
+
+1. `choco install innosetup` 安装 Inno Setup，找不到 `ISCC.exe` 时 job 直接失败并报错，不会伪装成功；
+2. 跑 `packaging/build.ps1 -SkipTests`（测试已由 `test` job 覆盖），构建安装包；
+3. 用 `actions/upload-artifact` 上传 `dist/installer/*.exe`，artifact 名为 `dupfind-installer-<版本>`（保留 90 天）；
+4. 从最新 GitHub Release 下载上一版安装包（跳过与当前版本相同的 tag），执行
+   `smoke_packaged.py <新包> --previous <旧包>` 验证升级保留用户数据。
+
+**没有可用旧包时**（仓库还没有 Release，或只有当前版本），CI 会打印一条 `::notice` 说明「升级冒烟跳过、本次只做全新安装冒烟」，而不是静默通过。要真正启用升级验证，先发布一个旧版本 Release，CI 会自动取用。
+
+`dist/` 被 `.gitignore` 忽略，产物只走 artifact，不提交。
+
 `--keep` 保留临时安装目录便于排查。`build.ps1` 的 `-SkipTests` 跳过测试，`-SkipSmoke` 跳过安装冒烟。
 
 几个打包决定：
@@ -577,6 +591,7 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1 `
 ```powershell
 .venv\Scripts\python.exe -m pytest -q --basetemp=F:\dupfind-pytest-tmp
 .venv\Scripts\python.exe -m ruff check dupfind tests --select E,F,W,B,UP --ignore E501,B008
+.venv\Scripts\python.exe -m mypy dupfind
 ```
 
 `--basetemp` 必须指到仓库所在盘（例如 `F:\dupfind-pytest-tmp`），不要用 `%LOCALAPPDATA%\Temp`：测试临时目录位于软保护路径下时会被 M6 程序数据规则误判。跑完可以删除这个临时目录。
@@ -589,13 +604,18 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1 `
 - `tests/test_negative_*.py` — 负向用例：每条断言具体错误码，覆盖跨报告、报告变化、越界路径、假 manifest、只读/占用、截断、并发锁、Host/Origin、清空指纹等；
 - Web 测试统一走 `tests/web_fixtures.py` 的 `make_web_client`，它固定 `base_url` 与 `X-Dupfind-Client`，否则会被门禁挡掉。
 
-CI 见 `.github/workflows/ci.yml`：Windows + 3.11/3.12/3.13 矩阵，先跑 ruff 固定规则，再跑 pytest。
+CI 见 `.github/workflows/ci.yml`：Windows + 3.11/3.12/3.13 矩阵，先跑 ruff 固定规则、再跑 `mypy dupfind`，最后 pytest；另有一个独立的 `package` job 并行构建安装包并上传 artifact，见下文「发布产物」。
+
+提交前钩子见 `.pre-commit-config.yaml`（ruff `--fix` + `mypy dupfind`，使用本地虚拟环境里的同一份二进制）。装好 dev extras 后执行一次 `pre-commit install` 即可。
+
+mypy 基线、启用的严格项与后续收紧路径见 [docs/mypy-baseline.md](docs/mypy-baseline.md)。
 
 配套文档：
 
 - [docs/contracts-v0.2.md](docs/contracts-v0.2.md) — 第 0 批冻结的共享契约（错误码、指纹、令牌、路径规则）
 - [docs/manual-matrix.md](docs/manual-matrix.md) — Windows 手工验证矩阵：标准用户、硬链接、junction、长路径、只读、被占用、可移动盘、无权限目录
 - [docs/release-gate.md](docs/release-gate.md) — 安装包发布门禁记录与人工检查清单
+- [docs/mypy-baseline.md](docs/mypy-baseline.md) — mypy 基线（0 错误）与逐步收紧路径
 - [docs/test-migration.md](docs/test-migration.md) — 测试基座迁移审计与测试卫生待办（§6.2 的 P1–P3）
 - [docs/perf-report-loading.md](docs/perf-report-loading.md) — 大报告加载性能：方案 A（目录级判定缓存）已实施，B/C 待定
 

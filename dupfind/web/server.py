@@ -599,6 +599,7 @@ def create_app(
 
     @app.get("/api/meta")
     def meta() -> dict[str, object]:
+        last_disposal = disposal.last()
         return {
             "version": __version__,
             "volumes": manager.volumes(),
@@ -613,7 +614,7 @@ def create_app(
             },
             "ignorePath": str(app.state.ignore_path),
             "protection": _protection_policy().summary(),
-            "lastDisposal": disposal.last().snapshot() if disposal.last() else None,
+            "lastDisposal": last_disposal.snapshot() if last_disposal else None,
         }
 
     @app.post("/api/scan")

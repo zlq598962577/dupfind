@@ -1,0 +1,42 @@
+# 提交前钩子：ruff + mypy。
+#
+# 用 language: python + 固定版本，让 pre-commit 自建隔离环境并安装依赖，
+# 不依赖调用者 PATH 上是否有 ruff/mypy（Windows 上 `python` 常是商店占位符，
+# 激活 venv 与否会改变 PATH）。pre-commit 用自身的 sys.executable 建环境，
+# 因此从 `.venv\Scripts\pre-commit.exe` 运行即可。
+#
+# ruff 固定 0.17.6，与 pyproject 的 dev extras、CI 保持一致；规则集随版本变化，
+# 版本漂移会让本地与 CI 结论不同。
+#
+# mypy 需要项目运行依赖（typer / fastapi / uvicorn / blake3）才能解析 import，
+# 否则会报 import-not-found。这里列在 additional_dependencies 里。
+#
+# 不启用 ruff-format：本项目禁止 `ruff format`（见贡献约定）。
+#
+# 一次性安装：`.venv\Scripts\pre-commit.exe install`
+repos:
+  - repo: local
+    hooks:
+      - id: ruff
+        name: ruff check
+        entry: ruff check --select E,F,W,B,UP --ignore E501,B008 --fix
+        language: python
+        additional_dependencies: ["ruff==0.17.6"]
+        # 与 CI 的 `ruff check dupfind tests` 同一口径：不扫 packaging/ 等目录，
+        # 避免本地钩子因 CI 不管的规则失败。
+        files: ^(dupfind|tests)/
+        types_or: [python, pyi]
+      - id: mypy
+        name: mypy dupfind
+        # 文件集由 pyproject.toml 的 [tool.mypy].files 决定，不接收逐个文件参数：
+        # 只查改动文件会漏掉跨模块的类型回归。
+        entry: mypy dupfind
+        language: python
+        additional_dependencies:
+          - "mypy>=1.10"
+          - "typer>=0.9"
+          - "fastapi>=0.110"
+          - "uvicorn>=0.29"
+          - "blake3>=0.4"
+        pass_filenames: false
+        types_or: [python, pyi]

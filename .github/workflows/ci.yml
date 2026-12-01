@@ -23,5 +23,98 @@ jobs:
           python -m pip install -e ".[web,blake3,dev]"
       - name: Ruff
         run: ruff check dupfind tests --select E,F,W,B,UP --ignore E501,B008
+      - name: Mypy
+        run: python -m mypy dupfind
       - name: Pytest
         run: python -m pytest -q
+
+  # 独立于 test：与测试矩阵并行，不阻塞测试；只跑一个 Python 版本。
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[web,blake3,dev]" pyinstaller
+      - name: Read version
+        id: version
+        shell: pwsh
+        run: |
+          $version = python -c "import dupfind; print(dupfind.__version__)"
+          if (-not $version) { throw "无法从 dupfind.__version__ 读取版本号" }
+          "value=$version" >> $env:GITHUB_OUTPUT
+          Write-Host "版本号: $version"
+      # build.ps1 需要 ISCC.exe。装不上时让 job 失败并给出清晰报错，
+      # 不能静默跳过打包（否则「保留上一版产物」的护栏形同虚设）。
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          $iscc = @(
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            throw "Inno Setup 安装后找不到 ISCC.exe（已检查常见安装路径），打包无法继续"
+          }
+          Write-Host "ISCC: $iscc"
+      # 测试已在 test job 跑过，这里 -SkipTests 只做 PyInstaller + Inno + 安装冒烟。
+      - name: Build installer
+        shell: pwsh
+        run: |
+          ./packaging/build.ps1 -Version "${{ steps.version.outputs.value }}" -Python (Get-Command python).Source -SkipTests
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dupfind-installer-${{ steps.version.outputs.value }}
+          path: dist/installer/*.exe
+          if-no-files-found: error
+          retention-days: 90
+      # 升级冒烟需要「上一版」安装包：从最新 GitHub Release 取，跳过与当前版本
+      # 相同的 tag。没有可用旧包（仓库还没有任何 Release / 只有当前版本）时，
+      # 明确打印跳过说明，不让升级项静默通过。
+      - name: Fetch previous installer
+        id: previous
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $current = "${{ steps.version.outputs.value }}"
+          $previous = $null
+          $tags = @()
+          try {
+            $json = gh release list --exclude-drafts --limit 30 --json tagName 2>$null
+            if ($json) { $tags = @($json | ConvertFrom-Json | ForEach-Object { $_.tagName }) }
+          } catch {
+            Write-Host "读取 Release 列表失败，按「无旧包」处理：$_"
+          }
+          foreach ($tag in $tags) {
+            if (-not $tag) { continue }
+            if ($tag.TrimStart("v") -eq $current) { continue }
+            $dir = Join-Path $env:RUNNER_TEMP "previous-installer"
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            gh release download $tag --pattern "dupfind-*-setup.exe" --dir $dir 2>$null
+            $exe = Get-ChildItem $dir -Filter "dupfind-*-setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($exe) {
+              $previous = $exe.FullName
+              Write-Host "上一版安装包: $($exe.Name)（Release $tag）"
+              break
+            }
+          }
+          if (-not $previous) {
+            Write-Host "::notice title=升级冒烟跳过::没有可用的上一版安装包（仓库无 Release 或仅当前版本 $current），本次只做全新安装冒烟；升级项需在有旧包后由 CI 或人工补验。"
+            "path=" >> $env:GITHUB_OUTPUT
+          } else {
+            "path=$previous" >> $env:GITHUB_OUTPUT
+          }
+      - name: Upgrade smoke (previous -> current)
+        if: steps.previous.outputs.path != ''
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem dist/installer -Filter "dupfind-*-setup.exe" | Select-Object -First 1
+          python packaging/smoke_packaged.py $installer.FullName --previous "${{ steps.previous.outputs.path }}"

@@ -7,6 +7,7 @@ import os
 from collections import defaultdict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any
 
 from .cache import HashCache
 from .coverage import (
@@ -19,6 +20,9 @@ from .coverage import (
 from .models import FileEntry, GroupRecord, ScanStats
 from .win32 import allocated_size, file_identity, long_path
 
+# 可选依赖：装上就用 BLAKE3，缺失时退回 SHA-256。注解为 Any 是因为两种分支
+# 绑定的是不同对象（模块 / None），mypy 无法把它们统一到 Module 类型。
+_blake3: Any
 try:  # BLAKE3 优先，缺失时退回 SHA-256
     import blake3 as _blake3
 except ImportError:  # pragma: no cover - 取决于环境是否安装

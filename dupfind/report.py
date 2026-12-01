@@ -164,7 +164,7 @@ class ReportDocument:
     exclusions: list[dict[str, Any]] | None = None
 
 
-def _require(condition: bool, message: str) -> None:
+def _require(condition: object, message: str) -> None:
     if not condition:
         raise ReportError(message)
 
