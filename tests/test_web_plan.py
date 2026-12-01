@@ -264,6 +264,7 @@ def test_plan_from_token_rejects_protected_explicit_keeper(tmp_path, report_path
         keep_path=None,
         policy=None,
         judgement=None,
+        remove_paths=None,
     ):
         if keep_path == other:
             return [], [], "拒绝处置受保护路径：测试"
@@ -275,6 +276,7 @@ def test_plan_from_token_rejects_protected_explicit_keeper(tmp_path, report_path
             keep_path=keep_path,
             policy=policy,
             judgement=judgement,
+            remove_paths=remove_paths,
         )
 
     plan_module.plan_group = fake
@@ -317,13 +319,25 @@ def _retoken(token, group_id: int, keep_path: str):
     )
 
 
-def test_plan_from_token_rejects_partial_cluster(tmp_path, report_path):
+def test_plan_from_token_rejects_partial_cluster(tmp_path, data):
     """removals 少一个路径（同一簇的硬链接只写了半个）必须拒绝。"""
     from dupfind.contracts import ContractError, ErrorCode, PlanGroup, PlanToken
     from dupfind.web.plan import plan_from_token
 
-    document, _, token = _token_for(report_path, _options(tmp_path / "trash"))
+    # 一簇两个硬链接路径（同一 fileId），另一簇一个路径；按 shortest 策略
+    # 单路径的 c.bin 作 keeper，待移动簇因此含两个硬链接路径。
+    pair = data / "link"
+    first_link = write_file(pair / "longer-name-a.bin")
+    second_link = write_file(pair / "longer-name-b.bin")
+    other = write_file(data / "docs" / "c.bin")
+    report = write_report(tmp_path, [[first_link, second_link, other]])
+    payload = json.loads(report.read_text(encoding="utf-8"))
+    payload["groups"][0]["files"][1]["fileId"] = payload["groups"][0]["files"][0]["fileId"]
+    report.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    document, _, token = _token_for(report, _options(tmp_path / "trash"))
     first = token.groups[0]
+    assert len(first.removals) == 2, "测试数据必须让待移动簇含两个硬链接路径"
     shortened = PlanGroup(
         group_id=first.group_id,
         keep_paths=first.keep_paths,

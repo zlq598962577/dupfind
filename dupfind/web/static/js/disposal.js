@@ -9,7 +9,7 @@ import {
   DISPOSAL_PHASE_TEXT, DISPOSAL_TITLE_TEXT, KEEP_TEXT, MAX_BATCH_GROUPS,
   POLL_INTERVAL, gateMessage, hasReport, state, trashErrorForView, trashForView,
 } from "./state.js";
-import { freedForGroup, keeperInfoFor, selectionStats, selectedGroups } from "./results.js";
+import { freedForGroup, keeperInfoFor, removalPathsFor, selectionStats, selectedGroups } from "./results.js";
 import { reloadReport } from "./reports.js";
 
 // 从处置进度框打开还原确认框时，取消后要把进度框（含「清空隔离区」）还回去
@@ -50,6 +50,7 @@ export function renderDrawer() {
     // 与预览/执行同一口径：逐组改选优先，其次全局策略，最后服务端推荐。
     const keeper = keeperInfoFor(group);
     const main = el("div", "drawer-row-main");
+    const partial = state.removeChoices.has(group.id);
     main.append(el("span", "drawer-row-title", `${group.files.length} 个文件 · ${formatBytes(group.size)} · 可释放 ${formatBytes(freedForGroup(group))}`));
     if (keeper.path) {
       main.append(el("code", "drawer-row-keep", `保留 ${keeper.path}${keeper.explicit ? "（逐组改选）" : ""}`));
@@ -57,10 +58,14 @@ export function renderDrawer() {
         main.append(el("span", "hint", `同一份数据还有 ${keeper.clusterPaths.length - 1} 个路径，整簇一起保留`));
       }
     }
+    if (partial) {
+      main.append(el("span", "hint", "只移走勾选的副本，其余保留在原地"));
+    }
     row.append(main);
     row.append(
       button("移出", "ghost-btn small", () => {
         state.selected.delete(group.id);
+        state.removeChoices.delete(group.id);
         renderDrawer();
         syncSelectionBar();
         document.dispatchEvent(new CustomEvent("dupfind:selection-changed"));
@@ -104,13 +109,18 @@ export async function previewDisposal() {
   }
   // 逐组改选以 items 形状发给后端（M4）：没改选的组只发 groupId，
   // 保留项仍由服务端按全局策略与保护规则决定，前端不重复推导。
+  // 逐文件勾选同理：removePaths 只发勾选的完整物理簇，缺省即整组处置。
   const items = groups.map((group) => {
     const item = { groupId: group.id };
     const chosen = state.keeperChoices.get(group.id);
     if (chosen) item.keepPath = chosen;
+    const removePaths = removalPathsFor(group);
+    if (removePaths) item.removePaths = removePaths;
     return item;
   });
   const changedCount = groups.filter((group) => state.keeperChoices.has(group.id)).length;
+  // 与上面实际发出的 removePaths 同源：勾选已失效、回落到整组处置的组不算部分处置。
+  const partialCount = groups.filter((group) => removalPathsFor(group)).length;
   $("actionPreviewBtn").disabled = true;
   try {
     const preview = await api("/api/apply/preview", {
@@ -129,7 +139,7 @@ export async function previewDisposal() {
     const plan = preview.planId && preview.planToken
       ? { planId: preview.planId, planToken: preview.planToken }
       : null;
-    showPreview(preview, plan, { changedCount });
+    showPreview(preview, plan, { changedCount, partialCount });
   } catch (error) {
     toast(`无法生成预览：${error.message}`, true);
   } finally {
@@ -224,6 +234,10 @@ function showPreview(preview, plan, extras) {
   const changedCount = (extras && extras.changedCount) || 0;
   if (changedCount > 0) {
     nodes.push(previewRow("逐组改选", `${changedCount} 组（下方逐组明细列出实际保留项）`));
+  }
+  const partialCount = (extras && extras.partialCount) || 0;
+  if (partialCount > 0) {
+    nodes.push(previewRow("逐文件勾选", `${partialCount} 组只移走部分副本（下方明细列出每个文件）`));
   }
   nodes.push(previewRow("隔离区", preview.trash));
   nodes.push(previewRow("说明", "文件先移入隔离区，磁盘空间要清空隔离区后才释放"));
@@ -560,6 +574,7 @@ async function finishDisposal(task) {
   if (task.kind === "apply") {
     if (movedAnything) toast(`已移动 ${task.movedFiles} 个文件到隔离区（清空后才释放空间）`);
     state.selected.clear();
+    state.removeChoices.clear();
     // 本次批次已执行完：逐组改选随之作废，否则还原后还会带着一批用户
     // 早已忘记的选择，下一次预览就按旧 keeper 走。
     (task.handledGroupIds || []).concat(task.partialGroupIds || []).forEach((id) => {
@@ -593,6 +608,7 @@ async function finishDisposal(task) {
   if (task.state === "failed") return;
   toast(task.message || "隔离区已清空");
   state.selected.clear();
+  state.removeChoices.clear();
   if (state.view) await reloadReport({ keepFilters: true });
 }
 
@@ -1127,6 +1143,7 @@ export function initDisposal() {
   $("actionPreviewBtn").addEventListener("click", previewDisposal);
   $("actionCancelBtn").addEventListener("click", () => {
     state.selected.clear();
+    state.removeChoices.clear();
     document.dispatchEvent(new CustomEvent("dupfind:selection-changed"));
   });
   $("actionListBtn").addEventListener("click", () => {

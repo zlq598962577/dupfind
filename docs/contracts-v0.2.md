@@ -259,6 +259,7 @@ journal-only 时用去掉 `.journal` 的快照名）、`size`（快照 + journal
 |---|---|---|
 | `groupId` | int | 组号，`>= 1` |
 | `keepPath` | string | 用户选择（或推荐）的保留文件绝对路径 |
+| `removePaths` | string[] \| null | 单文件操作：只移走这些路径所在的物理簇，缺省（`null`）= 整组处置（保留簇之外全部移走） |
 
 `groups[]`：
 
@@ -680,7 +681,7 @@ sum(七项) == scan.coverage.sameSizeFiles
 |---|---|
 | `/api/apply/preview` | 一次读盘得到 `(snapshot, document)`；`build_plan` 后用 `build_plan_token` 冻结令牌，连同执行上下文（隔离区、最小可节省、内容复核、忽略清单快照、预览时已处置组）存进 `PreparedPlanStore`，返回 `planId` + `planToken`。可执行组为 0 时不签发令牌。 |
 | `/api/apply` | 只接受 `{planId, planToken, confirm}`。校验顺序：令牌存在 → `PlanToken.from_dict` → 与服务端保存的 `to_dict()` 全等 → 报告指纹 `same_as` → 24h 时效 → `partial` → `ProtectionVersion.same_as` → 忽略清单/处置状态未变 → `plan_from_token` → 规模确认 → 隔离区占用探测（`is_busy`，只读 `probe_busy`：锁文件不存在即判定不忙，存在则尝试独占打开后立即释放，**不建目录、不建锁文件**）→ 原子 `claim(planId)` → 起线程。`claim` 之前的全部步骤都不改变磁盘，也不长期持有 `TrashLock`；真正取锁由 `start_apply` 同步完成。 |
-| `plan_from_token` | **重跑唯一 resolver** `plan_group`（受保护路径、隔离区副本、簇完整性），再要求令牌的 `keepPaths` 恰为一簇、`removals` 恰为其余全部簇、`keepPath` 等于策略重算结果。 |
+| `plan_from_token` | **重跑唯一 resolver** `plan_group`（受保护路径、隔离区副本、簇完整性），再要求令牌的 `keepPaths` 恰为一簇、`removals` 是其余簇里**若干完整簇**的并集（单文件操作可只移走其中一部分；硬链接不能拆半、不能把整组移走）、`keepPath` 属于保留簇。 |
 | 失败语义 | 令牌缺失/过期/被淘汰 → `preview_required`（用户唯一可做的是重新预览）；令牌被改、报告变化、策略变化、忽略清单/处置状态变化、执行层判定变化 → `plan_changed` / `report_changed`。并发双击时第二个请求在 `claim` 处失败，返回 `plan_changed`（计划已被占用），与串行重放（`get` 返回 None）的 `preview_required` 略有不同，前端对两者都提示「重新预览」。**规模超阈值但缺 `confirm`** 也用 `preview_required`：契约没有专门的「需二次确认」码，而该情形下用户必须回到预览弹窗输入 DELETE 再执行，动作与「重新预览」一致；`current` 里带 `confirmRequired: true` 供前端区分文案。 |
 | 一次性 | `claim(planId)` 在锁内取出并删除，双击只有一个请求能执行；缺 `confirm`、隔离区忙（`is_busy` 同时探测本进程任务与跨进程锁文件）等校验失败**不**消耗计划。 |
 | 业务上限 | `MAX_BATCH_GROUPS = 100`：预览时 `groupIds` 超过即 `batch_limit_exceeded`（契约的 1000 只是防滥用硬上限）；路径总数超过 `MAX_TOKEN_PATHS` 同样在签发前返回 `batch_limit_exceeded`，不能留给 `PlanToken.create` 变成 `plan_changed` 死循环。 |
@@ -713,9 +714,20 @@ sum(七项) == scan.coverage.sameSizeFiles
 `{groupId, keepPath, keepPaths, removals[{path,size}], filesToMove, freedBytes, freedText, skipped, skippedReason}`；
 `skipped` 是稳定码（`already_handled`/`not_confirmed`/`ignored`/`below_min_savings`/
 `reference`/`protected`/`in_trash`/`single_cluster`/`invalid_keeper`/`not_actionable`）。
-请求新增 `items: [{groupId, keepPath?}]`，优先于 `groupIds`；同一组出现两次
+请求新增 `items: [{groupId, keepPath?, removePaths?}]`，优先于 `groupIds`；同一组出现两次
 → `config_invalid`，超过 100 组 → `batch_limit_exceeded`，空数组表示「什么都不清理」
 （合法，但不签发令牌）。
+
+`removePaths` 是单文件操作（组内只移走其中一部分副本）：给出时只移走这些
+路径所在的**完整物理簇**，其余副本保留。服务端强制校验（`_select_removal_clusters`，
+违反即 `config_invalid` 422）：每个路径必须属于该组、不能包含保留项/受保护
+副本/隔离区副本、硬链接簇必须整簇给出、至少留下一份。缺省（`null`）表示
+整组处置，行为与旧版一致；旧格式令牌（整组 `removals`）因此天然兼容。
+令牌绑定的是**实际待移动的路径集合**，预览与执行逐路径一致，`plan_changed`
+409 覆盖任何不一致。重建时，令牌的 `removals` 恰为保留簇之外全部簇就按整组
+处置重跑（允许含已在隔离区的副本，执行时按「源文件已位于 trash」跳过），
+只有真正只移走一部分的令牌才按显式勾选校验。部分处置的组执行后停在
+`partial`（组内仍有重复），直到剩余的副本被处置完才升级为 `handled`。
 
 `GET /api/report` 的 `groups[]` 新增 `clusters[]`、`recommendedKeep`、`freedByKeeper`、
 `actionable`、`blockReason`、`movableClusters`、`protectedFiles`、`referenceFiles`；

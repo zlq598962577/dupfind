@@ -69,6 +69,13 @@ export const state = {
   selected: new Set(),
   /** 逐组改选的 keeper：groupId → 用户点选的簇内路径（M4 D2，不持久化）。 */
   keeperChoices: new Map(),
+  /**
+   * 逐组「将移走」的物理簇：groupId → Set<簇 key>。
+   *
+   * 缺省（没有该组）表示整组处置：保留簇之外的可移动簇全部移走。用户逐文件
+   * 勾选后才有条目；硬链接簇按整簇记录，簇 key 来自后端的 clusterMeta.key。
+   */
+  removeChoices: new Map(),
   /** 逐组改选所属的报告身份（reportPath|startedAt）；换了报告就清空。 */
   keeperStamp: null,
   taskId: null,

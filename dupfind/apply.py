@@ -72,12 +72,18 @@ class ApplyStats:
 
 @dataclass(slots=True)
 class PlannedGroup:
-    """一个组已确定下来的处置方案（保留簇 + 待移簇）。"""
+    """一个组已确定下来的处置方案（保留簇 + 待移簇）。
+
+    ``complete`` 表示「保留项之外的可处置簇是否全部移走」。逐文件勾选（只移
+    走组内一部分副本）时为 ``False``：执行后该组仍有重复，状态必须停在
+    ``partial``，否则会被 ``skip_ids`` 跳过，用户再也清理不了剩下的副本。
+    """
 
     group_id: int
     keep: list[ReportFile]
     removals: list[list[ReportFile]]
     freed_bytes: int
+    complete: bool = True
 
     @property
     def files_to_move(self) -> int:
@@ -111,6 +117,15 @@ class DisposalPlan:
 
 class ExecutionError(RuntimeError):
     pass
+
+
+class RemovalSelectionError(ValueError):
+    """用户逐文件勾选的待移动集合不合法。
+
+    这是**请求级**拒绝（Web 层映射成 422 ``config_invalid``），不是「跳过这一
+    组」：勾选了组外文件、保留项或受保护文件，说明调用方的选择与报告/保护
+    规则不一致，继续执行只会移走用户没看清的东西。
+    """
 
 
 # ---------------------------------------------------------------------------
@@ -250,10 +265,12 @@ def plan_group(
     policy: ProtectionPolicy | None = None,
     judgement: PathJudgement | None = None,
     clusters: list[list[ReportFile]] | None = None,
+    remove_paths: Iterable[str] | None = None,
 ) -> tuple[list[ReportFile], list[list[ReportFile]], str | None]:
     """返回 (保留簇, 待删簇列表, 问题)。
 
-    处置以物理簇为单位：保留一簇，其余簇整体移走。
+    处置以物理簇为单位：保留一簇，其余簇整体移走；``remove_paths`` 给出时
+    只移走其中勾选的那些簇（单文件操作），但**至少保留一簇**。
 
     受保护路径的优先级高于 ``--keep`` 策略 —— 系统目录与程序数据目录里的
     文件绝不能被移走，因此**只要有一簇含受保护路径，就强制保留它**，改删
@@ -276,6 +293,16 @@ def plan_group(
     policy 与 trash，调用方传入的 ``policy``/``trash`` 只用于其他逻辑，二者
     必须同源。``clusters`` 给出时必须是该组已按物理身份聚好的完整簇（与
     ``physical_clusters`` 同义，已跳过 unstable）；执行端不传这两个参数。
+
+    ``remove_paths`` 是单文件操作的勾选结果：只移走这些路径所在的簇，其余
+    副本保留。它必须满足（否则抛 :class:`RemovalSelectionError`，属请求级
+    拒绝而不是跳过该组）：
+
+    * 每个路径都属于该组的物理簇；
+    * 不能包含保留簇里的路径；
+    * 必须覆盖所选簇的**全部**成员（硬链接整簇移动，不接受半个簇）；
+    * 不能包含受保护或位于隔离区的簇；
+    * 至少留下一个簇 —— 不允许把整组副本全移走。
     """
     active = policy if policy is not None else default_policy()
     # ``clusters`` 由调用方给出时直接复用（视图层已经聚过簇），避免同一批
@@ -334,6 +361,12 @@ def plan_group(
             return [], [], "组内所有副本都已位于隔离区，无可安全处置的文件"
         keep = choose_keep_cluster(outside, mode)
     removals = [cluster for cluster in clusters if cluster is not keep]
+    if remove_paths is not None:
+        removals = _select_removal_clusters(
+            group, clusters, keep, remove_paths, trash, cache, active, judgement
+        )
+    if not removals:
+        return [], [], "该组没有需要移动的文件"
 
     for cluster in removals:
         for item in cluster:
@@ -403,6 +436,69 @@ def _resolve_explicit_keeper(
     return keep, None
 
 
+def _select_removal_clusters(
+    group: ReportGroup,
+    clusters: list[list[ReportFile]],
+    keep: list[ReportFile],
+    remove_paths: Iterable[str],
+    trash: str | None,
+    cache: CanonicalCache | None,
+    policy: ProtectionPolicy,
+    judgement: PathJudgement | None,
+) -> list[list[ReportFile]]:
+    """把用户勾选的待移动路径解析成完整物理簇（单文件操作）。
+
+    只移走勾选的簇，其余副本留在原地。任何不满足「组内 / 非保留 / 整簇 /
+    非受保护 / 非隔离区 / 至少留一簇」的选择都抛
+    :class:`RemovalSelectionError` —— 这是请求级拒绝，不能静默跳过该组，
+    否则用户会以为「勾了 3 个文件，实际一个没动」。
+    """
+    paths = list(remove_paths)
+    keys = [os.path.normcase(os.path.abspath(path)) for path in paths]
+    if not keys:
+        raise RemovalSelectionError(f"第 {group.id} 组没有勾选任何待移动文件")
+    wanted = set(keys)
+    if len(wanted) != len(keys):
+        raise RemovalSelectionError(f"第 {group.id} 组的待移动文件有重复路径")
+    display = {key: path for key, path in zip(keys, paths, strict=True)}
+
+    by_key = {
+        os.path.normcase(os.path.abspath(item.path)): cluster
+        for cluster in clusters
+        for item in cluster
+    }
+    keep_keys = {os.path.normcase(os.path.abspath(item.path)) for item in keep}
+    for key in wanted:
+        if key not in by_key:
+            raise RemovalSelectionError(
+                f"第 {group.id} 组的待移动路径不在该组中：{display[key]}"
+            )
+        if key in keep_keys:
+            raise RemovalSelectionError(f"不能移走保留项（第 {group.id} 组）：{display[key]}")
+
+    selected: list[list[ReportFile]] = []
+    for cluster in clusters:
+        cluster_keys = {os.path.normcase(os.path.abspath(item.path)) for item in cluster}
+        if not (cluster_keys & wanted):
+            continue
+        if not cluster_keys <= wanted:
+            missing = sorted(cluster_keys - wanted)
+            raise RemovalSelectionError(
+                f"第 {group.id} 组的硬链接簇必须整簇移动，缺少：{display.get(missing[0], missing[0])}"
+            )
+        if cluster is keep:
+            raise RemovalSelectionError(f"不能移走保留项（第 {group.id} 组）")
+        if _is_protected_cluster(cluster, cache, policy, judgement):
+            raise RemovalSelectionError(f"第 {group.id} 组勾选了受保护文件，拒绝移动")
+        if _trash_cluster(cluster, trash, cache, judgement):
+            raise RemovalSelectionError(f"第 {group.id} 组勾选了隔离区里的副本，拒绝移动")
+        selected.append(cluster)
+
+    if len(clusters) - len(selected) < 1:
+        raise RemovalSelectionError(f"第 {group.id} 组至少要保留一份副本，不能全部移走")
+    return selected
+
+
 def _validate_report_paths(document: ReportDocument) -> None:
     """执行任何动作前先整体校验路径合法性（越界/非法即拒绝整个报告）。
 
@@ -424,11 +520,14 @@ def build_plan(
     group_ids: Iterable[int] | None = None,
     *,
     keep_paths: dict[int, str] | None = None,
+    remove_paths: dict[int, tuple[str, ...]] | None = None,
 ) -> DisposalPlan:
     """把报告算成一份可预览、可执行的处置计划。
 
     ``group_ids`` 给出时只处理这些组（Web 的勾选），否则处理全部符合条件的组。
     ``keep_paths`` 是逐组显式保留项（M4）；未给出的组按策略选保留项。
+    ``remove_paths`` 是逐组待移动文件（单文件操作）；未给出的组按策略移走
+    保留项之外的全部簇。选择不合法时抛 :class:`RemovalSelectionError`。
     这里不写任何文件，因此可以安全地用于「执行前预览」。
     """
     if document.partial:
@@ -438,6 +537,7 @@ def build_plan(
     selected = set(group_ids) if group_ids is not None else None
     mode = options.keep_mode if options.keep_mode != "ask" else "shortest"
     chosen = dict(keep_paths or {})
+    removals = dict(remove_paths or {})
     plan = DisposalPlan(mode=mode)
     cache = CanonicalCache()
     policy = options.protection if options.protection is not None else default_policy()
@@ -463,7 +563,7 @@ def build_plan(
         if effective.savings_bytes < options.min_savings:
             plan.skipped.append((group.id, "低于最小可节省阈值"))
             continue
-        keep, removals, problem = plan_group(
+        keep, removals_found, problem = plan_group(
             effective,
             mode,
             trash=options.trash_dir,
@@ -471,13 +571,36 @@ def build_plan(
             keep_path=chosen.get(group.id),
             policy=policy,
             judgement=judgement,
+            remove_paths=removals.get(group.id),
         )
         if problem is not None:
             plan.skipped.append((group.id, problem))
             continue
-        freed = sum(_cluster_occupancy(cluster, group.size) for cluster in removals)
-        plan.groups.append(PlannedGroup(group_id=group.id, keep=keep, removals=removals, freed_bytes=freed))
+        freed = sum(_cluster_occupancy(cluster, group.size) for cluster in removals_found)
+        # 只移走组内一部分副本时该组仍留有重复，执行后必须停在 partial：
+        # 否则 skip_ids 会把整组当「已处置」跳过，剩下的副本再也清不掉。
+        complete = len(removals_found) == _remaining_cluster_count(effective, keep)
+        plan.groups.append(
+            PlannedGroup(
+                group_id=group.id,
+                keep=keep,
+                removals=removals_found,
+                freed_bytes=freed,
+                complete=complete,
+            )
+        )
     return plan
+
+
+def _remaining_cluster_count(group: ReportGroup, keep: list[ReportFile]) -> int:
+    """保留簇之外的可处置簇数（``plan_group`` 在未勾选时的默认移除数）。"""
+    keep_keys = {os.path.normcase(os.path.abspath(item.path)) for item in keep}
+    count = 0
+    for cluster in cluster_files(group.files):
+        if {os.path.normcase(os.path.abspath(item.path)) for item in cluster} & keep_keys:
+            continue
+        count += 1
+    return count
 
 
 def execute_plan(
@@ -513,7 +636,9 @@ def execute_plan(
             group = by_id.get(planned.group_id)
             if group is None:
                 continue
-            executor.move_clusters(group, planned.keep, planned.removals, plan.mode)
+            executor.move_clusters(
+                group, planned.keep, planned.removals, plan.mode, complete=planned.complete
+            )
             if on_progress is not None:
                 on_progress(processed, total)
     finally:
@@ -564,6 +689,8 @@ class _Executor:
         keep: list[ReportFile],
         removals: list[list[ReportFile]],
         mode: str = "shortest",
+        *,
+        complete: bool = True,
     ) -> None:
         # 保留簇内的「代表路径」按实际策略选，否则 --keep newest 时会打印错文件
         keeper = choose_keep(keep, mode)
@@ -591,6 +718,13 @@ class _Executor:
         blocked = skipped - missing + failed
         if moved > 0 or (missing > 0 and blocked == 0):
             state = "handled" if blocked == 0 else "partial"
+            if not complete and state == "handled" and self._has_leftover_copies(group, keep):
+                # 单文件操作只移走了组内一部分副本：这一组还有重复留在原地，
+                # 必须停在 partial，否则 skip_ids 会整组跳过，剩下的副本再也
+                # 清理不了（用户只能重新扫描）。``complete`` 是按预览时的报告
+                # 算的，可能仍列着上一次部分处置已经移走的副本，所以这里要按
+                # 磁盘现状复核一次：只剩陈旧条目时应当升级为 handled。
+                state = "partial"
             stats.group_results[group.id] = (state, moved, stats.moved_bytes - before[1])
         stats.processed_group_ids.append(group.id)
         stats.handled_groups += 1
@@ -599,6 +733,32 @@ class _Executor:
         self._stats.skipped_files += 1
         if problem == MISSING_PROBLEM:
             self._stats.missing_files += 1
+
+    def _has_leftover_copies(self, group: ReportGroup, keep: list[ReportFile]) -> bool:
+        """组内是否还有「保留簇之外、仍可处置且真实存在」的副本。
+
+        报告是预览时的快照，上一次部分处置移走的副本仍可能留在里面。判定
+        「这一组是否真的清理干净」必须看磁盘：保留簇之外只要还有一份可处置
+        文件真实存在，就说明组内仍留有重复（本次没勾、或移走失败）。
+
+        口径与 ``build_plan`` 的 ``effective_group`` 一致：忽略目录里的簇和
+        已在隔离区里的副本都不参与处置，不能因为它们留在原处就永远停在
+        ``partial``。
+        """
+        keep_keys = {os.path.normcase(os.path.abspath(item.path)) for item in keep}
+        ignore = self._options.ignore
+        trash = self._options.trash_dir
+        for cluster in physical_clusters(group):
+            if ignore is not None and any(ignore.contains(item.path) for item in cluster):
+                continue
+            if _trash_cluster(cluster, trash, self._cache):
+                continue
+            for item in cluster:
+                if os.path.normcase(os.path.abspath(item.path)) in keep_keys:
+                    continue
+                if os.path.isfile(long_path(item.path)):
+                    return True
+        return False
 
     def _dry_run_clusters(
         self, group: ReportGroup, keeper: ReportFile, removals: list[list[ReportFile]]

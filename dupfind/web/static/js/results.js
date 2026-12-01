@@ -33,6 +33,7 @@ export function resetFilters() {
   state.openGroups.clear();
   state.selected.clear();
   state.keeperChoices.clear();
+  state.removeChoices.clear();
   $("searchInput").value = "";
   $("minSavingsInput").value = "";
   $("sortSelect").value = "savings";
@@ -303,7 +304,7 @@ export function pruneUnselectable() {
 
 /** 过滤条件变化后把看不见的组从选择里摘掉，绝不处置屏幕外的组。 */
 export function pruneSelection() {
-  if (state.selected.size === 0 && state.keeperChoices.size === 0) return;
+  if (state.selected.size === 0 && state.keeperChoices.size === 0 && state.removeChoices.size === 0) return;
   const visible = new Set(filteredGroups().map((group) => group.id));
   let dropped = 0;
   state.selected.forEach((id) => {
@@ -321,10 +322,19 @@ export function pruneSelection() {
       keeperDropped += 1;
     }
   });
-  if (dropped > 0 || keeperDropped > 0) {
+  // 逐文件勾选同理：屏幕外的组不能带着「只移走其中一份」的残留进清单。
+  let removeDropped = 0;
+  state.removeChoices.forEach((_, id) => {
+    if (!visible.has(id)) {
+      state.removeChoices.delete(id);
+      removeDropped += 1;
+    }
+  });
+  if (dropped > 0 || keeperDropped > 0 || removeDropped > 0) {
     const parts = [];
     if (dropped > 0) parts.push(`已取消 ${dropped} 个不在当前筛选内的勾选`);
     if (keeperDropped > 0) parts.push(`已清除 ${keeperDropped} 个逐组保留选择`);
+    if (removeDropped > 0) parts.push(`已清除 ${removeDropped} 个逐文件勾选`);
     toast(parts.join("；"));
   }
 }
@@ -350,6 +360,9 @@ export function toggleSelection(groupId, checked) {
     state.selected.add(groupId);
   } else {
     state.selected.delete(groupId);
+    // 取消整组勾选 = 这一组不进清单：逐文件勾选一并作废，重新勾选时回到
+    // 「整组处置」的默认口径，不会带着用户早已忘记的残留选择。
+    state.removeChoices.delete(groupId);
   }
   syncSelectionBar();
   return true;
@@ -538,19 +551,135 @@ export function keeperInfoFor(group) {
   };
 }
 
-/** 按当前 keeper 可释放的字节数（与预览 freed、执行结果同源）。 */
+// ---------- 单文件操作：逐簇勾选「将移走」 ----------
+
+/** 簇的稳定键：优先用后端 clusterMeta.key，旧报告退回首路径。 */
+function clusterKeyFor(cluster) {
+  if (cluster.meta && cluster.meta.key) return cluster.meta.key;
+  return cluster.files.length > 0 ? cluster.files[0].path : "";
+}
+
+/** 能否移走：只读后端判定（保护 / 隔离区 / 忽略 / 不稳定），不在前端重算。 */
+function isClusterRemovable(cluster) {
+  const meta = cluster.meta;
+  return Boolean(meta) && meta.movable !== false && !meta.unstable;
+}
+
+/**
+ * 保留簇之外、可以勾选移走的簇，也是缺省「将移走」的集合。
+ *
+ * ``movable`` 已排除受保护、隔离区与忽略目录里的簇（见
+ * ``report_filter.ClusterMeta.movable``）；服务端的单文件选择
+ * （``_select_removal_clusters``）同样拒绝受保护与隔离区簇，所以用户能看到、
+ * 能勾的就是真正会被移动的。整组处置时服务端会把隔离区簇也算进计划，但
+ * 执行时 ``plan_target`` 会以「源文件已位于 trash」跳过 —— 前端不把它们
+ * 列进「将移走」，避免承诺一份其实移不动的副本。
+ */
+function removableClusters(clusters, keepIndex) {
+  return clusters.filter((cluster, index) => index !== keepIndex && isClusterRemovable(cluster));
+}
+
+/** 旧报告没有 clusterMeta：此时不提供逐文件勾选，退回整组口径。 */
+function clustersHaveMeta(clusters) {
+  return clusters.some((cluster) => Boolean(cluster.meta));
+}
+
+/**
+ * 当前「将移走」的簇 key 集合：逐文件勾选优先，缺省即整组
+ * （保留簇之外全部可移动簇）。这是卡片、抽屉与预览的唯一口径。
+ */
+function removalKeysFor(group, clusters, keeper) {
+  const list = clusters || groupClusters(group);
+  const resolved = keeper || resolveKeeper(group, list);
+  const chosen = state.removeChoices.get(group.id);
+  if (chosen) {
+    // 显式勾选按簇 key 记录：只认当前仍可移走的簇，重扫/改选后自动失效。
+    const available = new Set(removableClusters(list, resolved.index).map(clusterKeyFor));
+    const keys = new Set();
+    chosen.forEach((key) => {
+      if (available.has(key)) keys.add(key);
+    });
+    return keys;
+  }
+  return new Set(removableClusters(list, resolved.index).map(clusterKeyFor));
+}
+
+/** 勾选/取消一个簇（硬链接整簇联动）；一份都不移走时取消整组勾选。 */
+function toggleClusterRemoval(group, cluster, checked) {
+  const clusters = groupClusters(group);
+  const keeper = resolveKeeper(group, clusters);
+  const keys = removalKeysFor(group, clusters, keeper);
+  const key = clusterKeyFor(cluster);
+  if (checked) keys.add(key);
+  else keys.delete(key);
+  if (keys.size === 0) {
+    // 一份都不移走 = 这一组没有处置内容：从清单里摘掉，不留空计划。
+    state.removeChoices.delete(group.id);
+    state.selected.delete(group.id);
+    toast(`第 ${group.id} 组没有勾选任何副本，已从清单移除`);
+    renderResults();
+    return;
+  }
+  const full = removableClusters(clusters, keeper.index).length;
+  if (keys.size === full) {
+    // 与整组默认一致：不留多余状态，改策略/换保留项时自然回落
+    state.removeChoices.delete(group.id);
+  } else {
+    state.removeChoices.set(group.id, keys);
+  }
+  // 勾了文件就顺手把这一组加入清单：用户点的是「处置这些副本」
+  if (checked && !state.selected.has(group.id) && isDisposable(group)) toggleSelection(group.id, true);
+  renderResults();
+}
+
+/**
+ * 发给预览的 ``removePaths``：整组处置时返回 null（保持旧行为），
+ * 逐文件勾选时返回所选簇的**全部**路径（硬链接不能拆半）。
+ *
+ * 勾选全部失效（重扫后簇 key 对不上）时同样返回 null：空数组在服务端是
+ * 「显式什么都不移」，会整单 422；此时应当回到整组处置，与 ``syncKeeperScope``
+ * 清掉失效条目的行为一致。
+ */
+export function removalPathsFor(group) {
+  if (!state.removeChoices.has(group.id)) return null;
+  const clusters = groupClusters(group);
+  const keys = removalKeysFor(group, clusters);
+  if (keys.size === 0) return null;
+  return clusters
+    .filter((cluster) => keys.has(clusterKeyFor(cluster)))
+    .flatMap((cluster) => cluster.files.map((file) => file.path));
+}
+
+/** 按当前 keeper 与勾选可释放的字节数（与预览 freed、执行结果同源）。 */
 export function freedForGroup(group) {
   const clusters = groupClusters(group);
   const keeper = resolveKeeper(group, clusters);
+  if (clustersHaveMeta(clusters)) {
+    const keys = removalKeysFor(group, clusters, keeper);
+    return clusters.reduce(
+      (sum, cluster) =>
+        keys.has(clusterKeyFor(cluster)) && cluster.meta && cluster.meta.occupancy != null
+          ? sum + cluster.meta.occupancy
+          : sum,
+      0
+    );
+  }
   const freed = freedByCluster(group, clusters);
   if (freed.has(keeper.index)) return freed.get(keeper.index);
   return group.savingsBytes || 0;
 }
 
-/** 按当前 keeper 将移走的文件数；旧视图缺字段时退回后端的 removalCounts。 */
-function removalCountFor(group) {
+/** 将移走的文件数；旧视图缺字段时退回后端的 removalCounts。 */
+export function removalCountFor(group) {
   const clusters = groupClusters(group);
   const keeper = resolveKeeper(group, clusters);
+  if (keeper.index >= 0 && clustersHaveMeta(clusters)) {
+    const keys = removalKeysFor(group, clusters, keeper);
+    return clusters.reduce(
+      (sum, cluster) => (keys.has(clusterKeyFor(cluster)) ? sum + cluster.files.length : sum),
+      0
+    );
+  }
   if (keeper.index >= 0) {
     return clusters.reduce(
       (sum, cluster, index) =>
@@ -560,6 +689,21 @@ function removalCountFor(group) {
   }
   const counts = group.removalCounts || {};
   return counts[state.keep] != null ? counts[state.keep] : Math.max(0, group.files.length - 1);
+}
+
+/** 将保留的文件数：组内总数减去将移走的份数。 */
+export function keptCountFor(group) {
+  const clusters = groupClusters(group);
+  if (!clustersHaveMeta(clusters)) {
+    const total = (group.files || []).length;
+    return Math.max(0, total - removalCountFor(group));
+  }
+  const keeper = resolveKeeper(group, clusters);
+  const keys = removalKeysFor(group, clusters, keeper);
+  return clusters.reduce(
+    (sum, cluster) => (keys.has(clusterKeyFor(cluster)) ? sum : sum + cluster.files.length),
+    0
+  );
 }
 
 /** 一次只定位一个文件：请求期间禁用本次按钮，失败给出后端 message。 */
@@ -579,8 +723,27 @@ async function revealFile(file, trigger) {
   }
 }
 
-function buildFileRow(file, role) {
+function buildFileRow(file, role, options) {
+  const opts = options || {};
   const row = el("div", `file-row role-${role}`);
+  if (opts.removal) {
+    // 逐文件复选框：硬链接簇内每个路径都代表同一份数据，勾选任一即整簇
+    // 一起移走（服务端也不接受拆半的簇），所以它们始终联动。
+    const label = el("label", "file-remove-check");
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.checked = opts.removal.checked;
+    input.disabled = opts.removal.disabled;
+    input.setAttribute(
+      "aria-label",
+      `移走 ${file.path}`
+    );
+    if (opts.removal.onToggle) {
+      input.addEventListener("change", () => opts.removal.onToggle(input.checked));
+    }
+    label.append(input);
+    row.append(label);
+  }
   const pathCell = el("div", "file-path");
   const code = el("code", null, file.path);
   code.title = file.path;
@@ -695,7 +858,11 @@ function buildGroupCard(group) {
   } else {
     // 已处置 / 已忽略的组不再承诺「移走 N 份」，否则展开后写「将移走 0 份」会自相矛盾
     if (keepPath && disposalState === "pending") {
-      sub.append(document.createTextNode(`保留 ${keepName} · 移走 ${removals} 份 · `));
+      sub.append(
+        document.createTextNode(
+          `保留 ${keepName} · 将移走 ${removals} / 保留 ${keptCountFor(group)} · `
+        )
+      );
     }
     sub.append(el("span", "save" + (freed > 0 ? "" : " zero"), `可释放 ${formatBytes(freed)}`));
     if (protectedN > 0) {
@@ -787,7 +954,7 @@ function buildEvidence(group, keeper) {
   return wrap;
 }
 
-/** 并排「将保留 / 将移走」；每个物理簇一个「保留这份」单选（硬链接整簇一起保留）。 */
+/** 并排「将保留 / 将移走」；保留列单选 keeper，移走列逐簇/逐文件勾选。 */
 function buildSideBySide(group, keeper) {
   const clusters = groupClusters(group);
   if (clusters.length === 0) return el("p", "hint", "没有可展示的文件。");
@@ -796,6 +963,10 @@ function buildSideBySide(group, keeper) {
   const protectedN = protectedCount(group);
   const referenceN = referenceCount(group);
   const suppressed = group.disposalState === "handled" || group.disposalState === "ignored";
+  // 旧报告没有 clusterMeta：没有保护/隔离区判定就不提供逐文件勾选，
+  // 退回整组口径（与之前的界面一致）。
+  const selectable = clustersHaveMeta(clusters) && !blocked && !suppressed && isDisposable(group);
+  const selectedKeys = selectable ? removalKeysFor(group, clusters, keeper) : new Set();
 
   const wrap = el("div", "compare");
   const left = el("div", "compare-col keep");
@@ -805,36 +976,70 @@ function buildSideBySide(group, keeper) {
     left.append(el("h4", null, "组内文件（不会移动）"));
     clusters.forEach((cluster) => cluster.files.forEach((file) => left.append(buildFileRow(file, "keep"))));
   } else {
-    let keepTitle = `将保留（${clusters[keepIndex].files.length} 个路径）`;
+    let keepTitle = `将保留（${keptCountFor(group)} 个路径）`;
     if (protectedN > 0) {
-      keepTitle = `将保留（受保护 · ${clusters[keepIndex].files.length} 个路径）`;
+      keepTitle = `将保留（受保护 · ${keptCountFor(group)} 个路径）`;
     } else if (referenceN > 0) {
-      keepTitle = `将保留（基准目录 · ${clusters[keepIndex].files.length} 个路径）`;
+      keepTitle = `将保留（基准目录 · ${keptCountFor(group)} 个路径）`;
     }
     left.append(el("h4", null, keepTitle));
     left.append(buildClusterBlock(group, clusters[keepIndex], true));
   }
 
   const right = el("div", "compare-col remove");
-  const removable = blocked || suppressed ? [] : clusters.filter((_, index) => index !== keepIndex);
+  const others = blocked || suppressed ? [] : clusters.filter((_, index) => index !== keepIndex);
   right.append(el("h4", null, `将移走（${blocked ? 0 : removalCountFor(group)} 份）`));
-  removable.forEach((cluster) => right.append(buildClusterBlock(group, cluster, false)));
+  others.forEach((cluster) => {
+    const key = clusterKeyFor(cluster);
+    const checked = selectedKeys.has(key);
+    const movable = isClusterRemovable(cluster);
+    let title = "勾选后只移走这一份（硬链接整簇一起）";
+    if (!movable) {
+      title = clusterUnmovableReason(cluster.meta);
+    } else if (!selectable) {
+      title = clusterChoiceBlockedReason(group, cluster.meta) || "该组当前不可勾选处置";
+    } else if (checked) {
+      title = "取消后这一份保留在原地";
+    }
+    // 旧报告没有逐簇信息时不渲染勾选框：一列永远禁用的复选框只会让人以为
+    // 这里能操作，实际仍是整组处置。
+    const removal = selectable
+      ? {
+        checked,
+        disabled: !movable,
+        title,
+        onToggle: (next) => toggleClusterRemoval(group, cluster, next),
+      }
+      : null;
+    right.append(buildClusterBlock(group, cluster, false, removal));
+  });
   if (group.files.some((file) => file.shared)) {
     right.append(el("p", "hint", "标「硬链接」的路径与保留项是同一份数据，不会单独占用空间。"));
   }
-  if (removable.length === 0) {
+  if (others.length === 0) {
     let hint = "没有可移走的副本。";
     if (group.disposalState === "handled") hint = "这一组已经处置过了。";
     else if (group.disposalState === "ignored") hint = "该组已被忽略，不会处置。";
     else if (blocked) hint = blockReasonFor(group) || "没有可安全移走的副本。";
     right.append(el("p", "hint", hint));
+  } else if (selectable) {
+    right.append(el("p", "hint", "逐份勾选：不勾的副本会留在原地，组内至少保留一份。"));
   }
   wrap.append(left, right);
   return wrap;
 }
 
+/** 簇为什么不能被勾选移走：只翻译服务端字段。 */
+function clusterUnmovableReason(meta) {
+  if (!meta) return "旧报告没有逐簇信息，只能整组处置";
+  if (meta.unstable) return "内容在校验期间变化过，不能处置";
+  if (meta.inTrash) return "已在隔离区里，无需再次移动";
+  if (meta.protected) return `受保护（${PROTECTION_TEXT[meta.protected] || meta.protected}），只能保留`;
+  return "这一份不可移走";
+}
+
 /** 簇级「保留这份」单选 + 该簇全部路径。可选性只读服务端的 canKeep/actionable。 */
-function buildClusterBlock(group, cluster, isKeep) {
+function buildClusterBlock(group, cluster, isKeep, removal) {
   const meta = cluster.meta;
   const block = el("div", "cluster" + (isKeep ? " cluster-keep" : ""));
   const head = el("div", "cluster-head");
@@ -850,6 +1055,9 @@ function buildClusterBlock(group, cluster, isKeep) {
     if (!radio.checked) return;
     // 发簇内任一成员路径即可：服务端按物理簇解析，保留的是整簇。
     state.keeperChoices.set(group.id, cluster.files[0].path);
+    // 改选保留项后旧的逐文件勾选可能把新 keeper 也选进了「移走」：
+    // 直接作废这一组的勾选，回到「整组处置」的默认口径。
+    state.removeChoices.delete(group.id);
     renderResults();
   });
   choice.append(radio, document.createTextNode("保留这份"));
@@ -873,8 +1081,33 @@ function buildClusterBlock(group, cluster, isKeep) {
   if (meta && meta.freedIfKept != null) {
     head.append(el("span", "cluster-freed", `保留它可释放 ${formatBytes(meta.freedIfKept)}`));
   }
+  if (removal) {
+    // 移走列簇头：整簇勾选（硬链接不能拆半，勾任一成员即整簇）。
+    const toggle = el("label", "cluster-remove" + (removal.checked ? " checked" : ""));
+    if (removal.disabled) toggle.classList.add("disabled");
+    toggle.title = removal.title || "";
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = removal.checked;
+    box.disabled = removal.disabled;
+    box.setAttribute("aria-label", `移走这一簇 ${cluster.files[0] ? cluster.files[0].path : ""}`);
+    box.addEventListener("change", () => removal.onToggle(box.checked));
+    toggle.append(box, document.createTextNode(removal.checked ? "移走整簇" : "移走"));
+    head.append(toggle);
+  }
   block.append(head);
-  cluster.files.forEach((file) => block.append(buildFileRow(file, isKeep ? "keep" : "remove")));
+  cluster.files.forEach((file) => {
+    // 保留列没有「移走」这个动作，就不渲染复选框：一个永远禁用的勾选框
+    // 只会让用户以为这里能操作。
+    const rowRemoval = removal
+      ? {
+        checked: removal.checked,
+        disabled: removal.disabled,
+        onToggle: removal.onToggle,
+      }
+      : undefined;
+    block.append(buildFileRow(file, isKeep ? "keep" : "remove", rowRemoval));
+  });
   return block;
 }
 
@@ -1015,9 +1248,10 @@ function syncKeeperScope() {
   const stamp = view ? `${view.reportPath}|${(view.scan && view.scan.startedAt) || ""}` : null;
   if (stamp !== state.keeperStamp) {
     state.keeperChoices.clear();
+    state.removeChoices.clear();
     state.keeperStamp = stamp;
   }
-  if (!view || state.keeperChoices.size === 0) return;
+  if (!view) return;
   const byId = new Map(view.groups.map((group) => [group.id, group]));
   state.keeperChoices.forEach((path, groupId) => {
     const group = byId.get(groupId);
@@ -1026,6 +1260,16 @@ function syncKeeperScope() {
       group &&
       groupClusters(group).some((cluster) => cluster.files.some((file) => file.path.toLowerCase() === key));
     if (!known) state.keeperChoices.delete(groupId);
+  });
+  // 逐文件勾选按簇 key 记录：重扫后簇成员变了，旧的勾选不能再代表同一份数据。
+  state.removeChoices.forEach((keys, groupId) => {
+    const group = byId.get(groupId);
+    const known =
+      group &&
+      groupClusters(group).some(
+        (cluster) => cluster.meta && cluster.meta.key && keys.has(cluster.meta.key)
+      );
+    if (!known) state.removeChoices.delete(groupId);
   });
 }
 
@@ -1263,6 +1507,7 @@ export function initResults() {
   $("selectTop10Btn").addEventListener("click", () => selectFiltered(10));
   $("clearSelectionBtn").addEventListener("click", () => {
     state.selected.clear();
+    state.removeChoices.clear();
     renderResults();
   });
 

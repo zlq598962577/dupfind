@@ -937,6 +937,67 @@
   cursor: not-allowed;
 }
 
+/* 单文件操作：移走列的整簇勾选（硬链接整簇联动） */
+.cluster-remove {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-soft);
+  background: var(--surface);
+  cursor: pointer;
+}
+
+.cluster-remove input {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  accent-color: var(--suspect);
+  cursor: pointer;
+}
+
+.cluster-remove.checked {
+  color: var(--suspect);
+  border-color: color-mix(in srgb, var(--suspect) 45%, var(--border));
+  background: var(--suspect-soft);
+}
+
+.cluster-remove.disabled {
+  color: var(--muted);
+  cursor: not-allowed;
+  opacity: 0.7;
+}
+
+.cluster-remove.disabled input {
+  cursor: not-allowed;
+}
+
+/* 逐文件复选框：只在移走列出现，与路径同排 */
+.compare-col .file-row .file-remove-check {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  padding-top: 1px;
+}
+
+.compare-col .file-row .file-remove-check input {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--suspect);
+  cursor: pointer;
+}
+
+.compare-col .file-row .file-remove-check input:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
 .cluster-reason {
   font-size: 10.5px;
   color: var(--suspect);
