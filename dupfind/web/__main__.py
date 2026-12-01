@@ -12,9 +12,23 @@ DEFAULT_PORT = 8123
 PORT_SCAN_RANGE = 20
 
 
+#: Windows 上独占绑定的选项；其他平台没有这个常量（见 port_available）。
+_SO_EXCLUSIVEADDRUSE = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+
+
 def port_available(host: str, port: int) -> bool:
+    """端口能否由本程序独占使用。
+
+    Windows 的 ``SO_REUSEADDR`` 语义与 Unix 不同：两个 socket 都设置了它时，
+    可以同时 bind 同一个地址——uvicorn 起服务正是这么绑的。用它探测会得到
+    「bind 成功但端口已被共享」的假阳性，单实例检测因此失效。这里改用
+    ``SO_EXCLUSIVEADDRUSE``：它必须在 ``bind()`` 之前设置，且不能与
+    ``SO_REUSEADDR`` 同时设置（两者冲突会抛 WinError 10022）。其他平台没有
+    该常量，保持不设任何选项的默认绑定。
+    """
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if _SO_EXCLUSIVEADDRUSE is not None:
+            sock.setsockopt(socket.SOL_SOCKET, _SO_EXCLUSIVEADDRUSE, 1)
         try:
             sock.bind((host, port))
             return True

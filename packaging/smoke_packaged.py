@@ -91,13 +91,19 @@ def _free_port(preferred: int = DEFAULT_PORT, span: int = 40) -> int:
 
     不能直接用 8123：本机可能正跑着一个真实的 dupfind，冒烟脚本会连到那个
     实例并「通过」，而刚打包的这个根本没起来。
+
+    探测用 ``SO_EXCLUSIVEADDRUSE`` 独占绑定（仅 Windows 有该常量）。旧的
+    ``SO_REUSEADDR`` 探测在占用方也设了该选项时（uvicorn 就是）会 bind 成功
+    而实际共享端口，把「已被 dupfind 占用」误判成空闲，正是上面要避免的情形。
     """
     import socket
 
+    exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
     for offset in range(span):
         candidate = preferred + offset
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if exclusive is not None:
+                sock.setsockopt(socket.SOL_SOCKET, exclusive, 1)
             try:
                 sock.bind(("127.0.0.1", candidate))
             except OSError:
