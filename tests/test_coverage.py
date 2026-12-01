@@ -181,6 +181,41 @@ def test_shared_mixed_with_standalone(tmp_path: Path) -> None:
     _assert_invariant(coverage)
 
 
+def test_shared_hardlink_survives_content_mode_with_other_same_size(tmp_path: Path) -> None:
+    """按内容核对时，硬链接簇与同大小不同内容文件同组，仍应报出 shared 组。
+
+    回归：候选组里硬链接簇折叠成一个采样代表；它与另一个同大小文件的采样
+    摘要不同，两个采样桶都只剩 1 个代表。若只看「代表文件」的采样桶，这簇
+    「这些路径其实是同一个文件」的 shared 组就会丢失。
+    """
+    from fixture_builder import HardlinkNotSupported
+
+    try:
+        make_hardlink_pair(tmp_path, stem="alpha", ext=".bin", size=SIZE, seed=60)
+    except HardlinkNotSupported as exc:
+        pytest.skip(f"无法创建硬链接：{exc}")
+    write_file(tmp_path, "beta.bin", size=SIZE, seed=61)  # 同大小、不同内容、名字无关
+
+    result = run_scan(
+        ScanOptions(
+            root=str(tmp_path),
+            config=Config(),
+            min_size=1024,
+            sample_size=4096,
+            threads=1,
+            cache_path=None,
+            content_only=True,
+        )
+    )
+    shared = [g for g in result.groups if g.status == "shared"]
+    assert len(shared) == 1, [g.status for g in result.groups]
+    assert {Path(f.path).name for f in shared[0].files} == {"alpha.bin", "alpha-副本.bin"}
+    assert result.coverage is not None
+    assert result.coverage[SHARED] == 2, result.coverage
+    assert result.coverage[SAMPLE_ONLY] == 1, result.coverage
+    _assert_invariant(result.coverage)
+
+
 def test_hash_skipped_with_no_hash(tmp_path: Path) -> None:
     """--no-hash：进入候选组的文件记 hashSkipped。"""
     make_copy_pair(tmp_path, stem="报告", ext=".pdf", size=SIZE, seed=10)

@@ -85,7 +85,9 @@ class ScanPayload(BaseModel):
     root: str = Field(..., min_length=1, description="扫描根路径，如 F:\\")
     minSize: str = "1KB"
     noHash: bool = False
-    contentOnly: bool = False
+    #: 与前端默认选中的「按内容核对」一致（index.html 的 scanMode=thorough）。
+    #: 前端每次都会显式发送该字段，这里的默认值只影响不带该字段的旧脚本。
+    contentOnly: bool = True
     maxDepth: int | None = None
 
 
@@ -604,7 +606,7 @@ def create_app(
             "volumes": manager.volumes(),
             "reportDir": str(manager.report_dir),
             "lastReport": manager.last_report(),
-            "defaults": {"minSize": "1KB", "noHash": False, "contentOnly": False},
+            "defaults": {"minSize": "1KB", "noHash": False, "contentOnly": True},
             "keepModes": list(KEEP_MODES),
             "confirmThreshold": {
                 "files": CONFIRM_THRESHOLD_FILES,

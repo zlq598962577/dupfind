@@ -49,6 +49,17 @@ def _fail(message: str, code: int) -> NoReturn:
     raise typer.Exit(code)
 
 
+def _flag_given(ctx: typer.Context, name: str) -> bool:
+    """该选项是否由用户在命令行显式给出（而非取默认值）。
+
+    布尔选项默认 ``True`` 时，``--content-only`` 与「不传」解析结果相同，
+    只能靠来源判断二者是否互斥。typer 自带的 click 可能被 vendor，不能直接
+    与 ``click.core.ParameterSource`` 比较，这里按枚举名判断。
+    """
+    source = ctx.get_parameter_source(name)
+    return getattr(source, "name", "") == "COMMANDLINE"
+
+
 def _load_settings(config_path: str) -> Config:
     try:
         return load_config(resolve_config_path(config_path or None))
@@ -118,6 +129,7 @@ def _summary(
 
 @app.command()
 def scan(
+    ctx: typer.Context,
     root: str = typer.Argument(..., help="扫描根路径，如 F:\\"),
     out: str = typer.Option("dupfind-report.json", "--out", help="报告输出路径"),
     min_size: str | None = typer.Option(None, "--min-size", help="小于该大小不参与，默认 1KB（0 表示不限）"),
@@ -131,7 +143,12 @@ def scan(
     show_excluded: bool = typer.Option(False, "--show-excluded", help="逐条打印被跳过的路径"),
     sample_size: str | None = typer.Option(None, "--sample-size", help="头尾采样大小，默认 4KB"),
     no_hash: bool = typer.Option(False, "--no-hash", help="只做名字+大小筛选，结论为 suspect"),
-    content_only: bool = typer.Option(False, "--content-only", help="忽略名字规则，所有同大小文件进入哈希"),
+    content_only: bool = typer.Option(
+        True, "--content-only", help="按内容核对（默认）：忽略名字规则，所有同大小文件进入哈希"
+    ),
+    fast: bool = typer.Option(
+        False, "--fast", help="快速模式：只按名字规则预筛候选，可能漏掉改名副本"
+    ),
     threads: int | None = typer.Option(None, "--threads", help="哈希并发数，默认 4"),
     cache: str = typer.Option(".dupfind-cache", "--cache", help="哈希缓存文件路径"),
     no_cache: bool = typer.Option(False, "--no-cache", help="禁用缓存"),
@@ -145,6 +162,11 @@ def scan(
     root_abs = _local_root(root)
     if max_depth is not None and max_depth < 0:
         _fail("--max-depth 不能为负", EXIT_USAGE)
+    if fast and _flag_given(ctx, "content_only"):
+        _fail("--fast 与 --content-only 不能同时使用", EXIT_USAGE)
+    # 默认按内容核对（IMPLEMENTATION-PLAN §7 决策）；--fast 是显式退回名字规则，
+    # --content-only 保留给既有脚本，语义不变。
+    resolved_content_only = content_only and not fast
 
     resolved_min_size = _resolve_size(min_size, settings.min_size, "--min-size")
     resolved_sample_size = _resolve_size(sample_size, settings.sample_size, "--sample-size")
@@ -170,7 +192,7 @@ def scan(
         ignore_dirs=ignore_dirs,
         no_exclude=no_exclude,
         no_hash=no_hash,
-        content_only=content_only,
+        content_only=resolved_content_only,
         cache_path=None if no_cache else Path(os.path.abspath(cache)),
         exclusions_only=exclude_dry_run,
         protection=ProtectionPolicy.from_config(settings),

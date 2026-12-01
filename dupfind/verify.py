@@ -212,9 +212,23 @@ class Verifier:
         records: list[GroupRecord] = []
         for bucket in sample_buckets.values():
             if len(bucket) < 2:
-                # 采样成功但同采样摘要没有伙伴，未进入全量哈希
+                # 采样成功但同采样摘要没有伙伴，未进入全量哈希。
+                # 但互为硬链接的簇仍要作为 shared 组报出来：按内容核对时它们
+                # 会和同大小的其它文件落在同一个候选组里，若只按「代表文件」
+                # 计数，这条「这些路径其实是同一个文件」的信息就丢了。
                 for entry in bucket:
                     self._tag(entry, SAMPLE_ONLY)
+                    cluster = identity_groups[entry.identity]
+                    if len(cluster) > 1:
+                        records.append(
+                            GroupRecord(
+                                id=0,
+                                status="shared",
+                                size=entry.size,
+                                savings_bytes=0,
+                                files=cluster,
+                            )
+                        )
                 continue
             records.extend(self._confirm(bucket, identity_groups))
         return records

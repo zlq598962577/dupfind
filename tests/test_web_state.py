@@ -117,6 +117,67 @@ def test_meta_exposes_ignore_path(client, tmp_path):
     assert meta["ignorePath"] == str(tmp_path / "dupfind-ignore.json")
 
 
+def test_meta_defaults_match_ui_thorough_mode(client):
+    """后端默认值必须与前端默认选中的「按内容核对」一致，避免两处口径打架。"""
+    defaults = client.get("/api/meta").json()["defaults"]
+    assert defaults["contentOnly"] is True
+    assert defaults["noHash"] is False
+
+
+def _wait_scan(client, task_id: str, timeout: float = 20.0) -> dict:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        task = client.get(f"/api/scan/{task_id}").json()
+        if task["state"] != "running":
+            return task
+        time.sleep(0.05)
+    raise AssertionError("扫描任务超时未结束")
+
+
+def _scan_task(client, root: Path, **payload) -> dict:
+    started = client.post("/api/scan", json={"root": str(root), "minSize": "1KB", **payload})
+    assert started.status_code == 200, started.text
+    task = _wait_scan(client, started.json()["id"])
+    assert task["state"] == "succeeded", task
+    return task
+
+
+def test_scan_payload_defaults_to_content_mode(client, tmp_path):
+    """请求体不带 contentOnly 时按内容核对：改名副本也能确认。
+
+    前端每次都会显式发送该字段，这里守的是「默认值与 UI 一致」这条契约，
+    以及不带字段的旧脚本不会悄悄退回名字规则。
+    """
+    root = tmp_path / "scan-default"
+    root.mkdir()
+    for name in ("img1.jpg", "img12.jpg"):
+        write_file(root / name)
+
+    task = _scan_task(client, root)
+    assert task["contentOnly"] is True
+    assert task["options"]["mode"] == "content"
+
+    report = json.loads(Path(task["reportPath"]).read_text(encoding="utf-8"))
+    assert [(group["status"], len(group["files"])) for group in report["groups"]] == [
+        ("confirmed", 2)
+    ]
+
+
+def test_scan_payload_explicit_fast_mode_keeps_name_filtering(client, tmp_path):
+    """显式 contentOnly=false（快速模式）仍按名字规则筛候选：改名副本不确认。"""
+    root = tmp_path / "scan-fast"
+    root.mkdir()
+    for name in ("img1.jpg", "img12.jpg"):
+        write_file(root / name)
+
+    task = _scan_task(client, root, contentOnly=False)
+    assert task["contentOnly"] is False
+    assert task["options"]["mode"] == "name"
+
+    report = json.loads(Path(task["reportPath"]).read_text(encoding="utf-8"))
+    assert report["groups"] == []
+
+
 def test_view_exposes_coverage_when_report_has_it(client, tmp_path, data):
     """新报告带 scan.coverage → 视图顶层原样给出，前端据此渲染覆盖账。"""
     from dupfind.contracts import COVERAGE_PARTITIONS, COVERAGE_TOTAL_KEY

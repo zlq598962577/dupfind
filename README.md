@@ -135,7 +135,8 @@ Web 服务对写操作（`POST`/`PUT`/`PATCH`/`DELETE`）要求：
 | `--exclude-dry-run` | false | 只遍历并汇总将被跳过的路径（配合 `--show-excluded` 逐条打印），不生成分组、不写报告 |
 | `--sample-size` | `4KB` | 头尾采样大小 |
 | `--no-hash` | false | 只做名字+大小筛选，结论为 `suspect` |
-| `--content-only` | false | 忽略名字规则，所有同大小文件进入哈希 |
+| `--content-only` | true | 按内容核对（默认）：忽略名字规则，所有同大小文件进入哈希 |
+| `--fast` | false | 快速模式：退回名字规则预筛候选，可能漏掉改名副本；与 `--content-only` 互斥 |
 | `--threads` | `4` | 哈希并发数 |
 | `--cache` | `.dupfind-cache` | 哈希缓存文件路径 |
 | `--no-cache` | false | 禁用缓存 |
@@ -147,10 +148,12 @@ Web 服务对写操作（`POST`/`PUT`/`PATCH`/`DELETE`）要求：
 
 ```powershell
 dupfind scan E:\ --out E:\reports\scan.json
-dupfind scan E:\照片 --content-only --min-size 1MB --threads 8
+dupfind scan E:\照片 --fast --min-size 1MB --threads 8
 dupfind scan E:\ --exclude-dry-run --show-excluded
 dupfind scan E:\ --json
 ```
+
+> `scan` 默认按内容核对（忽略名字规则，所有同大小文件进入哈希）。只想先快速过一遍、且能接受漏掉改名副本时，加 `--fast` 退回名字规则预筛；`--content-only` 仍是显式开关，与 `--fast` 不能同时给出。
 
 ### `apply <report>`
 
@@ -581,7 +584,7 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1 `
 
 `--basetemp` 必须指到仓库所在盘（例如 `F:\dupfind-pytest-tmp`），不要用 `%LOCALAPPDATA%\Temp`：测试临时目录位于软保护路径下时会被 M6 程序数据规则误判。跑完可以删除这个临时目录。
 
-当前收集到 **926 条用例**（2026-11-30 `ad7be0c` 上 `pytest --collect-only` 实测；数量会随用例增加变化，以命令输出为准）。测试构成：
+当前收集到 **931 条用例**（2026-12-01 `pytest --collect-only` 实测；数量会随用例增加变化，以命令输出为准）。测试构成：
 
 - `tests/test_*_acceptance.py` — 黑盒调用 CLI 的验收用例；
 - `tests/test_p0_regressions.py`、`tests/test_restore.py` 等 — 单元级回归；
