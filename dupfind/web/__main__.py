@@ -24,11 +24,14 @@ def port_available(host: str, port: int) -> bool:
     「bind 成功但端口已被共享」的假阳性，单实例检测因此失效。这里改用
     ``SO_EXCLUSIVEADDRUSE``：它必须在 ``bind()`` 之前设置，且不能与
     ``SO_REUSEADDR`` 同时设置（两者冲突会抛 WinError 10022）。其他平台没有
-    该常量，保持不设任何选项的默认绑定。
+    该常量，退回 ``SO_REUSEADDR``：Unix 上它只允许跨 TIME_WAIT 复用，不会
+    放行第二个活动监听者，语义正是「探测端口是否可用」需要的。
     """
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         if _SO_EXCLUSIVEADDRUSE is not None:
             sock.setsockopt(socket.SOL_SOCKET, _SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             sock.bind((host, port))
             return True
