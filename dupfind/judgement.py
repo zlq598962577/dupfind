@@ -3,7 +3,8 @@
 判定结果通常只取决于文件所在目录：
 
 * 保护（硬保护 / 软保护 / 目录名形式的程序数据）都是「目录子树」语义；
-* 隔离区判定是规约路径的前缀比较，同样只看父目录。
+* 隔离区判定是规约路径的前缀比较，同样只看父目录；
+* 基准目录（reference）也是子树语义，只看父目录。
 
 三条例外必须逐文件判定（回退到原函数）：
 
@@ -77,11 +78,11 @@ class PathJudgement:
         self._policy = policy if policy is not None else default_policy()
         self._trash = trash
         self._cache = cache if cache is not None else CanonicalCache()
-        # 目录键 → (保护类别, 原因文本, 是否在隔离区)
-        self._dirs: dict[str, tuple[str | None, str | None, bool]] = {}
-        # 文件路径 → 同样的三元组：同一文件在视图、聚簇与 plan_group 里
+        # 目录键 → (保护类别, 原因文本, 是否在隔离区, 基准目录名)
+        self._dirs: dict[str, tuple[str | None, str | None, bool, str | None]] = {}
+        # 文件路径 → 同样的四元组：同一文件在视图、聚簇与 plan_group 里
         # 会被问 3 次以上，缓存后每次都是 dict 查找
-        self._files: dict[str, tuple[str | None, str | None, bool]] = {}
+        self._files: dict[str, tuple[str | None, str | None, bool, str | None]] = {}
 
     @property
     def cache(self) -> CanonicalCache:
@@ -99,7 +100,11 @@ class PathJudgement:
         """文件是否已经躺在隔离区里。"""
         return self._judge(path)[2]
 
-    def _judge(self, path: str) -> tuple[str | None, str | None, bool]:
+    def reference_reason(self, path: str) -> str | None:
+        """文件是否位于基准目录（子目录继承）；命中返回目录名。"""
+        return self._judge(path)[3]
+
+    def _judge(self, path: str) -> tuple[str | None, str | None, bool, str | None]:
         hit = self._files.get(path)
         if hit is not None:
             return hit
@@ -126,11 +131,12 @@ class PathJudgement:
             self._files[path] = hit
         return hit
 
-    def _compute(self, probe: str) -> tuple[str | None, str | None, bool]:
+    def _compute(self, probe: str) -> tuple[str | None, str | None, bool, str | None]:
         return (
             protection_category(probe, self._policy, self._cache),
             protected_reason(probe, self._cache, self._policy),
             _in_trash(probe, self._trash, self._cache) if self._trash else False,
+            self._policy.reference_reason(probe, self._cache),
         )
 
 

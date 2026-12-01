@@ -131,6 +131,10 @@ class ProtectionPolicy:
     builtin_version: int = BUILTIN_PROTECTION_VERSION
     #: 软保护里要挖掉的子树（默认 Temp）；不算「程序数据」，可正常清理。
     soft_exclude: tuple[str, ...] = ()
+    #: 基准目录（``[reference] dirs``）：其中的文件是「应保留的原件」。
+    #: 与保护不同——它不阻止清理别处的副本，只决定组内保留哪一份。
+    #: 不受 ``enabled`` 控制：这是用户显式写下的保留意图，不是自动推断。
+    reference: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         # 直接构造（测试/内部调用）时 soft_exclude 常被留空；但「Temp 不是
@@ -184,8 +188,23 @@ class ProtectionPolicy:
     def scan_skip_reason(self, path: str, cache: CanonicalCache | None = None) -> str | None:
         return _subtree_reason(path, self._effective_scan_skip(), "默认不扫描目录", cache)
 
+    def reference_reason(self, path: str, cache: CanonicalCache | None = None) -> str | None:
+        """路径是否位于基准目录（子目录继承）；命中返回目录名便于展示。
+
+        与软保护的区别：基准目录**不是保护**。它不阻止清理别处的副本，只让
+        组内保留这一份。因此不受 ``enabled`` 控制——用户显式写下的保留意图
+        不该被「关闭软保护」的排障开关一起关掉。
+        """
+        return _subtree_reason(path, self.reference, "基准目录", cache)
+
     def version(self) -> ProtectionVersion:
-        """契约里的保护版本：只哈希有效策略，不含时间戳。"""
+        """契约里的保护版本：只哈希有效策略，不含时间戳。
+
+        **不含 reference**：基准目录不是保护策略，也不影响「哪些文件不能被
+        移动」——它只改变组内保留谁。把它塞进 ``policySha256`` 会让「改基准
+        目录」被误判为保护范围变化而 409，语义上也不属于 ProtectionVersion。
+        执行一致性由 ``plan_from_token`` 重跑 ``plan_group`` 保证，不依赖摘要。
+        """
         return ProtectionVersion.create(
             enabled=self.enabled,
             soft=self._effective_soft(),
@@ -202,6 +221,8 @@ class ProtectionPolicy:
             "scanSkip": list(self._effective_scan_skip()),
             "exempt": list(self.exempt),
             "builtinVersion": self.builtin_version,
+            # 基准目录：不是保护，单独列出供界面解释「为什么保留这一份」
+            "reference": list(self.reference),
             # 本期不放行：Web 不提供任何开关，这个字段让前端不必猜
             "allowOverride": False,
         }
@@ -215,6 +236,7 @@ class ProtectionPolicy:
         exempt: list[str] = []
         enabled = True
         builtin_version = BUILTIN_PROTECTION_VERSION
+        reference: list[str] = []
         if config is not None:
             soft.extend(config.protect_soft)
             scan_skip.extend(config.protect_scan_skip)
@@ -222,6 +244,7 @@ class ProtectionPolicy:
             enabled = config.protect_enabled
             if config.protect_builtin_version is not None:
                 builtin_version = int(config.protect_builtin_version)
+            reference.extend(config.reference_dirs)
         return cls(
             enabled=enabled,
             soft=_dedupe(soft),
@@ -229,6 +252,7 @@ class ProtectionPolicy:
             exempt=_dedupe(exempt),
             builtin_version=max(1, builtin_version),
             soft_exclude=_dedupe(soft_exclude),
+            reference=_dedupe(reference),
         )
 
 

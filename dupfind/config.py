@@ -105,6 +105,11 @@ class Config:
     protect_exempt: list[str] = field(default_factory=list)
     protect_enabled: bool = True
     protect_builtin_version: int | None = None
+    # --- 基准目录（reference）---
+    #: 基准目录：其中的文件视为应保留的「原件」。与基准重复、位于别处的副本
+    #: 在结果页标为可处置；处置时基准目录里的那一份一定保留。**不是保护**：
+    #: 它只决定「保留谁」，不阻止清理别处的副本，也不影响扫描。
+    reference_dirs: list[str] = field(default_factory=list)
     source: Path | None = None
 
 
@@ -203,12 +208,14 @@ def load_config(explicit: Path | None = None) -> Config:
     scan = data.get("scan", {})
     apply_cfg = data.get("apply", {})
     protect = data.get("protect", {})
+    reference = data.get("reference", {})
     for section, name in (
         (exclude, "exclude"),
         (files, "files"),
         (scan, "scan"),
         (apply_cfg, "apply"),
         (protect, "protect"),
+        (reference, "reference"),
     ):
         if not isinstance(section, dict):
             raise ConfigError(f"[{name}] 必须是表")
@@ -257,6 +264,14 @@ def load_config(explicit: Path | None = None) -> Config:
         config.protect_enabled = raw_enabled
     if "builtinVersion" in protect:
         config.protect_builtin_version = _as_int(protect["builtinVersion"], "protect.builtinVersion")
+    if "dirs" in reference:
+        config.reference_dirs = _as_str_list(reference["dirs"], "reference.dirs")
+    # 基准目录与保护目录同一套校验：相对路径会按 CWD 漂移，盘符根等于整盘
+    # 都被当成「原件」。规则复用 _require_absolute_dir，错误文案里的键名
+    # 指回 reference.dirs，用户能一眼看出是哪一项写错了。
+    config.reference_dirs = [
+        _require_absolute_dir(path, "reference.dirs") for path in config.reference_dirs
+    ]
 
     if config.sample_size < 1:
         raise ConfigError("scan.sampleSize 必须大于 0")

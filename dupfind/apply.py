@@ -197,6 +197,23 @@ def _is_protected_cluster(
     return any(protected_reason(item.path, cache, policy) is not None for item in cluster)
 
 
+def _is_reference_cluster(
+    cluster: list[ReportFile],
+    cache: CanonicalCache | None = None,
+    policy: ProtectionPolicy | None = None,
+    judgement: PathJudgement | None = None,
+) -> bool:
+    """簇内是否有文件位于基准目录。
+
+    基准目录不是保护：它不阻止清理别处的副本，但这一簇必须保留。与保护簇
+    一样，簇内任一成员命中即整簇算基准（硬链接整簇保留或整簇移走）。
+    """
+    if judgement is not None:
+        return any(judgement.reference_reason(item.path) is not None for item in cluster)
+    active = policy if policy is not None else default_policy()
+    return any(active.reference_reason(item.path, cache) is not None for item in cluster)
+
+
 def _is_in_trash(path: str, trash: str | None, cache: CanonicalCache | None = None) -> bool:
     """文件是否已经躺在隔离区里（按规约后的真实路径判断）。"""
     if not trash:
@@ -243,6 +260,10 @@ def plan_group(
     用户目录里的副本。这比「命中受保护路径就整组放弃」更符合实际：原件在
     Program Files、副本在下载目录时，应当清理下载目录那份。
 
+    基准目录（``[reference] dirs``）同理但更弱：它不是保护，只表示「这一份
+    是应保留的原件」。组内有基准簇时强制保留它、移走别处的副本；基准簇本身
+    不会被移走，但**不含基准文件的组**照常按策略处置。
+
     ``trash`` 给出时，已在隔离区里的簇永不作为保留项：否则「活文件」会被移进
     隔离区、而保留项本身就在隔离区，用户随后执行 ``empty`` 就把唯一的数据删光。
 
@@ -271,10 +292,18 @@ def plan_group(
     ]
     if len(protected) >= 2:
         return [], [], "组内有多份位于受保护目录的数据，无法安全处置"
+    reference = [
+        cluster for cluster in clusters if _is_reference_cluster(cluster, cache, active, judgement)
+    ]
+    if len(reference) >= 2:
+        return [], [], "组内有多份位于基准目录的数据，无法确定保留哪一份"
+    # 受保护簇与基准簇都要保留；不是同一簇时两份都不能动，整组无从处置。
+    if protected and reference and protected[0] is not reference[0]:
+        return [], [], "组内既有受保护路径又有基准目录副本，无法安全处置"
 
     if keep_path is not None:
         keep, problem = _resolve_explicit_keeper(
-            group, clusters, keep_path, protected, trash, cache, active, judgement
+            group, clusters, keep_path, protected, reference, trash, cache, active, judgement
         )
         if problem is not None:
             return [], [], problem
@@ -287,6 +316,15 @@ def plan_group(
         ]
         if not usable:
             return [], [], "组内受保护的副本都位于隔离区，无可安全处置的文件"
+        keep = usable[0]
+    elif reference:
+        # 基准目录不是保护，但它标记的「原件」必须留下：保留它、移走别处的
+        # 副本。与受保护分支同理，隔离区里的基准副本不能当 keeper。
+        usable = [
+            cluster for cluster in reference if not _trash_cluster(cluster, trash, cache, judgement)
+        ]
+        if not usable:
+            return [], [], "组内基准目录的副本都位于隔离区，无可安全处置的文件"
         keep = usable[0]
     else:
         outside = [
@@ -311,6 +349,14 @@ def plan_group(
             )
             if reason is not None:
                 return [], [], f"拒绝处置受保护路径：{reason}"
+            # 基准目录里的文件绝不能被移走；命中同样说明 keeper 选错。
+            reference_reason = (
+                judgement.reference_reason(item.path)
+                if judgement is not None
+                else active.reference_reason(item.path, cache)
+            )
+            if reference_reason is not None:
+                return [], [], f"拒绝处置基准目录中的文件：{reference_reason}"
     return keep, removals, None
 
 
@@ -319,6 +365,7 @@ def _resolve_explicit_keeper(
     clusters: list[list[ReportFile]],
     keep_path: str,
     protected: list[list[ReportFile]],
+    reference: list[list[ReportFile]],
     trash: str | None,
     cache: CanonicalCache | None,
     policy: ProtectionPolicy,
@@ -331,7 +378,8 @@ def _resolve_explicit_keeper(
 
     **受保护簇可以被选作 keeper**：keeper 是「保留」的那一份，选它恰恰是
     正确的处置（程序数据留下、普通副本移走）。真正的危险是反过来 —— 有受保护
-    簇时却选普通簇当 keeper，那会把程序数据移走，下面单独拒绝。
+    簇时却选普通簇当 keeper，那会把程序数据移走，下面单独拒绝。基准目录同理：
+    选中基准簇是正确处置，选普通簇而把基准副本移走则必须拒绝。
     """
     target_key = os.path.normcase(os.path.abspath(keep_path))
     matched = [
@@ -349,6 +397,9 @@ def _resolve_explicit_keeper(
     # 2) 有受保护簇时它必须被保留；用户选普通簇作 keeper 等于要把程序数据移走。
     if protected and keep is not protected[0]:
         return [], "组内有受保护路径，必须保留它"
+    # 3) 有基准簇时它同样必须被保留；选普通簇等于把「原件」移走。
+    if reference and keep is not reference[0]:
+        return [], "组内有基准目录副本，必须保留它"
     return keep, None
 
 
@@ -640,6 +691,12 @@ class _Executor:
         protected = protected_reason(item.path, self._cache, self._options.protection)
         if protected is not None:
             return f"受保护路径（{protected}）"
+        # 基准目录里的文件同样绝不移动：keeper 若选错，这里兜底拒绝。
+        policy = self._options.protection
+        active = policy if policy is not None else default_policy()
+        reference = active.reference_reason(item.path, self._cache)
+        if reference is not None:
+            return f"基准目录中的文件（{reference}）"
         problem = _validate_live_file(group, item)
         if problem is not None:
             return problem
@@ -889,6 +946,17 @@ def _choose_group_files(
     if len(protected) >= 2:
         say(f"[跳过组 #{group.id}] 组内有多份位于受保护目录的数据，无法安全处置")
         return "skip"
+    reference = [
+        cluster
+        for cluster in clusters
+        if _is_reference_cluster(cluster, policy=options.protection, judgement=judgement)
+    ]
+    if len(reference) >= 2:
+        say(f"[跳过组 #{group.id}] 组内有多份位于基准目录的数据，无法确定保留哪一份")
+        return "skip"
+    if protected and reference and protected[0] is not reference[0]:
+        say(f"[跳过组 #{group.id}] 组内既有受保护路径又有基准目录副本，无法安全处置")
+        return "skip"
 
     in_trash = [
         cluster for cluster in clusters if _trash_cluster(cluster, options.trash_dir, judgement=judgement)
@@ -900,6 +968,8 @@ def _choose_group_files(
         note = ""
         if cluster in protected:
             note = "  [受保护，必须保留]"
+        elif cluster in reference:
+            note = "  [基准目录，必须保留]"
         elif cluster in in_trash:
             note = "  [已在隔离区，不能作为保留项]"
         say(f"  保留 [{index}] {head}{extra}{note}")
@@ -919,6 +989,10 @@ def _choose_group_files(
             if protected and keep is not protected[0]:
                 say(f"该选择会把受保护路径移走，已改为保留：{protected[0][0].path}")
                 keep = protected[0]
+            # 基准目录里的「原件」同样不能被移走
+            elif reference and keep is not reference[0]:
+                say(f"该选择会把基准目录中的文件移走，已改为保留：{reference[0][0].path}")
+                keep = reference[0]
             # 同理不能把隔离区里的副本选作保留项，否则活文件会被移进隔离区
             elif keep in in_trash:
                 outside = [cluster for cluster in clusters if cluster not in in_trash]
