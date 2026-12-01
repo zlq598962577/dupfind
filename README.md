@@ -606,7 +606,7 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1 `
 
 CI 见 `.github/workflows/ci.yml`：Windows + 3.11/3.12/3.13 矩阵，先跑 ruff 固定规则、再跑 `mypy dupfind`，最后 pytest；另有一个独立的 `package` job 并行构建安装包并上传 artifact，见下文「发布产物」。
 
-提交前钩子见 `.pre-commit-config.yaml`（ruff `--fix` + `mypy dupfind`，使用本地虚拟环境里的同一份二进制）。装好 dev extras 后执行一次 `pre-commit install` 即可。
+提交前钩子见 `.pre-commit-config.yaml`（ruff `--fix` + `mypy dupfind`）。钩子用 `language: python` 自建隔离环境，ruff 与 mypy 都固定了版本，与 CI 和 dev extras 一致。装好 dev extras 后执行一次 `pre-commit install` 即可。
 
 mypy 基线、启用的严格项与后续收紧路径见 [docs/mypy-baseline.md](docs/mypy-baseline.md)。
 

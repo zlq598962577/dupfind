@@ -12,7 +12,7 @@ dependencies = ["typer>=0.9"]
 [project.optional-dependencies]
 blake3 = ["blake3>=0.4"]
 web = ["fastapi>=0.110", "uvicorn>=0.29"]
-dev = ["pytest>=8", "httpx2>=2.16", "ruff==0.17.6", "mypy>=1.10", "pre-commit>=3.7"]
+dev = ["pytest>=8", "httpx2>=2.16", "ruff==0.17.6", "mypy==2.4.1", "pre-commit>=3.7"]
 
 [project.scripts]
 dupfind = "dupfind.cli:main"
@@ -37,3 +37,10 @@ warn_unused_configs = true
 no_implicit_optional = true
 check_untyped_defs = true
 strict_equality = true
+
+# blake3 是可选依赖：只装 dev extra 的环境里没有它，mypy 会把
+# `import blake3` 报成 import-not-found。忽略该模块的缺失即可，
+# 安装了 blake3 时其余检查照常生效。
+[[tool.mypy.overrides]]
+module = ["blake3"]
+ignore_missing_imports = true

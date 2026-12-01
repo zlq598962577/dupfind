@@ -5,8 +5,8 @@
 # 激活 venv 与否会改变 PATH）。pre-commit 用自身的 sys.executable 建环境，
 # 因此从 `.venv\Scripts\pre-commit.exe` 运行即可。
 #
-# ruff 固定 0.17.6，与 pyproject 的 dev extras、CI 保持一致；规则集随版本变化，
-# 版本漂移会让本地与 CI 结论不同。
+# ruff 固定 0.17.6、mypy 固定 2.4.1，与 pyproject 的 dev extras、CI 保持一致；
+# 规则集随版本变化，版本漂移会让本地与 CI 结论不同。
 #
 # mypy 需要项目运行依赖（typer / fastapi / uvicorn / blake3）才能解析 import，
 # 否则会报 import-not-found。这里列在 additional_dependencies 里。
@@ -33,7 +33,7 @@ repos:
         entry: mypy dupfind
         language: python
         additional_dependencies:
-          - "mypy>=1.10"
+          - "mypy==2.4.1"
           - "typer>=0.9"
           - "fastapi>=0.110"
           - "uvicorn>=0.29"
