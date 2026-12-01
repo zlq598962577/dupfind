@@ -162,11 +162,16 @@ class IgnorePayload(BaseModel):
 
 
 class GroupStatePayload(BaseModel):
-    """手动标记某组为已忽略，或恢复为待处理。"""
+    """手动标记某组为已忽略，或恢复为待处理（契约 §13.2）。"""
 
     reportPath: str = Field(..., min_length=1)
     groupId: int
     state: str = "ignored"
+
+
+#: 手动入口允许写入的目标状态。``handled``/``partial`` 不在其中：它们只能
+#: 由处置结果或 manifest 产生，否则状态文件不再反映磁盘事实（契约 §13.2）。
+MANUAL_STATES = ("ignored", "pending")
 
 
 class RevealPayload(BaseModel):
@@ -1379,10 +1384,23 @@ def create_app(
 
     @app.post("/api/report/state")
     def set_group_state(payload: GroupStatePayload) -> dict[str, object]:
-        """手动把一组标为已忽略，或恢复为待处理。"""
+        """手动把一组标为已忽略，或恢复为待处理（契约 §13.2）。
+
+        只接受两个目标值：``ignored``（忽略此组）与 ``pending``（恢复为待
+        处理，写墓碑压制 manifest 回填）。``handled``/``partial`` 只能由处置
+        结果或 manifest 产生 —— 手动写入会让一组「看起来已处置」而文件从未
+        移动，因此一律 ``state_invalid``。
+
+        这个端点只写 ``<report>.state.json``：不移动文件、不签发令牌，也不
+        检查 24h 时效；后续真正处置/还原仍各自受时效与令牌约束。
+        """
         state = payload.state.strip().lower()
-        if state not in ("ignored", "pending"):
-            raise HTTPException(status_code=400, detail="状态必须是 ignored 或 pending")
+        if state not in MANUAL_STATES:
+            raise ContractError(
+                ErrorCode.STATE_INVALID,
+                f"手动状态只能是 {' 或 '.join(MANUAL_STATES)}，不能写 {payload.state}",
+                current={"state": payload.state, "allowed": list(MANUAL_STATES)},
+            )
         document = _load_document(payload.reportPath)
         if not any(group.id == payload.groupId for group in document.groups):
             raise HTTPException(status_code=404, detail=f"报告中不存在第 {payload.groupId} 组")

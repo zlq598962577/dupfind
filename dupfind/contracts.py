@@ -112,6 +112,9 @@ class ErrorCode(StrEnum):
     GROUP_IDS_REQUIRED = "group_ids_required"
     INVALID_KEEPER = "invalid_keeper"
     CONFIG_INVALID = "config_invalid"
+    #: 手动状态标记的目标值非法（只允许 ignored / pending）。v0.2 追加，
+    #: 既有 17 个码与 HTTP 映射不变（§12.4 允许追加）。
+    STATE_INVALID = "state_invalid"
 
 
 ERROR_HTTP_STATUS: Mapping[ErrorCode, int] = MappingProxyType(
@@ -133,6 +136,7 @@ ERROR_HTTP_STATUS: Mapping[ErrorCode, int] = MappingProxyType(
         ErrorCode.GROUP_IDS_REQUIRED: 400,
         ErrorCode.INVALID_KEEPER: 422,
         ErrorCode.CONFIG_INVALID: 422,
+        ErrorCode.STATE_INVALID: 422,
     }
 )
 ERROR_CODES: frozenset[str] = frozenset(code.value for code in ErrorCode)

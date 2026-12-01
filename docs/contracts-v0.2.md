@@ -571,9 +571,14 @@ sum(七项) == scan.coverage.sameSizeFiles
 | `group_ids_required` | 400 | 还原缺少显式 `groupIds` | 重新预览 |
 | `invalid_keeper` | 422 | 用户选择的 keeper 受保护/在隔离区/已变化 | 改选保留项 |
 | `config_invalid` | 422 | 配置文件/保护策略非法 | 修复配置 |
+| `state_invalid` | 422 | 手动状态的目标值非法（只允许 `ignored`/`pending`） | 用合法目标值重试 |
 
 `trash_busy` / `trash_invalid` 是计划错误码列表之外的补充：现有代码已经抛出
 `TrashBusy` / `TrashError`，必须有稳定的机器码，不能让前端解析中文文本。
+
+`state_invalid` 是 v0.2 P2 追加（§12.4 只允许追加，既有 17 个码与映射不变）：
+`POST /api/report/state` 原先对非法目标值返回裸 400 字符串 detail，前端只能
+显示「请求失败（400）」；改用契约错误体后与其它端点一致。语义见 §13.2。
 
 ---
 
@@ -703,6 +708,7 @@ sum(七项) == scan.coverage.sameSizeFiles
 | `GET /api/restore/preview` | 除既有字段外新增 `trashFingerprint`/`trashFingerprintError`/`manifestSignature`/`restoreId`/`restoreToken`/`restoreTokenError`/`restoreTokens`。`restoreTokens` 是 `{skip, rename?}`：同一次预览对**可安全还原的组**（`groupIds - unsafeGroupIds`）签发 skip 令牌；该批存在冲突时额外签发 rename 令牌，二者 `groupIds`/`trash`/指纹相同、`digest` 不同，前端切换「保留两者」无需二次预览。`restoreToken` 仍指向主令牌（skip，或纯冲突批次的 rename）；无可签令牌时为 null 并在 `restoreTokenError` 说明。令牌与 `manifestSignature` 只覆盖 safe 组。`truncated` 现在也包含「状态回填被 `MANIFEST_SCAN_LIMIT` 截断」。 |
 | `POST /api/restore` | 优先走令牌：`{trash, restoreId?, restoreToken}`；锁内重算隔离区身份与 manifest 签名，任何变化 → `restore_changed`。无令牌的旧请求体仍可用（保留旧状态码），但锁内同样重跑组归属校验。 |
 | `POST /api/reveal` | `{reportPath, path}`，只 `explorer /select,<path>`；路径必须属于该报告的结果且 canonical 在扫描根下，不启动文件本身。 |
+| `POST /api/report/state` | `{reportPath, groupId, state}`，手动标记：`state` 只接受 `ignored`（忽略此组）与 `pending`（恢复为待处理，写墓碑）。其它值 → `state_invalid`(422)；组不存在 → 404；状态文件写失败 → 500。只改状态文件，不移动文件、不签发令牌。语义见 §13.2。 |
 | `GET /api/meta`、`GET /api/config` | 新增 `protection` 摘要（`enabled/soft/scanSkip/exempt/builtinVersion/allowOverride:false`），只读、无放行入口。 |
 | `GET /api/browse?path=` | 文件夹选择器：只列子目录、不跟随重解析点、标注 `skipped/skipReason`（与扫描的目录黑名单同源）；省略 `path` 时返回 `volumes`/`places`。拒绝 UNC/相对路径/`..`/扩展前缀 → `config_invalid`。 |
 
@@ -776,6 +782,72 @@ keeper（resolver 会整组拒绝）。`freedByKeeper` 只对 `canKeep` 的簇�
 > `/api/tasks`、`reports.js` 请求 `/api/reports`。`/api/meta.lastReport` 现在只用于
 > 刷新页面后恢复「当前结果」身份条。
 
+#### 13.2 手动状态与「恢复为待处理」墓碑（v0.2 P2，2026-12-01）
+
+背景（GAP-ANALYSIS §5 P2）：`sync_after_restore` 失败时（还原已经落盘、
+manifest 已是 `restored`，但状态回填失败），结果页会把组继续显示成
+`handled`/`partial`，而这两个状态此前只提供「还原此组」。用户唯一的纠偏手段
+是 CLI 或手改 `<report>.state.json`。本批为它们补「恢复为待处理」入口，并把
+它与 pending 墓碑的交互固定下来。
+
+**状态与来源。** 每组的状态只有四个取值：`handled` / `partial`（处置结果，
+状态文件优先、manifest 兜底）、`ignored`（用户显式忽略，只存在于状态文件）、
+`pending`（没有记录，或用户显式恢复后写入的墓碑）。视图里墓碑与「从未处理
+过」完全一致（`report_view.build_view` 把 pending 记录的 `disposal` 置 null，
+并重新计入可节省空间）。
+
+**允许的转换。** 端点只接受两个目标值，其余一律 `state_invalid`。它**不**
+按当前状态设白名单（既有语义：撤销忽略、忽略任意组一直是允许的），只约束
+「能写成什么」：
+
+| 当前状态 | 目标 `ignored` | 目标 `pending` |
+|---|---|---|
+| `pending`（无记录） | 允许（忽略此组） | 允许，幂等（写墓碑，仍是 pending） |
+| `ignored` | 允许，幂等 | 允许（撤销忽略，既有功能） |
+| `handled` / `partial` | 允许（既有行为；前端只在 `partial` 组显示「忽略此组」） | 允许（本批新增：状态失同步的手工兜底） |
+| 直接写 `handled`/`partial` | — | — → `state_invalid` |
+
+不允许从手动入口把组直接标成 `handled`/`partial`：这两个状态只能由处置结果
+或 manifest 产生，否则用户可以让一组「看起来已处置」而文件其实从未移动，
+状态文件也就失去了「磁盘上发生了什么」的可信度。转换由
+`report_state.set_manual_group_state` 落盘，服务端不另行维护第二份状态机。
+
+**墓碑为什么能生效。** `load_effective_state` 先取状态文件记录，再用
+`groups.setdefault(group_id, record)` 合并 manifest 回填；`pending` 记录是
+真实存在的键，因此 `setdefault` 不会覆盖它，manifest 里的同组 `completed`
+动作被压制。`sync_after_restore` 也显式跳过 `ignored`/`pending` 记录。若状态
+文件被外部删除、损坏或版本不符，记录整体丢失，回填会重新把该组标成
+`handled`——这是既有语义，本批不改变；文档在此写明，避免用户以为墓碑永久。
+
+**不会重复处置同一文件。** 恢复为待处理后组重新可勾选，但再次处置仍要
+走 preview → planToken → 24h/指纹/保护版本/忽略清单校验。报告记录的是
+文件**原路径**，因此 `plan_group` 的隔离区判定（`skipped=in_trash`）只在
+「报告本身扫描的就是隔离区」时才命中；常规情况下预览照常列出这些文件，
+但 `missingFiles` 已如实指出它们不在磁盘上（前端提示「会被跳过」），执行期
+`_validate_live_file` 把它们计为缺失、一个都不移动。此时
+`moved == 0` 且 `blocked == 0`，按 `_Executor.move_clusters` 的既有口径
+（`missing > 0 and blocked == 0`）该组会被重新标回 `handled` —— 墓碑被覆盖，
+状态回到与磁盘一致。这不是缺陷：恢复为待处理适用于「文件确实已回到原处、
+只是状态没回填」的场景；文件仍在隔离区时点它，再处置一次只会把状态改回
+已处置，不会移动或删除任何东西。文件已被还原回原处时，它们作为活文件正常
+通过预检（`_validate_live_file` 校验大小与 mtime，`shutil.move` 还原保留
+mtime），可以真正再次处置。
+
+**副作用：pending 组不能从结果页还原。** 结果页的还原入口（
+`restore_target_groups` / `build_restore_preview`）只把 `handled`/`partial`
+视为可还原。因此对「文件仍在隔离区」的组点「恢复为待处理」后，结果页不再
+提供「还原此组」；需要还原时应先还原、再恢复，或用 CLI。前端确认弹窗必须
+如实说明这一点，不能承诺「恢复后仍可还原」。
+
+**不绕过时效与令牌。** 该端点只写 `<report>.state.json`：不移动文件、不签发
+`PlanToken`/`RestoreToken`、不检查 24h 时效。它改变的只是「哪些组算已处置」，
+后续真正的处置/还原仍分别受 §9 时效与 §5/§6 令牌约束。
+
+**与冻结契约的关系。** 没有新增或修改任何契约对象（`ReportFingerprint` /
+`TrashFingerprint` / `PlanToken` / `RestoreToken` / `ProtectionVersion`）、
+`CONTRACT_VERSION` 不变、既有 17 个错误码的值与 HTTP 映射不变；只按 §12.4
+追加了 `state_invalid`。状态文件是 v1 的私有持久化格式，不在契约对象之列。
+
 ### 所有线共同
 
 - `CONTRACT_VERSION`、`MAX_TOKEN_GROUPS`、`MAX_TOKEN_PATHS`
@@ -831,3 +903,7 @@ keeper（resolver 会整组拒绝）。`freedByKeeper` 只对 `canKeep` 的簇�
     `datetime`、`isoformat()`、`+08:00`、`Z` 摘要一致。
 12. `payload` 的 `relpath` 精确去重，不做 Unicode casefold；令牌/策略路径键
     不 realpath，隔离区物理身份才用 `canonical`。
+13. `POST /api/report/state` 只接受 `ignored`/`pending`；`handled`/`partial`
+    只能由处置结果或 manifest 产生，手动入口写它们 → `state_invalid`。
+14. `pending` 记录是墓碑：压制 manifest 回填；状态文件丢失时回填会重新标回
+    `handled`。墓碑组不能从结果页还原（还原入口只认 `handled`/`partial`）。
