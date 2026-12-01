@@ -77,16 +77,9 @@ def test_mutation_with_cross_site_origin_is_rejected():
 
 
 def test_gate_endpoints_reject_foreign_host_and_origin(tmp_path):
-    from dupfind.web.disposal import DisposalTaskManager
-    from dupfind.web.server import create_app
-    from dupfind.web.tasks import ScanTaskManager
-    from web_fixtures import make_web_client
+    from web_fixtures import make_app, make_web_client
 
-    app = create_app(
-        manager=ScanTaskManager(tmp_path / "reports"),
-        disposal=DisposalTaskManager(),
-        ignore_path=tmp_path / "dupfind-ignore.json",
-    )
+    app = make_app(tmp_path)
     with make_web_client(app) as client:
         assert client.get("/api/meta").status_code == 200
         blocked = client.get("/api/meta", headers={"host": "attacker.test"})
@@ -181,17 +174,9 @@ def test_allowed_hosts_follow_bind_host(bind_host, expected):
 
 
 def test_lan_bind_accepts_its_own_host(tmp_path):
-    from dupfind.web.disposal import DisposalTaskManager
-    from dupfind.web.server import create_app
-    from dupfind.web.tasks import ScanTaskManager
-    from web_fixtures import make_web_client
+    from web_fixtures import make_app, make_web_client
 
-    app = create_app(
-        manager=ScanTaskManager(tmp_path / "reports"),
-        disposal=DisposalTaskManager(),
-        ignore_path=tmp_path / "dupfind-ignore.json",
-        bind_host="192.168.1.5",
-    )
+    app = make_app(tmp_path, bind_host="192.168.1.5")
     with make_web_client(app) as client:
         assert client.get("/api/meta", headers={"host": "192.168.1.5:8123"}).status_code == 200
         assert client.get("/api/meta", headers={"host": "192.168.1.6:8123"}).status_code == 403
@@ -205,16 +190,9 @@ def test_lan_bind_accepts_its_own_host(tmp_path):
 def test_contract_error_body_is_object_with_code(tmp_path):
     """前端只认字符串 detail 时会把「报告已过期」显示成「请求失败（409）」。"""
     from dupfind.contracts import ContractError, ErrorCode
-    from dupfind.web.disposal import DisposalTaskManager
-    from dupfind.web.server import create_app
-    from dupfind.web.tasks import ScanTaskManager
-    from web_fixtures import make_web_client
+    from web_fixtures import make_app, make_web_client
 
-    app = create_app(
-        manager=ScanTaskManager(tmp_path / "reports"),
-        disposal=DisposalTaskManager(),
-        ignore_path=tmp_path / "dupfind-ignore.json",
-    )
+    app = make_app(tmp_path)
 
     @app.get("/api/_boom")
     def boom():

@@ -186,6 +186,41 @@ def discover_cli(root: Path = WORKSPACE_ROOT) -> DupfindCli | None:
 # 命令封装
 # ---------------------------------------------------------------------------
 
+#: 隔离用的空配置与空忽略清单文件名（与产品默认文件名一致，便于阅读日志）。
+ISOLATION_CONFIG_NAME = "dupfind.toml"
+ISOLATION_IGNORE_NAME = "dupfind-ignore.json"
+
+
+def write_isolation_files(directory: Path) -> tuple[Path, Path]:
+    """在 ``directory`` 下准备空配置与空忽略清单，返回 ``(config, ignore)``。
+
+    CLI 的 ``--config`` / ``--ignore-file`` 默认从进程工作目录解析，测试若
+    不显式传，就会读到开发者工作区的 ``dupfind.toml`` / ``dupfind-ignore.json``，
+    在干净检出上绿、在开发机上红。空 TOML 解析为默认配置，空清单等价于
+    「没有忽略目录」，与「文件不存在」的默认行为一致但确定。
+    """
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    config = directory / ISOLATION_CONFIG_NAME
+    if not config.exists():
+        config.write_text("", encoding="utf-8")
+    ignore = directory / ISOLATION_IGNORE_NAME
+    if not ignore.exists():
+        ignore.write_text(
+            json.dumps({"version": 1, "directories": []}), encoding="utf-8"
+        )
+    return config, ignore
+
+
+def isolation_flags(directory: Path, *, no_cache: bool = True) -> tuple[str, ...]:
+    """一组把 CLI 钉到 ``directory`` 的参数：禁缓存 + 空配置 + 空忽略清单。"""
+    config, ignore = write_isolation_files(directory)
+    flags: list[str] = []
+    if no_cache:
+        flags.append("--no-cache")
+    flags += ["--config", str(config), "--ignore-file", str(ignore)]
+    return tuple(flags)
+
 
 def scan(
     cli: DupfindCli,
@@ -195,8 +230,16 @@ def scan(
     timeout: int = 180,
     stdin: str = "",
 ) -> CliResult:
+    """扫描：缓存、配置、忽略清单一律隔离到 ``out`` 所在目录（通常是 tmp_path）。"""
     return cli.run(
-        "scan", str(root), "--out", str(out), *flags, timeout=timeout, stdin=stdin
+        "scan",
+        str(root),
+        "--out",
+        str(out),
+        *isolation_flags(Path(out).parent),
+        *flags,
+        timeout=timeout,
+        stdin=stdin,
     )
 
 
@@ -207,8 +250,14 @@ def apply_report(
     timeout: int = 180,
     stdin: str = "",
 ) -> CliResult:
+    """处置：配置与忽略清单隔离到 ``report`` 所在目录（通常是 tmp_path）。"""
     return cli.run(
-        "apply", str(report), *flags, timeout=timeout, stdin=stdin
+        "apply",
+        str(report),
+        *isolation_flags(Path(report).parent, no_cache=False),
+        *flags,
+        timeout=timeout,
+        stdin=stdin,
     )
 
 

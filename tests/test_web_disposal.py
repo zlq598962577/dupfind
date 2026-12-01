@@ -138,13 +138,9 @@ def _wait(client, task_id: str, timeout: float = 20.0) -> dict:
 
 @pytest.fixture
 def client(tmp_path: Path, web_client):
-    from dupfind.web.disposal import DisposalTaskManager
-    from dupfind.web.server import create_app
-    from dupfind.web.tasks import ScanTaskManager
+    from web_fixtures import make_app
 
-    manager = ScanTaskManager(tmp_path / "reports")
-    app = create_app(manager=manager, disposal=DisposalTaskManager())
-    return web_client(app)
+    return web_client(make_app(tmp_path))
 
 
 @pytest.fixture(autouse=True)
@@ -1451,9 +1447,9 @@ def test_volumes_lists_only_local_drives_quickly(tmp_path):
     """盘符列表必须走 GetDriveTypeW：断开的映射网络盘在 isdir 上会卡 20 秒+。"""
     import time
 
-    from dupfind.web.tasks import ScanTaskManager
+    from web_fixtures import make_scan_manager
 
-    manager = ScanTaskManager(tmp_path / "reports")
+    manager = make_scan_manager(tmp_path / "reports", tmp_path)
     started = time.monotonic()
     volumes = manager.volumes()
     elapsed = time.monotonic() - started

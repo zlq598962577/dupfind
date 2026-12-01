@@ -46,16 +46,21 @@ def report_path(tmp_path: Path, data: Path) -> Path:
 
 @pytest.fixture
 def client(tmp_path: Path, web_client):
-    from dupfind.web.disposal import DisposalTaskManager
-    from dupfind.web.server import create_app
-    from dupfind.web.tasks import ScanTaskManager
+    from web_fixtures import make_app
 
-    app = create_app(
-        manager=ScanTaskManager(tmp_path / "reports"),
-        disposal=DisposalTaskManager(),
-        ignore_path=tmp_path / "dupfind-ignore.json",
-    )
-    return web_client(app)
+    return web_client(make_app(tmp_path))
+
+
+@pytest.fixture(autouse=True)
+def _isolated_default_trash(monkeypatch, tmp_path: Path):
+    """默认隔离区钉到 tmp_path，不去只读探测宿主 ``<盘符>:\\_dupfind_trash``。
+
+    目录名保留 ``_dupfind_trash`` 后缀，因为有用例断言后端派生的路径以它结尾。
+    """
+    target = str(tmp_path / "_dupfind_trash")
+    monkeypatch.setattr("dupfind.web.disposal.default_trash_for", lambda root: target)
+    monkeypatch.setattr("dupfind.web.server.default_trash_for", lambda root: target)
+    monkeypatch.setattr("dupfind.report_state._default_trash", lambda root: target)
 
 
 def _wait(client, task_id: str, timeout: float = 20.0) -> dict:

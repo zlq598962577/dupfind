@@ -139,11 +139,7 @@ def test_capabilities_without_snapshot_disable_everything_but_view():
 
 def test_report_view_includes_snapshot_and_capabilities(tmp_path: Path):
     from report_fixtures import write_file, write_report
-    from web_fixtures import make_web_client
-
-    from dupfind.web.disposal import DisposalTaskManager
-    from dupfind.web.server import create_app
-    from dupfind.web.tasks import ScanTaskManager
+    from web_fixtures import make_app, make_web_client
 
     root = tmp_path / "data"
     root.mkdir()
@@ -151,11 +147,7 @@ def test_report_view_includes_snapshot_and_capabilities(tmp_path: Path):
     b = write_file(root / "b.txt")
     report_path = write_report(tmp_path, [[a, b]], started_at=_started_now(30))
 
-    app = create_app(
-        manager=ScanTaskManager(tmp_path / "reports"),
-        disposal=DisposalTaskManager(),
-        ignore_path=tmp_path / "dupfind-ignore.json",
-    )
+    app = make_app(tmp_path)
     with make_web_client(app) as client:
         body = client.get("/api/report", params={"path": str(report_path)}).json()
     snapshot = body["snapshot"]
@@ -166,11 +158,7 @@ def test_report_view_includes_snapshot_and_capabilities(tmp_path: Path):
 
 def test_report_view_still_loads_when_fingerprint_fails(tmp_path: Path, monkeypatch):
     from report_fixtures import write_file, write_report
-    from web_fixtures import make_web_client
-
-    from dupfind.web.disposal import DisposalTaskManager
-    from dupfind.web.server import create_app
-    from dupfind.web.tasks import ScanTaskManager
+    from web_fixtures import make_app, make_web_client
 
     root = tmp_path / "data"
     root.mkdir()
@@ -182,11 +170,7 @@ def test_report_view_still_loads_when_fingerprint_fails(tmp_path: Path, monkeypa
         raise OSError("stat 失败")
 
     monkeypatch.setattr("dupfind.web.report_snapshot._stat_once", boom)
-    app = create_app(
-        manager=ScanTaskManager(tmp_path / "reports"),
-        disposal=DisposalTaskManager(),
-        ignore_path=tmp_path / "dupfind-ignore.json",
-    )
+    app = make_app(tmp_path)
     with make_web_client(app) as client:
         response = client.get("/api/report", params={"path": str(report_path)})
     assert response.status_code == 200

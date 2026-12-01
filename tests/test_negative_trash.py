@@ -33,17 +33,10 @@ SIZE = 4096
 
 @pytest.fixture
 def client(tmp_path: Path, web_client):
-    """独立的 Web 应用：报告目录与忽略清单都落在 tmp_path，测试互不影响。"""
-    from dupfind.web.disposal import DisposalTaskManager
-    from dupfind.web.server import create_app
-    from dupfind.web.tasks import ScanTaskManager
+    """独立的 Web 应用：报告目录、配置、缓存与忽略清单都落在 tmp_path。"""
+    from web_fixtures import make_app
 
-    app = create_app(
-        manager=ScanTaskManager(tmp_path / "reports"),
-        disposal=DisposalTaskManager(),
-        ignore_path=tmp_path / "dupfind-ignore.json",
-    )
-    return web_client(app)
+    return web_client(make_app(tmp_path))
 
 
 # ---------------------------------------------------------------------------

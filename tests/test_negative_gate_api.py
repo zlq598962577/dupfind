@@ -20,25 +20,19 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 from report_fixtures import write_file, write_report
-
-from dupfind.web.disposal import DisposalTaskManager
-from dupfind.web.server import create_app
-from dupfind.web.tasks import ScanTaskManager
+from web_fixtures import WEB_BASE_URL
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="dupfind 仅支持 Windows")
 
-WEB_BASE_URL = "http://127.0.0.1:8123"
 CLIENT_HEADER = "X-Dupfind-Client"
 
 
 @pytest.fixture
 def app(tmp_path: Path):
-    """每个用例独立的 Web 应用：报告目录与忽略清单都落在 tmp_path。"""
-    return create_app(
-        manager=ScanTaskManager(tmp_path / "reports"),
-        disposal=DisposalTaskManager(),
-        ignore_path=tmp_path / "dupfind-ignore.json",
-    )
+    """每个用例独立的 Web 应用：报告目录、配置、缓存与忽略清单都落在 tmp_path。"""
+    from web_fixtures import make_app
+
+    return make_app(tmp_path)
 
 
 @pytest.fixture

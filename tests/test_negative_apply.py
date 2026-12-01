@@ -34,7 +34,6 @@ import pytest
 from dupfind.contracts import PlanToken, ReportFingerprint
 from dupfind.web.gate import GATE_MAX_PLANS
 from report_fixtures import SIZE, write_file, write_report
-from web_fixtures import WEB_BASE_URL, WEB_CLIENT_HEADERS
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="dupfind 仅支持 Windows")
 
@@ -47,16 +46,9 @@ pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="dupfind 仅支�
 @pytest.fixture
 def client(tmp_path: Path, web_client):
     """带独立报告目录与忽略清单的 Web 客户端；``client.app`` 可直接访问。"""
-    from dupfind.web.disposal import DisposalTaskManager
-    from dupfind.web.server import create_app
-    from dupfind.web.tasks import ScanTaskManager
+    from web_fixtures import make_app
 
-    app = create_app(
-        manager=ScanTaskManager(tmp_path / "reports"),
-        disposal=DisposalTaskManager(),
-        ignore_path=tmp_path / "dupfind-ignore.json",
-    )
-    return web_client(app)
+    return web_client(make_app(tmp_path))
 
 
 @pytest.fixture(autouse=True)
@@ -691,11 +683,7 @@ def test_apply_invalid_drive_trash_should_report_trash_invalid(tmp_path, data):
     ``apply_start`` 只捕获 TrashBusy，OSError 穿透成 500；现在统一转成
     trash_invalid 并把计划放回，用户换一个隔离区即可重试。
     """
-    from fastapi.testclient import TestClient
-
-    from dupfind.web.disposal import DisposalTaskManager
-    from dupfind.web.server import create_app
-    from dupfind.web.tasks import ScanTaskManager
+    from web_fixtures import make_app, make_web_client
 
     trash = _nonexistent_drive() + "\\dupfind-negative-apply-trash"
     report = write_report(
@@ -709,17 +697,8 @@ def test_apply_invalid_drive_trash_should_report_trash_invalid(tmp_path, data):
         ],
         name="invalid-trash.json",
     )
-    app = create_app(
-        manager=ScanTaskManager(tmp_path / "reports"),
-        disposal=DisposalTaskManager(),
-        ignore_path=tmp_path / "ignore.json",
-    )
-    with TestClient(
-        app,
-        base_url=WEB_BASE_URL,
-        headers=WEB_CLIENT_HEADERS,
-        raise_server_exceptions=False,
-    ) as client:
+    app = make_app(tmp_path, ignore_path=tmp_path / "ignore.json")
+    with make_web_client(app, raise_server_exceptions=False) as client:
         preview_response = client.post(
             "/api/apply/preview", json={"reportPath": str(report), "trash": trash}
         )

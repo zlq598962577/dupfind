@@ -446,16 +446,9 @@ def test_plan_requires_confirmation_thresholds(tmp_path):
 
 @pytest.fixture
 def client(tmp_path: Path, web_client):
-    from dupfind.web.disposal import DisposalTaskManager
-    from dupfind.web.server import create_app
-    from dupfind.web.tasks import ScanTaskManager
+    from web_fixtures import make_app
 
-    app = create_app(
-        manager=ScanTaskManager(tmp_path / "reports"),
-        disposal=DisposalTaskManager(),
-        ignore_path=tmp_path / "dupfind-ignore.json",
-    )
-    return web_client(app)
+    return web_client(make_app(tmp_path))
 
 
 @pytest.fixture(autouse=True)
@@ -620,9 +613,7 @@ def test_tasks_endpoint_lists_running_apply(client, report_path, tmp_path, monke
 
 
 def test_reports_endpoint_lists_only_report_json(tmp_path, web_client):
-    from dupfind.web.disposal import DisposalTaskManager
-    from dupfind.web.server import create_app
-    from dupfind.web.tasks import ScanTaskManager
+    from web_fixtures import make_app
 
     report_dir = tmp_path / "reports"
     report_dir.mkdir()
@@ -632,11 +623,7 @@ def test_reports_endpoint_lists_only_report_json(tmp_path, web_client):
     (report_dir / "notes.txt").write_text("x", encoding="utf-8")
     os.utime(older, (1_700_000_000, 1_700_000_000))
 
-    app = create_app(
-        manager=ScanTaskManager(report_dir),
-        disposal=DisposalTaskManager(),
-        ignore_path=tmp_path / "ignore.json",
-    )
+    app = make_app(tmp_path, report_dir=report_dir, ignore_path=tmp_path / "ignore.json")
     with web_client(app) as client:
         body = client.get("/api/reports").json()
     assert body["reportDir"] == str(report_dir)
@@ -650,15 +637,9 @@ def test_reports_endpoint_lists_only_report_json(tmp_path, web_client):
 
 
 def test_reports_endpoint_handles_missing_dir(tmp_path, web_client):
-    from dupfind.web.disposal import DisposalTaskManager
-    from dupfind.web.server import create_app
-    from dupfind.web.tasks import ScanTaskManager
+    from web_fixtures import make_app
 
-    app = create_app(
-        manager=ScanTaskManager(tmp_path / "nope"),
-        disposal=DisposalTaskManager(),
-        ignore_path=tmp_path / "ignore.json",
-    )
+    app = make_app(tmp_path, report_dir=tmp_path / "nope", ignore_path=tmp_path / "ignore.json")
     with web_client(app) as client:
         body = client.get("/api/reports").json()
         assert body["readable"] is False
