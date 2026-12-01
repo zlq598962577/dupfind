@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import io
 import threading
+from typing import Any, Literal
 
 _state = threading.local()
 
@@ -39,12 +40,12 @@ class capture:
         _state.sink = self._buffer
         return self._buffer
 
-    def __exit__(self, *exc_info: object) -> bool:
+    def __exit__(self, *exc_info: object) -> Literal[False]:
         _state.sink = self._previous
         return False
 
 
-def say(*args: object, **kwargs: object) -> None:
+def say(*args: object, **kwargs: Any) -> None:
     """``print`` 的线程局部版本：捕获中写缓冲区，否则写真正的 stdout。"""
     sink = getattr(_state, "sink", None)
     if sink is None:

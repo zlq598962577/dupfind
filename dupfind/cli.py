@@ -8,7 +8,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import NoReturn
+from typing import NoReturn, cast
 
 import typer
 
@@ -234,7 +234,7 @@ def _print_scan_summary(summary: dict[str, object]) -> None:
         f"  确认组: {summary['confirmedGroups']}    "
         f"疑似组: {summary['suspectGroups']}    硬链接组: {summary['sharedGroups']}"
     )
-    print(f"  可节省: {format_size(int(summary['savingsBytes']))}")
+    print(f"  可节省: {format_size(cast(int, summary['savingsBytes']))}")
     print(
         f"  排除: 目录 {summary['excludedDirs']} / 文件 {summary['excludedFiles']}    "
         f"权限拒绝: {summary['accessDenied']}    错误: {summary['errors']}"

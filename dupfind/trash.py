@@ -7,6 +7,7 @@ import ntpath
 import os
 import re
 from datetime import datetime
+from typing import IO, Literal, cast
 
 from .jsonio import read_json, write_json_atomic
 from .units import iso_now
@@ -124,7 +125,9 @@ class TrashManager:
             return
         marker = read_trash_marker(self._trash)
         if marker is not None:
-            if _trash_key(marker.get("trash", "")) != _trash_key(self._trash):
+            # read_trash_marker 已校验 trash 字段是非空 str
+            declared = cast(str, marker.get("trash", ""))
+            if _trash_key(declared) != _trash_key(self._trash):
                 raise TrashError(f"隔离区标记指向另一个目录，拒绝使用: {self._trash}")
             return
         # 只接受空目录（收养）或旧隔离区布局；否则 apply 写进的自指 manifest
@@ -182,7 +185,8 @@ class Manifest:
     __slots__ = ("_path", "_journal_path", "_data", "_journal", "_dirty")
 
     def __init__(self, trash_dir: str, report_path: str) -> None:
-        self._journal, self._path, self._journal_path = self._reserve(trash_dir)
+        journal, self._path, self._journal_path = self._reserve(trash_dir)
+        self._journal: IO[str] | None = journal
         self._dirty = False
         self._data: dict[str, object] = {
             "version": MANIFEST_VERSION,
@@ -193,7 +197,7 @@ class Manifest:
         }
 
     @staticmethod
-    def _reserve(trash_dir: str) -> tuple[object, str, str]:
+    def _reserve(trash_dir: str) -> tuple[IO[str], str, str]:
         """**原子地**占下一个 manifest 名字，返回 (journal 句柄, 快照路径, journal 路径)。
 
         不能用「``os.path.exists`` 探测再创建」：两个 apply 在同一秒启动时都
@@ -514,6 +518,6 @@ class TrashLock:
         self.acquire()
         return self
 
-    def __exit__(self, *exc_info: object) -> bool:
+    def __exit__(self, *exc_info: object) -> Literal[False]:
         self.release()
         return False

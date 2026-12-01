@@ -28,7 +28,7 @@ class FileEntry:
     unstable: bool = False
 
     @property
-    def identity(self) -> tuple[str, tuple[int, int]] | str:
+    def identity(self) -> tuple[int, int] | str:
         """用于识别"同一物理文件"的键；拿不到 FileId 时退回路径。"""
         if self.file_id is None:
             return self.path

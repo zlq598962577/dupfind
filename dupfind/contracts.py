@@ -381,12 +381,13 @@ def _normalize_timestamp(value: datetime | str, label: str, code: ErrorCode) -> 
     if isinstance(value, datetime):
         if value.tzinfo is None:
             _fail(code, f"{label} 必须带时区")
-        parsed = value
+        parsed: datetime = value
     else:
         text = _require_str(value, label, code, max_len=_MAX_ISO)
-        parsed = _parse_aware_iso(text)
-        if parsed is None:
+        aware = _parse_aware_iso(text)
+        if aware is None:
             _fail(code, f"{label} 必须是带时区的 ISO 8601 时间: {text}")
+        parsed = aware
     return parsed.astimezone(UTC).isoformat(timespec="seconds")
 
 
@@ -524,7 +525,7 @@ def validate_coverage(
     """
     total = coverage_total(counts)
     embedded_value = _mapping_get(counts, COVERAGE_TOTAL_KEY)
-    embedded = None
+    embedded: int | None = None
     if embedded_value is not _MISSING:
         embedded = _require_int(
             embedded_value,
@@ -532,7 +533,7 @@ def validate_coverage(
             ErrorCode.REPORT_INVALID,
         )
     if same_size_files is not None:
-        expected = _require_int(
+        expected: int | None = _require_int(
             same_size_files,
             COVERAGE_TOTAL_KEY,
             ErrorCode.REPORT_INVALID,

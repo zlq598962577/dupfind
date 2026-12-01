@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ntpath
 import os
+from typing import cast
 
 from ..models import FILE_ATTRIBUTE_REPARSE_POINT
 from ..protection import ProtectionPolicy, default_policy
@@ -189,12 +190,15 @@ def browse(
         raise BrowseError(f"无权读取目录: {absolute}") from exc
     except OSError as exc:
         raise BrowseError(f"无法读取目录: {absolute}") from exc
-    entries.sort(key=lambda item: item["name"].lower())
-    parent = ntpath.dirname(absolute.rstrip("\\"))
+    entries.sort(key=lambda item: cast(str, item["name"]).lower())
+    parent_text = ntpath.dirname(absolute.rstrip("\\"))
     # 盘符根（F:\）的 dirname 是 "F:"：它是相对盘符路径，不是可浏览目录，
     # 回传会被 abspath 解析成服务进程的当前目录。契约上盘符根没有上一级。
-    if not ntpath.isabs(parent) or ntpath.normcase(parent) == ntpath.normcase(absolute):
-        parent = None
+    parent: str | None = (
+        None
+        if not ntpath.isabs(parent_text) or ntpath.normcase(parent_text) == ntpath.normcase(absolute)
+        else parent_text
+    )
     return {
         "path": absolute,
         "drive": drive,

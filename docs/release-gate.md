@@ -102,7 +102,7 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1 -Python F:\AIWORKSP
 6. **端口探测改用独占绑定**（`dupfind/web/__main__.py::port_available`，2026-12-01）
    - 旧做法：先设 `SO_REUSEADDR` 再 `bind()`。Windows 的该选项允许两个 socket 绑定同一地址（双方都设置时），uvicorn 起服务正是这样绑的，于是探测返回「可用」而端口实际被占用——`select_port()` 与 `launcher.py` 的单实例检测都会失效。
    - 实测复现（Windows 11）：占用方 `SO_REUSEADDR + listen` 后，旧探测 `bind` 成功；同一端口改用 `SO_EXCLUSIVEADDRUSE` 探测返回 `WinError 10048`。
-   - 新做法：`getattr(socket, "SO_EXCLUSIVEADDRUSE", None)` 做平台分支，Windows 上在 `bind()` **之前**设置独占选项，且**不**设 `SO_REUSEADDR`（两者同设会抛 `WinError 10022`）；非 Windows 保持不设选项的默认绑定。探测 socket 用 `with` 关闭，不残留占用（随后 uvicorn 风格的 `SO_REUSEADDR` 绑定仍成功）。
+   - 新做法：`getattr(socket, "SO_EXCLUSIVEADDRUSE", None)` 做平台分支，Windows 上在 `bind()` **之前**设置独占选项，且**不**设 `SO_REUSEADDR`（两者同设会抛 `WinError 10022`）；其他平台没有该常量，退回 `SO_REUSEADDR`（Unix 上它只允许跨 TIME_WAIT 复用，不会放行第二个活动监听者）。探测 socket 用 `with` 关闭，不残留占用（随后 uvicorn 风格的 `SO_REUSEADDR` 绑定仍成功）。
    - 同步修改：`packaging/smoke_packaged.py::_free_port` 原用 `SO_REUSEADDR` 找空闲端口，会把已被 dupfind 占用的端口误判为空闲、让冒烟连到本机已有实例；一并改为独占探测。
    - 回归：`tests/test_port_probe.py`（4 条：REUSEADDR 占用方、普通监听方、空闲端口、探测后不占端口）。修复前 `test_port_available_rejects_port_shared_via_reuseaddr` 失败，修复后全通过。
 
@@ -116,5 +116,6 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1 -Python F:\AIWORKSP
 
 - **代码签名**：未签名，SmartScreen 会拦截一次。无证书时发布说明必须写清操作步骤。
 - **升级冒烟需要两个版本安装包**：CI 中应保留上一版产物，或用 `--previous` 指定；没有旧包时升级项只能人工确认。
+  - **2026-12-01 进展**：`.github/workflows/ci.yml` 新增独立 `package` job，构建安装包并上传 `dupfind-installer-<版本>` artifact；并从最新 GitHub Release 取上一版包跑 `smoke_packaged.py --previous`。仓库尚无 Release 时会打印 `::notice` 明确跳过（不静默通过）。**该 CI 配置未在真实 runner 上验证**；要真正启用升级验证，需先发布一个旧版本 Release。
 
 > 端口探测的 `SO_REUSEADDR` 假阳性已修复，见 §5 已修复第 6 条。

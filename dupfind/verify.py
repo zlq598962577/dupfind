@@ -7,6 +7,7 @@ import os
 from collections import defaultdict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any
 
 from .cache import HashCache
 from .coverage import (
@@ -19,10 +20,16 @@ from .coverage import (
 from .models import FileEntry, GroupRecord, ScanStats
 from .win32 import allocated_size, file_identity, long_path
 
+# 可选依赖：装上就用 BLAKE3，缺失时退回 SHA-256。先声明再赋值（而不是
+# `import blake3 as _blake3`）是为了在未安装 blake3 的环境里也不触发
+# import-not-found；类型放宽到 Any 是因为两种分支绑定的是模块或 None。
+_blake3: Any = None
 try:  # BLAKE3 优先，缺失时退回 SHA-256
-    import blake3 as _blake3
+    import blake3
 except ImportError:  # pragma: no cover - 取决于环境是否安装
-    _blake3 = None
+    pass
+else:
+    _blake3 = blake3
 
 BLOCK_SIZE = 1 << 20
 
