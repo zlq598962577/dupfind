@@ -7,7 +7,7 @@
 >
 > **后续更新（2026-11-30，master `ad7be0c`）**：当前 34 个 `test_*.py`、收集 **926 条**、全量 925 passed + 1 skipped（未启用 8.3 短名的卷上 skip 一条）。相比审计快照，新增 `tests/test_view_judgement.py`（非 Web，7 条）与 `tests/test_m4_consistency.py`（Web，21 条）。正文的 §1–§4 已按当前规模与行号重写；§5 的问题本身**依然存在**（未修复），只有引用行号已同步。引用规模时仍以 `pytest --collect-only` 为准。
 >
-> **后续更新（2026-12-01，CLI 默认核对方式改为按内容核对）**：收集 **931 条**（+5：`test_scan_acceptance.py` 新增互斥用例 1 条，`test_web_state.py` 新增 3 条，`test_coverage.py` 新增硬链接 shared 组回归 1 条）。本机默认 basetemp（C 盘，启用 8.3 短名）全量 **931 passed、0 skipped**；F 盘 basetemp 下 `test_trash_lock_canonicalizes_short_names` 仍会 skip，与本次改动无关。`test_scan_acceptance.py` 的用例 4 改为「默认按内容 + `--fast` 不确认 + `--content-only` 兼容」一条，并新增互斥用例，`scan` 调用点由 11 处变为 13 处，行号已同步；`dupfind/cli.py` 因新增 `--fast` 与来源判断整体后移，§5 的 `--cache` 行号同步为 `:153` / `:196`。`dupfind/verify.py` 补出「采样桶只剩 1 个代表时，硬链接簇仍报 shared 组」，`test_coverage.py` 行号随之后移（`CliRunner` 498 → 532）。
+> **后续更新（2026-12-01，CLI 默认核对方式改为按内容核对）**：收集 **933 条**（+7：`test_scan_acceptance.py` 新增互斥用例 1 条，`test_web_state.py` 新增 3 条，`test_coverage.py` 新增硬链接 shared 组与 `--no-hash` 压制回归 2 条，另有 1 条既有用例拆分/补充）。本机默认 basetemp（C 盘，启用 8.3 短名）全量 **933 passed、0 skipped**；F 盘 basetemp 下 `test_trash_lock_canonicalizes_short_names` 仍会 skip，与本次改动无关。`test_scan_acceptance.py` 的用例 4 改为「默认按内容 + `--fast` 不确认 + `--content-only` 兼容」一条，并新增互斥用例，`scan` 调用点由 11 处变为 13 处，行号已同步；`dupfind/cli.py` 因新增 `--fast` 与来源判断整体后移，§5 的 `--cache` 行号同步为 `:153` / `:196`。`dupfind/verify.py` 补出「采样桶只剩 1 个代表时，硬链接簇仍报 shared 组」，并把同一修复覆盖到全量哈希分支；`dupfind/pipeline.py` 让 `--no-hash` 压过 `content_only`；`test_coverage.py` 行号随之后移（`CliRunner` 498 → 532）。
 
 ## 0. 结论摘要
 
@@ -113,7 +113,7 @@ def web_client():
 | `test_web_disposal.py`（75） | 是 | `web_client` 夹具：140-147；autouse 隔离默认隔离区：150-172 | 无固定目录；`default_trash_for` 钉到 `tmp_path`（150-172）。注意：146 行 `create_app` 未传 `ignore_path`，默认落到工作目录（当前用例不调用 `/api/ignore`，属潜在问题） | 统一基座；轻微遗留 §5.2 |
 | `test_web_gate.py`（29） | 是 | `make_web_client`：导入 83、187、211；使用 90、195、223 | 无，全部 `tmp_path` | 统一基座 |
 | `test_web_plan.py`（35） | 是 | `web_client` 夹具：448-458；622、652 直接在用例参数里用 `web_client` | 无，全部 `tmp_path`；`default_trash_for` 钉到 `tmp_path`（462-466） | 统一基座 |
-| `test_web_state.py`（15） | 是 | `web_client` 夹具：44-55 | 用例路径全部 `tmp_path`；但 333-363 的真实扫描会写工作目录 `.dupfind-cache`（§5.1） | 统一基座；见 §5.1 |
+| `test_web_state.py`（18） | 是 | `web_client` 夹具：44-55 | 用例路径全部 `tmp_path`；但 145-190（`test_scan_payload_defaults_to_content_mode`、`test_scan_payload_explicit_fast_mode_keeps_name_filtering`）与 394-424（`test_scan_task_exposes_coverage_when_finished`）的真实扫描会写工作目录 `.dupfind-cache`（§5.1） | 统一基座；见 §5.1 |
 
 ## 5. 发现的问题与证据
 
@@ -132,7 +132,7 @@ def web_client():
 
 - `tests/test_web_state.py:44-55` 的 `ScanTaskManager(tmp_path / "reports")` 未传 `cache_path`。
 - `dupfind/web/tasks.py:144` 的默认值是 `Path(os.path.abspath(".dupfind-cache"))`，在 pytest 进程 CWD（仓库根）解析。
-- `tests/test_web_state.py:333-363` 的 `test_scan_task_exposes_coverage_when_finished` POST `/api/scan` 且 `noHash=False`；`dupfind/pipeline.py:208-221` 会 `cache.load()` / `cache.save()`，于是写入仓库根。
+- `tests/test_web_state.py:394-424` 的 `test_scan_task_exposes_coverage_when_finished` POST `/api/scan` 且 `noHash=False`；`tests/test_web_state.py:145-179` 的 `test_scan_payload_defaults_to_content_mode` 与 `test_scan_payload_explicit_fast_mode_keeps_name_filtering` 同样走真实扫描（`_scan_task` 未传 `cache_path`）。`dupfind/pipeline.py:208-224` 会 `cache.load()` / `cache.save()`，于是写入仓库根。
 
 **影响**：缓存跨运行共享并随扫描规模增长；并行测试会话写同一文件；理论上同路径、同大小、同 mtime 时会复用旧摘要。已用 `.gitignore` 遮蔽，不污染 git 状态，但污染工作区且不完全可复现。
 

@@ -63,13 +63,13 @@ cd F:\AIWORKSPACE\work\dupfind
 F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m pytest -q --basetemp=F:\AIWORKSPACE\work\dupfind\.pytest-tmp-manual
 ```
 
-2026-11-30 在 `master`（`ad7be0c`）上 `pytest --collect-only -q` 实测收集 **926** 条（34 个 `test_*.py`）；2026-12-01 CLI 默认改为按内容核对后为 **931** 条。用例数会随开发变化，以命令输出为准。
+2026-11-30 在 `master`（`ad7be0c`）上 `pytest --collect-only -q` 实测收集 **926** 条（34 个 `test_*.py`）；2026-12-01 CLI 默认改为按内容核对、并补上 `--no-hash` 与硬链接的回归用例后为 **933** 条。用例数会随开发变化，以命令输出为准。
 
 ```text
-926 tests collected in 1.14s
+933 tests collected in 1.16s
 ```
 
-- 收集总数：**926**（`pytest --collect-only -q`；34 个 `test_*.py`）。
+- 收集总数：**933**（`pytest --collect-only -q`；34 个 `test_*.py`）。
 - 若把 basetemp 指到未启用 8.3 短名的卷（例如 `build.ps1` 的 `.pytest-tmp-build`），`tests/test_web_disposal.py::test_trash_lock_canonicalizes_short_names` 会 skip，结果变为 925 passed + 1 skipped；两者都是全绿。
 - 曾经的 3 条 strict xfail（D9：无效盘符隔离区 500、restore 跨盘、restore 忽略请求 groupIds）已在本批修复并转成正常回归用例，全量结果里不再有 xfailed。
 - 因此本次基线记录为“**925 passed + 1 skipped**（默认 basetemp，`ad7be0c`）”；在未启用短名的卷上 925 passed + 1 skipped 即全绿。修复记录与三条回归用例见 D9。
@@ -98,7 +98,7 @@ F:\AIWORKSPACE\work\dupfind\.venv\Scripts\python.exe -m ruff check dupfind tests
 
 **PLAN §6 自动化条目的边界**
 
-- PLAN 提到的“原 273 个测试全绿”是历史基线；当前仓库测试已扩充到 926 条。本轮按当前 926 条全量运行，没有单独筛出历史 273 条子集；如果发布门禁要求逐条证明那 273 条，需要在对应的基线提交上另跑一次并单独归档。
+- PLAN 提到的“原 273 个测试全绿”是历史基线；当前仓库测试已扩充到 933 条。本轮按当前 933 条全量运行，没有单独筛出历史 273 条子集；如果发布门禁要求逐条证明那 273 条，需要在对应的基线提交上另跑一次并单独归档。
 - 本矩阵按当前收集与运行结果记录，不把历史 273 条与新增用例混写成一个“全部通过”的数字。
 - PLAN 提到的 CSV 注入与缩略图 415/413 属 v0.2.1 范围；当前 v0.2 源码没有 CSV 导出，也没有缩略图端点，故不纳入本矩阵，也不伪造对应测试。
 - 真机上的硬链接、junction、可移动盘、无权限目录、断网与 SmartScreen 仍需人工；对应自动化只能作为辅助证据。

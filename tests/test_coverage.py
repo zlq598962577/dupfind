@@ -216,6 +216,81 @@ def test_shared_hardlink_survives_content_mode_with_other_same_size(tmp_path: Pa
     _assert_invariant(result.coverage)
 
 
+def test_shared_hardlink_survives_confirm_branch_when_content_differs(tmp_path: Path) -> None:
+    """采样摘要相同→进 _confirm→全量不同时，硬链接簇仍要报 shared 组。
+
+    回归（审查发现）：上一条用例只覆盖「采样摘要不同→采样桶各剩 1 个」的
+    分支。若硬链接簇的代表与另一同大小文件的**头尾采样相同**（只是中段不同），
+    两者会进 _confirm 走全量哈希；全量不同时 ``len(stable) < 2`` 原本只打
+    CONTENT_COMPARED 就 continue，不产任何 record，硬链接簇的 shared 信息
+    从 groups 里消失，而 coverage 仍把这 2 条路径记为 shared —— 结果页的
+    「硬链接组」显示 0，与覆盖账自相矛盾。
+    """
+    from fixture_builder import HardlinkNotSupported
+
+    # 文件必须大于 sample_size（4KB），否则首尾采样会覆盖整个文件，无法构造
+    # 「采样相同但全量不同」。
+    big = SIZE * 8
+    try:
+        make_hardlink_pair(tmp_path, stem="alpha", ext=".bin", size=big, seed=60)
+    except HardlinkNotSupported as exc:
+        pytest.skip(f"无法创建硬链接：{exc}")
+    # 头尾 4KB 与 alpha 相同、中段不同：采样摘要一致，但全量哈希不同
+    original = content_bytes(big, seed=60)
+    head, tail = original[:4096], original[-4096:]
+    body = b"\x00" * (big - 8192)
+    write_file(tmp_path, "beta.bin", data=head + body + tail)
+
+    result = run_scan(
+        ScanOptions(
+            root=str(tmp_path),
+            config=Config(),
+            min_size=1024,
+            sample_size=4096,
+            threads=1,
+            cache_path=None,
+            content_only=True,
+        )
+    )
+    shared = [g for g in result.groups if g.status == "shared"]
+    assert len(shared) == 1, [g.status for g in result.groups]
+    assert {Path(f.path).name for f in shared[0].files} == {"alpha.bin", "alpha-副本.bin"}
+    assert result.coverage is not None
+    assert result.coverage[SHARED] == 2, result.coverage
+    assert result.coverage[CONTENT_COMPARED] == 1, result.coverage
+    _assert_invariant(result.coverage)
+
+
+def test_no_hash_overrides_content_only(tmp_path: Path) -> None:
+    """--no-hash 必须压过「按内容核对」默认值：名字无关的同大小文件不成组。
+
+    回归（审查发现）：content_only 改为默认 True 后，``--no-hash`` 若仍走
+    content_only_groups，会把整卷所有同大小文件塞进一个 suspect 组，与
+    ``--no-hash``「只做名字+大小筛选」的语义和 README 描述相悖。
+    """
+    # 两个名字互不相关、内容不同的同大小文件
+    write_file(tmp_path, "alpha.bin", size=SIZE, seed=1)
+    write_file(tmp_path, "omega.bin", size=SIZE, seed=2)
+
+    result = run_scan(
+        ScanOptions(
+            root=str(tmp_path),
+            config=Config(),
+            min_size=1024,
+            sample_size=4096,
+            threads=1,
+            cache_path=None,
+            no_hash=True,
+            content_only=True,  # 新默认值：不能盖过 no_hash
+        )
+    )
+    assert result.groups == [], [g.status for g in result.groups]
+    assert result.coverage is not None
+    assert result.coverage[NAME_FILTERED_OUT] == 2, result.coverage
+    assert result.coverage[HASH_SKIPPED] == 0, result.coverage
+    _assert_invariant(result.coverage)
+
+
 def test_hash_skipped_with_no_hash(tmp_path: Path) -> None:
     """--no-hash：进入候选组的文件记 hashSkipped。"""
     make_copy_pair(tmp_path, stem="报告", ext=".pdf", size=SIZE, seed=10)
